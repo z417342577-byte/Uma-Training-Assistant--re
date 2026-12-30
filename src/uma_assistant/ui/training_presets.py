@@ -1,0 +1,1667 @@
+from __future__ import annotations
+
+import copy
+import math
+import re
+import textwrap
+import uuid
+from typing import TYPE_CHECKING
+
+import tkinter as tk
+from tkinter import messagebox, simpledialog, ttk
+
+from uma_assistant.data.preset_catalog import PresetCatalogCandidate
+from uma_assistant.domain.enums import FactorType
+from uma_assistant.domain.models import (
+    AlarmSkillPreset,
+    EndingSkillPreset,
+    InheritanceFactorPreset,
+    InheritanceFactorTarget,
+    InheritanceStarRequirement,
+    SkillPresetRule,
+)
+from uma_assistant.ui.card_grid import (
+    CardViewItem,
+    FixedCardPool,
+    PagedThumbnailService,
+    TreeThumbnailLoader,
+)
+from uma_assistant.ui.theme import COLORS
+
+if TYPE_CHECKING:
+    from uma_assistant.service import AppService
+
+
+SKILL_KIND_LABELS = {
+    "学习新技能": "purchase",
+    "从白色技能进阶": "upgrade",
+}
+SKILL_KIND_NAMES = {value: label for label, value in SKILL_KIND_LABELS.items()}
+FACTOR_TYPE_LABELS = {
+    "蓝色因子": FactorType.BLUE.value,
+    "粉色因子": FactorType.PINK.value,
+    "绿色因子": FactorType.GREEN.value,
+}
+
+
+def _center_dialog(window: tk.Toplevel, parent: tk.Misc, width: int, height: int) -> None:
+    window.update_idletasks()
+    owner = parent.winfo_toplevel()
+    x = owner.winfo_rootx() + max(0, (owner.winfo_width() - width) // 2)
+    y = owner.winfo_rooty() + max(0, (owner.winfo_height() - height) // 2)
+    window.geometry(f"{width}x{height}+{x}+{y}")
+
+
+def _catalog_asset_maps(service: "AppService", preset_kind: str):
+    candidates = service.preset_catalog.list_candidates(preset_kind)
+    images = {
+        candidate.internal_id: service.catalog_local_image(candidate.metadata or {})
+        for candidate in candidates
+    }
+    names = {candidate.internal_id: candidate.display_name for candidate in candidates}
+    return images, names
+
+
+class _SkillCardCell:
+    CARD_HEIGHT = 108
+
+    @staticmethod
+    def _fixed_lines(value: str, width: int, max_lines: int) -> str:
+        lines = textwrap.wrap(str(value or ""), width=width, break_long_words=True, break_on_hyphens=False)
+        if len(lines) > max_lines:
+            lines = lines[:max_lines]
+            lines[-1] = lines[-1][: max(1, width - 1)] + "…"
+        return "\n".join(lines)
+
+    def __init__(self, parent: tk.Misc, owner: "PresetCatalogPickerDialog", slot_index: int) -> None:
+        self.owner = owner
+        self.slot_index = slot_index
+        self.candidate: PresetCatalogCandidate | None = None
+        self._photo: tk.PhotoImage | None = None
+        self._price_base = "—Pt"
+        background = "#F0EDF8"
+        self.frame = tk.Canvas(
+            parent,
+            bg=background,
+            width=1,
+            height=self.CARD_HEIGHT,
+            highlightbackground="#D3CBE6",
+            highlightthickness=2,
+            highlightcolor=COLORS["accent"],
+            relief="flat",
+            borderwidth=0,
+            cursor="hand2",
+        )
+        self.image_item = self.frame.create_image(34, 34, anchor="center", state="hidden")
+        self.placeholder_item = self.frame.create_text(
+            34,
+            34,
+            text="技",
+            fill=COLORS["accent_dark"],
+            font=("Microsoft YaHei UI", 15, "bold"),
+        )
+        self.name_item = self.frame.create_text(
+            64,
+            9,
+            text="",
+            anchor="nw",
+            fill=COLORS["text"],
+            font=("Microsoft YaHei UI", 10, "bold"),
+        )
+        self.price_item = self.frame.create_text(
+            390,
+            9,
+            text="—Pt",
+            anchor="ne",
+            fill="#5B4B45",
+            font=("Microsoft YaHei UI", 10, "bold"),
+        )
+        self.effect_item = self.frame.create_text(
+            64,
+            31,
+            text="",
+            anchor="nw",
+            fill=COLORS["text"],
+            font=("Microsoft YaHei UI", 8),
+        )
+        self.restriction_item = self.frame.create_text(
+            64,
+            70,
+            text="",
+            anchor="nw",
+            fill=COLORS["accent_dark"],
+            font=("Microsoft YaHei UI", 8, "bold"),
+        )
+        self.frame.bind("<Button-1>", self._clicked)
+        self.frame.bind("<Configure>", self._resize)
+
+    def _resize(self, event) -> None:
+        self.frame.coords(self.price_item, max(220, int(event.width) - 10), 9)
+
+    def _clicked(self, _event=None) -> None:
+        if self.candidate is not None:
+            self.owner._toggle_selection(self.candidate.internal_id)
+
+    def update(self, candidate: PresetCatalogCandidate, selected: bool) -> None:
+        self.candidate = candidate
+        self._photo = None
+        background, border = self.owner._skill_card_colors(candidate)
+        self.frame.configure(
+            bg=background,
+            highlightbackground=COLORS["accent"] if selected else border,
+            highlightthickness=3 if selected else 2,
+        )
+        self.frame.itemconfigure(self.image_item, state="hidden")
+        self.frame.itemconfigure(
+            self.placeholder_item,
+            state="normal",
+            text="技",
+            fill=COLORS["accent_dark"],
+        )
+        display_name = candidate.display_name
+        if len(display_name) > 24:
+            display_name = display_name[:23] + "…"
+        self.frame.itemconfigure(self.name_item, text=display_name, fill=COLORS["text"])
+        point_value = (candidate.metadata or {}).get("need_skill_point")
+        self._price_base = f"{int(point_value)}Pt" if point_value is not None else "—Pt"
+        self.frame.itemconfigure(
+            self.price_item,
+            text=f"{self._price_base}  ✓" if selected else self._price_base,
+            fill="#5B4B45",
+        )
+        effect, restrictions = self.owner._skill_effect_and_restrictions(candidate.metadata)
+        self.frame.itemconfigure(
+            self.effect_item,
+            text=self._fixed_lines(f"效果：{effect}", width=31, max_lines=3),
+            fill=COLORS["text"],
+        )
+        self.frame.itemconfigure(
+            self.restriction_item,
+            text=self._fixed_lines(restrictions, width=31, max_lines=2),
+            fill=COLORS["accent_dark"],
+        )
+
+    def set_image(self, photo: tk.PhotoImage) -> None:
+        self._photo = photo
+        self.frame.itemconfigure(self.image_item, image=photo, state="normal")
+        self.frame.itemconfigure(self.placeholder_item, state="hidden")
+
+    def set_selected(self, selected: bool) -> None:
+        if self.candidate is None:
+            return
+        _background, border = self.owner._skill_card_colors(self.candidate)
+        self.frame.configure(
+            highlightbackground=COLORS["accent"] if selected else border,
+            highlightthickness=3 if selected else 2,
+        )
+        self.frame.itemconfigure(
+            self.price_item,
+            text=f"{self._price_base}  ✓" if selected else self._price_base,
+        )
+
+    def clear(self) -> None:
+        self.candidate = None
+        self._photo = None
+
+
+class PresetCatalogPickerDialog(tk.Toplevel):
+    """Searchable reader for the reserved catalog-to-editor data interface."""
+
+    PAGE_SIZE = 30
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        service: "AppService",
+        preset_kind: str,
+        title: str,
+        *,
+        multiple: bool = True,
+    ) -> None:
+        super().__init__(parent)
+        self.service = service
+        self.preset_kind = preset_kind
+        self._show_images = preset_kind in {"alarm_skill", "ending_skill"}
+        self.multiple = bool(multiple)
+        self.result: list[PresetCatalogCandidate] = []
+        self._all_candidates = service.preset_catalog.list_candidates(preset_kind)
+        self._filtered: list[PresetCatalogCandidate] = []
+        self._selected_ids: set[str] = set()
+        self._page = 0
+        self._page_count = 1
+        self._filter_job: str | None = None
+        self._scroll_job: str | None = None
+        self._page_visible_items: list[PresetCatalogCandidate] = []
+        self._page_thumbnail_items: list[CardViewItem] = []
+        self._card_frames: dict[str, tk.Frame] = {}
+        self._visible_cells: dict[str, _SkillCardCell] = {}
+        self._view_items: list[CardViewItem] = []
+        self._card_pool: FixedCardPool | None = None
+        self._thumbnails: PagedThumbnailService | None = None
+        self._empty_label: tk.Label | None = None
+        self.title(title)
+        self.configure(bg=COLORS["background"])
+        self.transient(parent.winfo_toplevel())
+        self.minsize(720, 480)
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+        self.bind("<Escape>", lambda _event: self._cancel())
+
+        header = tk.Frame(self, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
+        header.pack(fill="x")
+        tk.Label(
+            header,
+            text=title,
+            bg=COLORS["surface"],
+            fg=COLORS["text"],
+            font=("Microsoft YaHei UI", 14, "bold"),
+        ).pack(anchor="w", padx=16, pady=(12, 8))
+
+        filters = tk.Frame(self, bg=COLORS["background"])
+        filters.pack(fill="x", padx=16, pady=(12, 6))
+        ttk.Label(filters, text="搜索", style="Muted.TLabel").pack(side="left", padx=(0, 6))
+        self.search_var = tk.StringVar()
+        entry = ttk.Entry(filters, textvariable=self.search_var)
+        entry.pack(side="left", fill="x", expand=True)
+        self.count_label = ttk.Label(filters, text="", style="Muted.TLabel")
+        self.count_label.pack(side="right", padx=(8, 0))
+        self.search_var.trace_add("write", lambda *_args: self._schedule_populate())
+
+        body = tk.Frame(self, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
+        body.pack(fill="both", expand=True, padx=16)
+        self.tree: ttk.Treeview | None = None
+        self._canvas: tk.Canvas | None = None
+        self._cards_frame: tk.Frame | None = None
+        if self._show_images:
+            self._build_card_view(body)
+        else:
+            self._build_tree_view(body)
+
+        actions = tk.Frame(self, bg=COLORS["background"])
+        actions.pack(fill="x", padx=16, pady=12)
+        if self._show_images:
+            self._prev_button = ttk.Button(actions, text="上一页", command=lambda: self._change_page(-1))
+            self._prev_button.pack(side="left")
+            self._page_label = ttk.Label(actions, text="1 / 1", style="Muted.TLabel")
+            self._page_label.pack(side="left", padx=8)
+            self._next_button = ttk.Button(actions, text="下一页", command=lambda: self._change_page(1))
+            self._next_button.pack(side="left")
+        self._confirm_button = ttk.Button(actions, text="添加所选", style="Accent.TButton", command=self._confirm)
+        self._confirm_button.pack(side="right")
+        ttk.Button(actions, text="取消", command=self._cancel).pack(side="right", padx=8)
+        self._populate()
+        _center_dialog(self, parent, 940, 700)
+        entry.focus_set()
+        self.grab_set()
+
+    def _build_tree_view(self, body: tk.Frame) -> None:
+        self.tree = ttk.Treeview(
+            body,
+            columns=("id", "name", "detail"),
+            show="headings",
+            selectmode="extended" if self.multiple else "browse",
+        )
+        self.tree.heading("id", text="内部 ID")
+        self.tree.heading("name", text="名称")
+        self.tree.heading("detail", text="说明")
+        self.tree.column("id", width=170, minwidth=100, stretch=False)
+        self.tree.column("name", width=330, minwidth=180, stretch=True)
+        self.tree.column("detail", width=140, minwidth=90, stretch=False)
+        scrollbar = ttk.Scrollbar(body, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        self.tree.pack(side="left", fill="both", expand=True)
+        self.tree.bind("<Double-1>", lambda _event: self._confirm())
+
+    def _build_card_view(self, body: tk.Frame) -> None:
+        self._canvas = tk.Canvas(body, bg=COLORS["surface"], highlightthickness=0)
+        scrollbar = ttk.Scrollbar(body, orient="vertical", command=self._canvas.yview)
+        self._canvas.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        self._canvas.pack(side="left", fill="both", expand=True)
+        self._cards_frame = tk.Frame(self._canvas, bg=COLORS["surface"])
+        self._cards_window = self._canvas.create_window((0, 0), window=self._cards_frame, anchor="nw")
+        self._cards_frame.bind(
+            "<Configure>",
+            lambda _event: self._canvas.configure(scrollregion=self._canvas.bbox("all")),
+        )
+        self._canvas.bind(
+            "<Configure>",
+            lambda event: self._canvas.itemconfigure(self._cards_window, width=event.width),
+        )
+        self._cards_frame.grid_columnconfigure(0, weight=1, uniform="skill_card")
+        self._cards_frame.grid_columnconfigure(1, weight=1, uniform="skill_card")
+        self._empty_label = tk.Label(
+            self._cards_frame,
+            text="没有符合条件的技能",
+            bg=COLORS["surface"],
+            fg=COLORS["muted"],
+            font=("Microsoft YaHei UI", 10),
+        )
+        self._card_pool = FixedCardPool(
+            self._cards_frame,
+            self.PAGE_SIZE,
+            2,
+            lambda parent, index: _SkillCardCell(parent, self, index),
+        )
+        self._thumbnails = PagedThumbnailService(
+            self,
+            self.service.paths.cache_dir,
+            size=(52, 52),
+            cache_subdir="preset_skill_icons",
+            max_memory_items=96,
+            prefetch_delay_ms=160,
+        )
+        self.bind("<MouseWheel>", self._on_mousewheel, add="+")
+
+    def _schedule_populate(self) -> None:
+        if self._thumbnails is not None:
+            self._thumbnails.cancel_pending()
+        if self._filter_job is not None:
+            try:
+                self.after_cancel(self._filter_job)
+            except tk.TclError:
+                pass
+        self._filter_job = self.after(220, self._run_scheduled_populate)
+
+    def _run_scheduled_populate(self) -> None:
+        self._filter_job = None
+        self._populate()
+
+    def _on_mousewheel(self, event) -> None:
+        if self._canvas is None:
+            return
+        steps = -1 if event.delta > 0 else 1
+        self._canvas.yview_scroll(steps * 3, "units")
+
+    @staticmethod
+    def _skill_effect_and_restrictions(metadata: dict | None) -> tuple[str, str]:
+        metadata = metadata or {}
+        description = str(metadata.get("description") or "").replace("\\n", "\n").strip()
+        raw_restrictions: list[str] = []
+        for match in re.findall(r"[<＜]([^>＞]+)[>＞]", description):
+            cleaned = match.strip()
+            if cleaned and cleaned not in raw_restrictions:
+                raw_restrictions.append(cleaned)
+        effect = re.sub(r"[<＜][^>＞]+[>＞]", "", description)
+        effect = "　".join(part.strip() for part in effect.splitlines() if part.strip())
+
+        strategy_terms = {"逃げ", "先行", "差し", "追込"}
+        distance_terms = {"短距離", "マイル", "中距離", "長距離"}
+        surface_terms = {"芝", "ダート"}
+        formatted: list[str] = []
+        for raw in raw_restrictions:
+            tokens = [
+                token.strip()
+                for token in re.split(r"[・/／、]", raw)
+                if token.strip() and token.strip() != "作戦"
+            ]
+            strategies = [token for token in tokens if token in strategy_terms]
+            distances = [token for token in tokens if token in distance_terms]
+            surfaces = [token for token in tokens if token in surface_terms]
+            others = [
+                token
+                for token in tokens
+                if token not in strategy_terms and token not in distance_terms and token not in surface_terms
+            ]
+            categories: list[str] = []
+            if strategies:
+                categories.append("作战：" + "/".join(strategies))
+            if distances:
+                categories.append("距离：" + "/".join(distances))
+            if surfaces:
+                categories.append("场地：" + "/".join(surfaces))
+            if others:
+                categories.append("其他：" + "/".join(others))
+            if not categories:
+                continue
+            if len(categories) > 1:
+                formatted.append("复合限制（" + "；".join(categories) + "）")
+            else:
+                formatted.append(categories[0])
+        restriction_text = " / ".join(formatted) if formatted else "无"
+        return effect or "暂无技能效果说明", f"限制条件：{restriction_text}"
+
+    @staticmethod
+    def _skill_card_colors(candidate: PresetCatalogCandidate) -> tuple[str, str]:
+        rarity = int((candidate.metadata or {}).get("rarity_id") or 1)
+        if rarity == 2:
+            return "#FFF0B8", "#E4C45B"
+        if rarity in {5, 6}:
+            return "#FFE5CC", "#E6A56B"
+        return "#F0EDF8", "#D3CBE6"
+
+    def _candidate_view_item(self, candidate: PresetCatalogCandidate) -> CardViewItem:
+        metadata = dict(candidate.metadata or {})
+        icon_id = metadata.get("icon_id")
+        thumbnail_key = f"skill_icon_{icon_id}" if icon_id is not None else candidate.internal_id
+        return CardViewItem(
+            key=candidate.internal_id,
+            title=candidate.display_name,
+            subtitle=candidate.detail,
+            image_path=self.service.catalog_local_image(metadata),
+            metadata=metadata,
+            thumbnail_key=str(thumbnail_key),
+        )
+
+    def _update_skill_cell(
+        self,
+        cell: _SkillCardCell,
+        candidate: PresetCatalogCandidate,
+        _slot: int,
+    ) -> None:
+        selected = candidate.internal_id in self._selected_ids
+        cell.update(candidate, selected)
+        if _slot < len(self._page_thumbnail_items) and self._thumbnails is not None:
+            photo = self._thumbnails.cached_photo(self._page_thumbnail_items[_slot])
+            if photo is not None:
+                cell.set_image(photo)
+        self._card_frames[candidate.internal_id] = cell.frame
+        self._visible_cells[candidate.internal_id] = cell
+
+    def _on_thumbnail(self, item: CardViewItem, photo: tk.PhotoImage) -> None:
+        cell = self._visible_cells.get(item.key)
+        if cell is None or cell.candidate is None or cell.candidate.internal_id != item.key:
+            return
+        cell.set_image(photo)
+
+    def _toggle_selection(self, candidate_id: str) -> None:
+        if candidate_id in self._selected_ids:
+            self._selected_ids.remove(candidate_id)
+        elif self.multiple:
+            self._selected_ids.add(candidate_id)
+        else:
+            self._selected_ids = {candidate_id}
+        for item_id in self._card_frames:
+            self._update_card_selection(item_id)
+        self._update_confirm_label()
+
+    def _update_card_selection(self, candidate_id: str) -> None:
+        cell = self._visible_cells.get(candidate_id)
+        if cell is not None:
+            cell.set_selected(candidate_id in self._selected_ids)
+
+    def _update_confirm_label(self) -> None:
+        if not self._show_images:
+            return
+        count = len(self._selected_ids)
+        self._confirm_button.configure(text=f"添加所选（{count}）" if count else "添加所选")
+
+    def _change_page(self, delta: int) -> None:
+        target = max(0, min(self._page_count - 1, self._page + int(delta)))
+        if target == self._page:
+            return
+        self._page = target
+        self._populate_cards()
+        if self._canvas is not None:
+            self._canvas.yview_moveto(0.0)
+
+    def _populate(self) -> None:
+        if self._filter_job is not None:
+            try:
+                self.after_cancel(self._filter_job)
+            except tk.TclError:
+                pass
+            self._filter_job = None
+        query = "".join(self.search_var.get().casefold().split())
+        self._filtered = [
+            candidate
+            for candidate in self._all_candidates
+            if not query
+            or query
+            in "".join(
+                [candidate.internal_id, candidate.display_name, candidate.detail, *candidate.aliases]
+            ).casefold().replace(" ", "")
+        ]
+        if self._show_images:
+            self._page_count = max(1, math.ceil(len(self._filtered) / self.PAGE_SIZE))
+            self._page = min(self._page, self._page_count - 1)
+            self._view_items = [self._candidate_view_item(candidate) for candidate in self._filtered]
+            self._populate_cards()
+            self.count_label.configure(
+                text=f"命中 {len(self._filtered)} / 共 {len(self._all_candidates)} · 第 {self._page + 1} / {self._page_count} 页"
+            )
+            self._update_confirm_label()
+            return
+        assert self.tree is not None
+        display = self._filtered[:250]
+        self.tree.delete(*self.tree.get_children())
+        for index, candidate in enumerate(display):
+            self.tree.insert(
+                "",
+                "end",
+                iid=str(index),
+                values=(candidate.internal_id, candidate.display_name, candidate.detail),
+            )
+        suffix = "，仅显示前 250 条" if len(self._filtered) > len(display) else ""
+        self.count_label.configure(text=f"命中 {len(self._filtered)} / 共 {len(self._all_candidates)} 条{suffix}")
+
+    def _populate_cards(self) -> None:
+        if self._cards_frame is None or self._card_pool is None or self._thumbnails is None:
+            return
+        self._card_frames = {}
+        self._visible_cells = {}
+        start = self._page * self.PAGE_SIZE
+        page_items = self._filtered[start : start + self.PAGE_SIZE]
+        self._page_visible_items = page_items
+        self._page_thumbnail_items = self._view_items[start : start + self.PAGE_SIZE]
+        if not page_items:
+            self._card_pool.render([], self._update_skill_cell, lambda cell: cell.clear(), padx=5, pady=5)
+            if self._empty_label is not None:
+                self._empty_label.grid(row=0, column=0, columnspan=2, pady=40)
+            self._thumbnails.cancel_pending()
+        else:
+            if self._empty_label is not None:
+                self._empty_label.grid_remove()
+            self._card_pool.render(
+                page_items,
+                self._update_skill_cell,
+                lambda cell: cell.clear(),
+                padx=5,
+                pady=5,
+            )
+            self._thumbnails.load_page(
+                self._view_items,
+                self._page,
+                self.PAGE_SIZE,
+                self._on_thumbnail,
+            )
+        if hasattr(self, "_page_label"):
+            self._page_label.configure(text=f"{self._page + 1} / {self._page_count}")
+            self._prev_button.configure(state="normal" if self._page > 0 else "disabled")
+            self._next_button.configure(state="normal" if self._page + 1 < self._page_count else "disabled")
+        if self._canvas is not None:
+            if self._scroll_job is not None:
+                try:
+                    self.after_cancel(self._scroll_job)
+                except tk.TclError:
+                    pass
+            self._scroll_job = self.after_idle(self._finish_page_layout)
+
+    def _finish_page_layout(self) -> None:
+        self._scroll_job = None
+        if self._canvas is not None:
+            try:
+                self._canvas.yview_moveto(0.0)
+            except tk.TclError:
+                pass
+
+    def _confirm(self) -> None:
+        if self._show_images:
+            selected = [candidate for candidate in self._all_candidates if candidate.internal_id in self._selected_ids]
+            if not selected:
+                messagebox.showwarning("选择数据", "请先点击至少一张技能卡片。", parent=self)
+                return
+            self.result = selected if self.multiple else selected[:1]
+            self.destroy()
+            return
+        assert self.tree is not None
+        selected: list[PresetCatalogCandidate] = []
+        for iid in self.tree.selection():
+            try:
+                selected.append(self._filtered[int(iid)])
+            except (IndexError, ValueError):
+                continue
+        if not selected:
+            messagebox.showwarning("选择数据", "请先选择至少一项。", parent=self)
+            return
+        self.result = selected if self.multiple else selected[:1]
+        self.destroy()
+
+    def _cancel(self) -> None:
+        self.result = []
+        self.destroy()
+
+    def destroy(self) -> None:
+        if self._filter_job is not None:
+            try:
+                self.after_cancel(self._filter_job)
+            except tk.TclError:
+                pass
+            self._filter_job = None
+        if self._scroll_job is not None:
+            try:
+                self.after_cancel(self._scroll_job)
+            except tk.TclError:
+                pass
+            self._scroll_job = None
+        if self._thumbnails is not None:
+            self._thumbnails.destroy()
+            self._thumbnails = None
+        super().destroy()
+
+
+class SkillRuleEditDialog(tk.Toplevel):
+    def __init__(self, parent: tk.Misc, rule: SkillPresetRule, *, ending: bool) -> None:
+        super().__init__(parent)
+        self.rule = copy.deepcopy(rule)
+        self.result: SkillPresetRule | None = None
+        self.ending = bool(ending)
+        self.title("编辑结局技能规则" if ending else "编辑闹钟技能规则")
+        self.configure(bg=COLORS["background"])
+        self.transient(parent.winfo_toplevel())
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+
+        body = tk.Frame(self, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
+        body.pack(fill="both", expand=True, padx=16, pady=16)
+        tk.Label(
+            body,
+            text=rule.display_name_snapshot or rule.skill_id,
+            bg=COLORS["surface"],
+            fg=COLORS["text"],
+            font=("Microsoft YaHei UI", 12, "bold"),
+        ).grid(row=0, column=0, columnspan=2, sticky="w", padx=14, pady=(14, 4))
+        tk.Label(
+            body,
+            text=rule.skill_id,
+            bg=COLORS["surface"],
+            fg=COLORS["muted"],
+            font=("Microsoft YaHei UI", 9),
+        ).grid(row=1, column=0, columnspan=2, sticky="w", padx=14, pady=(0, 10))
+
+        row = 2
+        self.priority_var = tk.StringVar(value=str(max(1, int(rule.priority or 1))))
+        ttk.Label(body, text="优先级", style="Card.TLabel").grid(row=row, column=0, sticky="w", padx=14, pady=6)
+        tk.Spinbox(body, from_=1, to=999, textvariable=self.priority_var, width=10, relief="flat", bg="white").grid(
+            row=row, column=1, sticky="w", pady=6
+        )
+        row += 1
+        if ending:
+            stage_labels = {f"第 {level} 阶段": level for level in range(1, 5)}
+            self._stage_labels = stage_labels
+            self.stage_var = tk.StringVar(value=f"第 {max(1, min(4, int(rule.stage_level or 1)))} 阶段")
+            ttk.Label(body, text="结局阶段", style="Card.TLabel").grid(row=row, column=0, sticky="w", padx=14, pady=6)
+            ttk.Combobox(body, textvariable=self.stage_var, values=list(stage_labels), state="readonly", width=16).grid(
+                row=row, column=1, sticky="w", pady=6
+            )
+            row += 1
+            self.kind_var = tk.StringVar(value=SKILL_KIND_NAMES.get(rule.kind, "学习新技能"))
+            ttk.Label(body, text="处理方式", style="Card.TLabel").grid(row=row, column=0, sticky="w", padx=14, pady=6)
+            ttk.Combobox(body, textvariable=self.kind_var, values=list(SKILL_KIND_LABELS), state="readonly", width=16).grid(
+                row=row, column=1, sticky="w", pady=6
+            )
+            row += 1
+            self.upgrade_from_var = tk.StringVar(value=rule.upgrade_from_id)
+            ttk.Label(body, text="进阶前技能 ID", style="Card.TLabel").grid(row=row, column=0, sticky="w", padx=14, pady=6)
+            ttk.Entry(body, textvariable=self.upgrade_from_var, width=30).grid(row=row, column=1, sticky="ew", pady=6, padx=(0, 14))
+            row += 1
+            self.reserve_var = tk.BooleanVar(value=bool(rule.reserve_first))
+            ttk.Checkbutton(body, text="优先为后续技能预留技能点", variable=self.reserve_var).grid(
+                row=row, column=1, sticky="w", pady=6
+            )
+            row += 1
+        else:
+            self._stage_labels = {}
+            self.stage_var = None
+            self.kind_var = None
+            self.upgrade_from_var = None
+            self.reserve_var = None
+        self.enabled_var = tk.BooleanVar(value=bool(rule.enabled))
+        ttk.Checkbutton(body, text="启用此规则", variable=self.enabled_var).grid(row=row, column=1, sticky="w", pady=6)
+        body.grid_columnconfigure(1, weight=1)
+
+        actions = tk.Frame(self, bg=COLORS["background"])
+        actions.pack(fill="x", padx=16, pady=(0, 14))
+        ttk.Button(actions, text="确定", style="Accent.TButton", command=self._confirm).pack(side="right")
+        ttk.Button(actions, text="取消", command=self._cancel).pack(side="right", padx=8)
+        _center_dialog(self, parent, 520, 360 if ending else 250)
+        self.grab_set()
+
+    def _confirm(self) -> None:
+        try:
+            priority = max(1, int(self.priority_var.get() or "1"))
+        except ValueError:
+            messagebox.showerror("优先级无效", "优先级必须是正整数。", parent=self)
+            return
+        rule = copy.deepcopy(self.rule)
+        rule.priority = priority
+        rule.enabled = bool(self.enabled_var.get())
+        if self.ending:
+            rule.stage_level = self._stage_labels.get(self.stage_var.get(), 1) if self.stage_var else 1
+            rule.kind = SKILL_KIND_LABELS.get(self.kind_var.get(), "purchase") if self.kind_var else "purchase"
+            rule.upgrade_from_id = str(self.upgrade_from_var.get() or "").strip() if self.upgrade_from_var else ""
+            rule.reserve_first = bool(self.reserve_var.get()) if self.reserve_var else False
+            if rule.kind == "upgrade" and not rule.upgrade_from_id:
+                messagebox.showwarning("缺少原技能", "技能进阶规则必须填写进阶前的技能 ID。", parent=self)
+                return
+        self.result = rule
+        self.destroy()
+
+    def _cancel(self) -> None:
+        self.result = None
+        self.destroy()
+
+
+class AlarmSkillPresetDialog(tk.Toplevel):
+    POLICY_LABELS = {"没有可学习技能时暂停": "pause", "没有可学习技能时继续重试": "continue_retry"}
+
+    def __init__(self, parent, service: "AppService", account_id: str, on_changed=None) -> None:
+        super().__init__(parent)
+        self.service = service
+        self.account_id = account_id
+        self.on_changed = on_changed
+        self._preset_map: dict[str, str] = {}
+        self._loaded_id: str | None = None
+        self._rules: list[SkillPresetRule] = []
+        self._skill_image_paths, _skill_names = _catalog_asset_maps(service, "alarm_skill")
+        self.title("闹钟技能方案")
+        self.configure(bg=COLORS["background"])
+        self.transient(parent.winfo_toplevel())
+        self.minsize(780, 560)
+        self.protocol("WM_DELETE_WINDOW", self._close)
+
+        tk.Label(self, text="闹钟技能方案", bg=COLORS["background"], fg=COLORS["text"], font=("Microsoft YaHei UI", 15, "bold")).pack(anchor="w", padx=20, pady=(16, 2))
+        tk.Label(
+            self,
+            text="比赛失败后按提示等级 Lv5、Lv4 与方案顺序学习技能；候选数据通过预留接口读取。",
+            bg=COLORS["background"],
+            fg=COLORS["muted"],
+            font=("Microsoft YaHei UI", 9),
+        ).pack(anchor="w", padx=20, pady=(0, 10))
+
+        bar = tk.Frame(self, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
+        bar.pack(fill="x", padx=20, pady=(0, 10))
+        ttk.Label(bar, text="已保存方案", style="Card.TLabel").pack(side="left", padx=(12, 6), pady=9)
+        self.preset_combo = ttk.Combobox(bar, state="readonly", width=38)
+        self.preset_combo.pack(side="left")
+        self.preset_combo.bind("<<ComboboxSelected>>", lambda _event: self._load_selected())
+        ttk.Button(bar, text="新建", style="Compact.TButton", command=self._new_preset).pack(side="left", padx=(8, 2))
+        ttk.Button(bar, text="删除", style="Compact.Danger.TButton", command=self._delete_selected).pack(side="left", padx=2)
+
+        detail = tk.Frame(self, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
+        detail.pack(fill="both", expand=True, padx=20)
+        identity = tk.Frame(detail, bg=COLORS["surface"])
+        identity.pack(fill="x", padx=12, pady=(12, 8))
+        ttk.Label(identity, text="方案名称", style="Card.TLabel").pack(side="left")
+        self.name_var = tk.StringVar(value="闹钟技能方案")
+        ttk.Entry(identity, textvariable=self.name_var, width=30).pack(side="left", padx=(6, 16))
+        self.enabled_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(identity, text="启用此方案", variable=self.enabled_var).pack(side="left")
+        ttk.Label(identity, text="无可学技能", style="Card.TLabel").pack(side="left", padx=(16, 6))
+        self.policy_var = tk.StringVar(value="没有可学习技能时暂停")
+        ttk.Combobox(identity, textvariable=self.policy_var, values=list(self.POLICY_LABELS), state="readonly", width=26).pack(side="left")
+
+        toolbar = tk.Frame(detail, bg=COLORS["surface"])
+        toolbar.pack(fill="x", padx=12, pady=(0, 5))
+        ttk.Button(toolbar, text="从技能库添加", style="Compact.Accent.TButton", command=self._add_from_catalog).pack(side="left")
+        ttk.Button(toolbar, text="手动添加 ID", style="Compact.TButton", command=self._manual_add).pack(side="left", padx=(6, 0))
+        ttk.Button(toolbar, text="编辑", style="Compact.TButton", command=self._edit_selected).pack(side="left", padx=(6, 0))
+        ttk.Button(toolbar, text="移除", style="Compact.Danger.TButton", command=self._remove_selected).pack(side="left", padx=(6, 0))
+        ttk.Button(toolbar, text="上移", style="Compact.TButton", command=lambda: self._move_selected(-1)).pack(side="left", padx=(6, 0))
+        ttk.Button(toolbar, text="下移", style="Compact.TButton", command=lambda: self._move_selected(1)).pack(side="left", padx=(6, 0))
+        self.rules_tree = ttk.Treeview(
+            detail,
+            columns=("priority", "name", "state"),
+            show=("tree", "headings"),
+            height=10,
+            selectmode="browse",
+        )
+        self.rules_tree.heading("#0", text="技能图像")
+        self.rules_tree.column("#0", width=52, minwidth=48, stretch=False, anchor="center")
+        for key, label, width in (("priority", "顺序", 55), ("name", "技能名称", 380), ("state", "状态", 70)):
+            self.rules_tree.heading(key, text=label)
+            self.rules_tree.column(key, width=width, anchor="center" if key in {"priority", "state"} else "w")
+        self.rules_tree.pack(fill="both", expand=True, padx=12, pady=(0, 8))
+        self._rule_loader = TreeThumbnailLoader(
+            self.rules_tree,
+            service.paths.cache_dir,
+            size=(24, 24),
+            cache_subdir="preset_skill_icons",
+        )
+        ttk.Label(
+            detail,
+            text="当前先保存技能顺序与策略；SkillCatalog 的复杂筛选规则将在后续需求明确后接入同一数据接口。",
+            style="CardMuted.TLabel",
+        ).pack(anchor="w", padx=12, pady=(0, 8))
+
+        actions = tk.Frame(self, bg=COLORS["background"])
+        actions.pack(fill="x", padx=20, pady=12)
+        ttk.Button(actions, text="保存方案", style="Accent.TButton", command=self._save).pack(side="left")
+        self.status_label = ttk.Label(actions, text="", style="Muted.TLabel")
+        self.status_label.pack(side="left", padx=10)
+        ttk.Button(actions, text="关闭", command=self._close).pack(side="right")
+        self._reload_presets()
+        _center_dialog(self, parent, 860, 630)
+        self.grab_set()
+
+    def _reload_presets(self, select_id: str | None = None) -> None:
+        presets = self.service.alarm_skill_presets.list(self.account_id)
+        self._preset_map = {f"{item.name} · {item.preset_id[-6:]}": item.preset_id for item in presets}
+        self.preset_combo.configure(values=list(self._preset_map))
+        if select_id:
+            label = next((key for key, value in self._preset_map.items() if value == select_id), "")
+            if label:
+                self.preset_combo.set(label)
+                self._load_selected()
+                return
+        if self._preset_map:
+            self.preset_combo.set(next(iter(self._preset_map)))
+            self._load_selected()
+        else:
+            self.preset_combo.set("")
+            self._new_preset()
+
+    def _load_selected(self) -> None:
+        preset_id = self._preset_map.get(self.preset_combo.get())
+        preset = self.service.alarm_skill_presets.get(preset_id) if preset_id else None
+        if preset is None:
+            return
+        self._loaded_id = preset.preset_id
+        self.name_var.set(preset.name)
+        self.enabled_var.set(bool(preset.enabled))
+        self.policy_var.set(next((label for label, value in self.POLICY_LABELS.items() if value == preset.no_match_policy), "没有可学习技能时暂停"))
+        self._rules = copy.deepcopy(preset.rules)
+        self._refresh_tree()
+
+    def _new_preset(self) -> None:
+        self._loaded_id = None
+        self.name_var.set("闹钟技能方案")
+        self.enabled_var.set(False)
+        self.policy_var.set("没有可学习技能时暂停")
+        self._rules = []
+        self._refresh_tree()
+        self.status_label.configure(text="正在新建方案")
+
+    def _refresh_tree(self) -> None:
+        self.rules_tree.delete(*self.rules_tree.get_children())
+        if not self._rules:
+            self.rules_tree.insert("", "end", iid="empty", text="", values=("—", "尚未添加技能", "—"))
+            self._rule_loader.set_items([])
+            return
+        for index, rule in enumerate(self._rules):
+            self.rules_tree.insert(
+                "",
+                "end",
+                iid=str(index),
+                text="",
+                values=(index + 1, rule.display_name_snapshot or rule.skill_id, "启用" if rule.enabled else "停用"),
+            )
+        self._rule_loader.set_items(
+            [
+                CardViewItem(
+                    key=rule.skill_id,
+                    title=rule.display_name_snapshot,
+                    subtitle="",
+                    image_path=self._skill_image_paths.get(rule.skill_id),
+                )
+                for rule in self._rules
+            ]
+        )
+
+    def _add_candidates(self, candidates: list[PresetCatalogCandidate]) -> None:
+        existing = {rule.skill_id for rule in self._rules}
+        for candidate in candidates:
+            if candidate.internal_id in existing:
+                continue
+            self._rules.append(
+                SkillPresetRule(
+                    skill_id=candidate.internal_id,
+                    display_name_snapshot=candidate.display_name,
+                    priority=len(self._rules) + 1,
+                    metadata={"source_category": candidate.category},
+                )
+            )
+            existing.add(candidate.internal_id)
+        self._refresh_tree()
+
+    def _add_from_catalog(self) -> None:
+        dialog = PresetCatalogPickerDialog(self, self.service, "alarm_skill", "从技能库添加闹钟技能")
+        self.wait_window(dialog)
+        self._add_candidates(dialog.result)
+
+    def _manual_add(self) -> None:
+        skill_id = simpledialog.askstring("手动添加技能", "技能内部 ID：", parent=self)
+        if not skill_id or not skill_id.strip():
+            return
+        self._add_candidates([PresetCatalogCandidate(skill_id.strip(), skill_id.strip(), "skill")])
+
+    def _selected_index(self) -> int | None:
+        selection = self.rules_tree.selection()
+        if not selection or not selection[0].isdigit():
+            return None
+        index = int(selection[0])
+        return index if 0 <= index < len(self._rules) else None
+
+    def _edit_selected(self) -> None:
+        index = self._selected_index()
+        if index is None:
+            return
+        dialog = SkillRuleEditDialog(self, self._rules[index], ending=False)
+        self.wait_window(dialog)
+        if dialog.result is not None:
+            self._rules[index] = dialog.result
+            self._refresh_tree()
+
+    def _remove_selected(self) -> None:
+        index = self._selected_index()
+        if index is not None:
+            self._rules.pop(index)
+            self._refresh_tree()
+
+    def _move_selected(self, delta: int) -> None:
+        index = self._selected_index()
+        if index is None:
+            return
+        target = index + int(delta)
+        if target not in range(len(self._rules)):
+            return
+        self._rules[index], self._rules[target] = self._rules[target], self._rules[index]
+        self._refresh_tree()
+        self.rules_tree.selection_set(str(target))
+
+    def _save(self) -> None:
+        preset_id = self._loaded_id or f"alarm_skill_{uuid.uuid4().hex[:12]}"
+        for index, rule in enumerate(self._rules, start=1):
+            rule.priority = index
+        existing = self.service.alarm_skill_presets.get(preset_id) if self._loaded_id else None
+        preset = AlarmSkillPreset(
+            preset_id=preset_id,
+            account_id=self.account_id,
+            name=self.name_var.get().strip(),
+            enabled=bool(self.enabled_var.get()),
+            rules=copy.deepcopy(self._rules),
+            preferred_hint_levels=list(existing.preferred_hint_levels) if existing else [5, 4],
+            no_match_policy=self.POLICY_LABELS.get(self.policy_var.get(), "pause"),
+            metadata=dict(existing.metadata) if existing else {},
+        )
+        errors = self.service.validate_alarm_skill_preset(preset)
+        if errors:
+            messagebox.showwarning("方案无效", "\n".join(f"· {item}" for item in errors), parent=self)
+            return
+        self.service.alarm_skill_presets.save(preset)
+        self._loaded_id = preset_id
+        self.status_label.configure(text=f"已保存：{preset.name}")
+        self._reload_presets(select_id=preset_id)
+        if self.on_changed is not None:
+            self.on_changed()
+
+    def _delete_selected(self) -> None:
+        preset_id = self._preset_map.get(self.preset_combo.get())
+        if not preset_id or not messagebox.askyesno("删除方案", "确定删除选中的闹钟技能方案吗？", parent=self):
+            return
+        self.service.alarm_skill_presets.delete(preset_id)
+        self._loaded_id = None
+        self._reload_presets()
+        if self.on_changed is not None:
+            self.on_changed()
+
+    def _close(self) -> None:
+        try:
+            self.grab_release()
+        except tk.TclError:
+            pass
+        self.destroy()
+
+
+class EndingSkillPresetDialog(tk.Toplevel):
+    def __init__(self, parent, service: "AppService", account_id: str, on_changed=None) -> None:
+        super().__init__(parent)
+        self.service = service
+        self.account_id = account_id
+        self.on_changed = on_changed
+        self._preset_map: dict[str, str] = {}
+        self._loaded_id: str | None = None
+        self._rules: list[SkillPresetRule] = []
+        self._skill_image_paths, self._skill_names = _catalog_asset_maps(service, "ending_skill")
+        self.title("结局技能方案")
+        self.configure(bg=COLORS["background"])
+        self.transient(parent.winfo_toplevel())
+        self.minsize(820, 560)
+        self.protocol("WM_DELETE_WINDOW", self._close)
+
+        tk.Label(self, text="结局技能方案", bg=COLORS["background"], fg=COLORS["text"], font=("Microsoft YaHei UI", 15, "bold")).pack(anchor="w", padx=20, pady=(16, 2))
+        tk.Label(
+            self,
+            text="按一级至四级处理学习与白色技能进阶，并为尚未购买的高优先级技能预留点数。",
+            bg=COLORS["background"],
+            fg=COLORS["muted"],
+            font=("Microsoft YaHei UI", 9),
+        ).pack(anchor="w", padx=20, pady=(0, 10))
+
+        bar = tk.Frame(self, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
+        bar.pack(fill="x", padx=20, pady=(0, 10))
+        ttk.Label(bar, text="已保存方案", style="Card.TLabel").pack(side="left", padx=(12, 6), pady=9)
+        self.preset_combo = ttk.Combobox(bar, state="readonly", width=38)
+        self.preset_combo.pack(side="left")
+        self.preset_combo.bind("<<ComboboxSelected>>", lambda _event: self._load_selected())
+        ttk.Button(bar, text="新建", style="Compact.TButton", command=self._new_preset).pack(side="left", padx=(8, 2))
+        ttk.Button(bar, text="删除", style="Compact.Danger.TButton", command=self._delete_selected).pack(side="left", padx=2)
+
+        detail = tk.Frame(self, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
+        detail.pack(fill="both", expand=True, padx=20)
+        identity = tk.Frame(detail, bg=COLORS["surface"])
+        identity.pack(fill="x", padx=12, pady=(12, 8))
+        ttk.Label(identity, text="方案名称", style="Card.TLabel").pack(side="left")
+        self.name_var = tk.StringVar(value="结局技能方案")
+        ttk.Entry(identity, textvariable=self.name_var, width=32).pack(side="left", padx=(6, 16))
+        self.enabled_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(identity, text="启用此方案", variable=self.enabled_var).pack(side="left")
+
+        toolbar = tk.Frame(detail, bg=COLORS["surface"])
+        toolbar.pack(fill="x", padx=12, pady=(0, 5))
+        ttk.Button(toolbar, text="从技能库添加", style="Compact.Accent.TButton", command=self._add_from_catalog).pack(side="left")
+        ttk.Button(toolbar, text="手动添加 ID", style="Compact.TButton", command=self._manual_add).pack(side="left", padx=(6, 0))
+        ttk.Button(toolbar, text="编辑规则", style="Compact.TButton", command=self._edit_selected).pack(side="left", padx=(6, 0))
+        ttk.Button(toolbar, text="移除", style="Compact.Danger.TButton", command=self._remove_selected).pack(side="left", padx=(6, 0))
+        ttk.Button(toolbar, text="上移", style="Compact.TButton", command=lambda: self._move_selected(-1)).pack(side="left", padx=(6, 0))
+        ttk.Button(toolbar, text="下移", style="Compact.TButton", command=lambda: self._move_selected(1)).pack(side="left", padx=(6, 0))
+        self.rules_tree = ttk.Treeview(
+            detail,
+            columns=("stage", "kind", "priority", "name", "upgrade", "reserve"),
+            show=("tree", "headings"),
+            height=10,
+            selectmode="browse",
+        )
+        self.rules_tree.heading("#0", text="技能图像")
+        self.rules_tree.column("#0", width=52, minwidth=48, stretch=False, anchor="center")
+        columns = (
+            ("stage", "阶段", 62),
+            ("kind", "处理", 110),
+            ("priority", "顺序", 52),
+            ("name", "技能名称", 270),
+            ("upgrade", "进阶来源", 170),
+            ("reserve", "预留", 52),
+        )
+        for key, label, width in columns:
+            self.rules_tree.heading(key, text=label)
+            self.rules_tree.column(key, width=width, anchor="center" if key in {"stage", "priority", "reserve"} else "w")
+        self.rules_tree.pack(fill="both", expand=True, padx=12, pady=(0, 8))
+        self._rule_loader = TreeThumbnailLoader(
+            self.rules_tree,
+            service.paths.cache_dir,
+            size=(24, 24),
+            cache_subdir="preset_skill_icons",
+        )
+        ttk.Label(
+            detail,
+            text="技能价格、提示等级、獲得済和可购买状态在育成运行时重新读取；编辑器只保存方案与顺序。",
+            style="CardMuted.TLabel",
+        ).pack(anchor="w", padx=12, pady=(0, 8))
+
+        actions = tk.Frame(self, bg=COLORS["background"])
+        actions.pack(fill="x", padx=20, pady=12)
+        ttk.Button(actions, text="保存方案", style="Accent.TButton", command=self._save).pack(side="left")
+        self.status_label = ttk.Label(actions, text="", style="Muted.TLabel")
+        self.status_label.pack(side="left", padx=10)
+        ttk.Button(actions, text="关闭", command=self._close).pack(side="right")
+        self._reload_presets()
+        _center_dialog(self, parent, 920, 630)
+        self.grab_set()
+
+    def _reload_presets(self, select_id: str | None = None) -> None:
+        presets = self.service.ending_skill_presets.list(self.account_id)
+        self._preset_map = {f"{item.name} · {item.preset_id[-6:]}": item.preset_id for item in presets}
+        self.preset_combo.configure(values=list(self._preset_map))
+        if select_id:
+            label = next((key for key, value in self._preset_map.items() if value == select_id), "")
+            if label:
+                self.preset_combo.set(label)
+                self._load_selected()
+                return
+        if self._preset_map:
+            self.preset_combo.set(next(iter(self._preset_map)))
+            self._load_selected()
+        else:
+            self.preset_combo.set("")
+            self._new_preset()
+
+    def _load_selected(self) -> None:
+        preset_id = self._preset_map.get(self.preset_combo.get())
+        preset = self.service.ending_skill_presets.get(preset_id) if preset_id else None
+        if preset is None:
+            return
+        self._loaded_id = preset.preset_id
+        self.name_var.set(preset.name)
+        self.enabled_var.set(bool(preset.enabled))
+        self._rules = copy.deepcopy(preset.rules)
+        self._refresh_tree()
+
+    def _new_preset(self) -> None:
+        self._loaded_id = None
+        self.name_var.set("结局技能方案")
+        self.enabled_var.set(False)
+        self._rules = []
+        self._refresh_tree()
+        self.status_label.configure(text="正在新建方案")
+
+    def _refresh_tree(self) -> None:
+        self.rules_tree.delete(*self.rules_tree.get_children())
+        if not self._rules:
+            self.rules_tree.insert("", "end", iid="empty", text="", values=("—", "尚未添加技能", "—", "—", "—", "—"))
+            self._rule_loader.set_items([])
+            return
+        for index, rule in enumerate(self._rules):
+            self.rules_tree.insert(
+                "",
+                "end",
+                iid=str(index),
+                text="",
+                values=(
+                    f"第 {rule.stage_level} 阶段",
+                    SKILL_KIND_NAMES.get(rule.kind, rule.kind),
+                    rule.priority,
+                    rule.display_name_snapshot or "—",
+                    self._skill_names.get(rule.upgrade_from_id, rule.upgrade_from_id or "—"),
+                    "是" if rule.reserve_first else "否",
+                ),
+            )
+        self._rule_loader.set_items(
+            [
+                CardViewItem(
+                    key=rule.skill_id,
+                    title=rule.display_name_snapshot,
+                    subtitle="",
+                    image_path=self._skill_image_paths.get(rule.skill_id),
+                )
+                for rule in self._rules
+            ]
+        )
+
+    def _add_candidates(self, candidates: list[PresetCatalogCandidate]) -> None:
+        existing = {rule.skill_id for rule in self._rules}
+        for candidate in candidates:
+            if candidate.internal_id in existing:
+                continue
+            self._rules.append(
+                SkillPresetRule(
+                    skill_id=candidate.internal_id,
+                    display_name_snapshot=candidate.display_name,
+                    priority=len(self._rules) + 1,
+                    stage_level=1,
+                    kind="purchase",
+                    metadata={"source_category": candidate.category},
+                )
+            )
+            existing.add(candidate.internal_id)
+        self._refresh_tree()
+
+    def _add_from_catalog(self) -> None:
+        dialog = PresetCatalogPickerDialog(self, self.service, "ending_skill", "从技能库添加结局技能")
+        self.wait_window(dialog)
+        self._add_candidates(dialog.result)
+
+    def _manual_add(self) -> None:
+        skill_id = simpledialog.askstring("手动添加技能", "技能内部 ID：", parent=self)
+        if not skill_id or not skill_id.strip():
+            return
+        self._add_candidates([PresetCatalogCandidate(skill_id.strip(), skill_id.strip(), "skill")])
+
+    def _selected_index(self) -> int | None:
+        selection = self.rules_tree.selection()
+        if not selection or not selection[0].isdigit():
+            return None
+        index = int(selection[0])
+        return index if 0 <= index < len(self._rules) else None
+
+    def _edit_selected(self) -> None:
+        index = self._selected_index()
+        if index is None:
+            return
+        dialog = SkillRuleEditDialog(self, self._rules[index], ending=True)
+        self.wait_window(dialog)
+        if dialog.result is not None:
+            self._rules[index] = dialog.result
+            self._refresh_tree()
+
+    def _remove_selected(self) -> None:
+        index = self._selected_index()
+        if index is not None:
+            self._rules.pop(index)
+            self._refresh_tree()
+
+    def _move_selected(self, delta: int) -> None:
+        index = self._selected_index()
+        if index is None:
+            return
+        target = index + int(delta)
+        if target not in range(len(self._rules)):
+            return
+        self._rules[index], self._rules[target] = self._rules[target], self._rules[index]
+        self._refresh_tree()
+        self.rules_tree.selection_set(str(target))
+
+    def _save(self) -> None:
+        preset_id = self._loaded_id or f"ending_skill_{uuid.uuid4().hex[:12]}"
+        for index, rule in enumerate(self._rules, start=1):
+            rule.priority = index
+        existing = self.service.ending_skill_presets.get(preset_id) if self._loaded_id else None
+        preset = EndingSkillPreset(
+            preset_id=preset_id,
+            account_id=self.account_id,
+            name=self.name_var.get().strip(),
+            enabled=bool(self.enabled_var.get()),
+            rules=copy.deepcopy(self._rules),
+            metadata=dict(existing.metadata) if existing else {},
+        )
+        errors = self.service.validate_ending_skill_preset(preset)
+        if errors:
+            messagebox.showwarning("方案无效", "\n".join(f"· {item}" for item in errors), parent=self)
+            return
+        self.service.ending_skill_presets.save(preset)
+        self._loaded_id = preset_id
+        self.status_label.configure(text=f"已保存：{preset.name}")
+        self._reload_presets(select_id=preset_id)
+        if self.on_changed is not None:
+            self.on_changed()
+
+    def _delete_selected(self) -> None:
+        preset_id = self._preset_map.get(self.preset_combo.get())
+        if not preset_id or not messagebox.askyesno("删除方案", "确定删除选中的结局技能方案吗？", parent=self):
+            return
+        self.service.ending_skill_presets.delete(preset_id)
+        self._loaded_id = None
+        self._reload_presets()
+        if self.on_changed is not None:
+            self.on_changed()
+
+    def _close(self) -> None:
+        try:
+            self.grab_release()
+        except tk.TclError:
+            pass
+        self.destroy()
+
+
+class FactorTargetEditDialog(tk.Toplevel):
+    def __init__(self, parent: tk.Misc, target: InheritanceFactorTarget) -> None:
+        super().__init__(parent)
+        self.target = copy.deepcopy(target)
+        self.result: InheritanceFactorTarget | None = None
+        self.title("编辑因子目标")
+        self.configure(bg=COLORS["background"])
+        self.transient(parent.winfo_toplevel())
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+        body = tk.Frame(self, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
+        body.pack(fill="both", expand=True, padx=16, pady=16)
+        tk.Label(body, text=target.display_name_snapshot or target.factor_id, bg=COLORS["surface"], fg=COLORS["text"], font=("Microsoft YaHei UI", 12, "bold")).grid(row=0, column=0, columnspan=2, sticky="w", padx=14, pady=(14, 2))
+        tk.Label(body, text=target.factor_id, bg=COLORS["surface"], fg=COLORS["muted"], font=("Microsoft YaHei UI", 9)).grid(row=1, column=0, columnspan=2, sticky="w", padx=14, pady=(0, 10))
+        self.priority_var = tk.StringVar(value=str(target.priority))
+        self.count_var = tk.StringVar(value=str(target.min_count))
+        self.level_var = tk.StringVar(value=str(target.min_level))
+        for row, (label, variable, low, high) in enumerate(
+            (
+                ("优先级（1 最高）", self.priority_var, 1, 4),
+                ("最低数量", self.count_var, 1, 9),
+                ("最低等级", self.level_var, 1, 5),
+            ),
+            start=2,
+        ):
+            ttk.Label(body, text=label, style="Card.TLabel").grid(row=row, column=0, sticky="w", padx=14, pady=6)
+            tk.Spinbox(body, from_=low, to=high, textvariable=variable, width=10, relief="flat", bg="white").grid(row=row, column=1, sticky="w", pady=6)
+        self.enabled_var = tk.BooleanVar(value=bool(target.enabled))
+        ttk.Checkbutton(body, text="启用此因子目标", variable=self.enabled_var).grid(row=5, column=1, sticky="w", pady=6)
+        actions = tk.Frame(self, bg=COLORS["background"])
+        actions.pack(fill="x", padx=16, pady=(0, 14))
+        ttk.Button(actions, text="确定", style="Accent.TButton", command=self._confirm).pack(side="right")
+        ttk.Button(actions, text="取消", command=self._cancel).pack(side="right", padx=8)
+        _center_dialog(self, parent, 480, 320)
+        self.grab_set()
+
+    def _confirm(self) -> None:
+        try:
+            priority = int(self.priority_var.get())
+            count = int(self.count_var.get())
+            level = int(self.level_var.get())
+        except ValueError:
+            messagebox.showerror("数值无效", "优先级、数量和等级必须是整数。", parent=self)
+            return
+        if priority not in range(1, 5) or count < 1 or level not in range(1, 6):
+            messagebox.showwarning("数值范围无效", "优先级须为 1～4，数量须大于 0，等级须为 1～5。", parent=self)
+            return
+        target = copy.deepcopy(self.target)
+        target.priority = priority
+        target.min_count = count
+        target.min_level = level
+        target.enabled = bool(self.enabled_var.get())
+        self.result = target
+        self.destroy()
+
+    def _cancel(self) -> None:
+        self.result = None
+        self.destroy()
+
+
+class StarRequirementEditDialog(tk.Toplevel):
+    def __init__(self, parent: tk.Misc, requirement: InheritanceStarRequirement) -> None:
+        super().__init__(parent)
+        self.requirement = copy.deepcopy(requirement)
+        self.result: InheritanceStarRequirement | None = None
+        self.title("编辑星级要求")
+        self.configure(bg=COLORS["background"])
+        self.transient(parent.winfo_toplevel())
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+        body = tk.Frame(self, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
+        body.pack(fill="both", expand=True, padx=16, pady=16)
+        type_names = {
+            FactorType.BLUE.value: "蓝色因子",
+            FactorType.PINK.value: "粉色因子",
+            FactorType.GREEN.value: "绿色因子",
+        }
+        self._type_map = {label: value for value, label in type_names.items()}
+        self.type_var = tk.StringVar(value=type_names.get(requirement.factor_type.value, "粉色因子"))
+        self.stars_var = tk.StringVar(value=str(requirement.min_stars))
+        self.factor_var = tk.StringVar(value=requirement.factor_id)
+        ttk.Label(body, text="因子类型", style="Card.TLabel").grid(row=0, column=0, sticky="w", padx=14, pady=(14, 6))
+        ttk.Combobox(body, textvariable=self.type_var, values=list(self._type_map), state="readonly", width=18).grid(row=0, column=1, sticky="w", pady=(14, 6), padx=(0, 14))
+        ttk.Label(body, text="最低星级", style="Card.TLabel").grid(row=1, column=0, sticky="w", padx=14, pady=6)
+        tk.Spinbox(body, from_=0, to=9, textvariable=self.stars_var, width=10, relief="flat", bg="white").grid(row=1, column=1, sticky="w", pady=6)
+        ttk.Label(body, text="指定因子 ID（可选）", style="Card.TLabel").grid(row=2, column=0, sticky="w", padx=14, pady=6)
+        ttk.Entry(body, textvariable=self.factor_var, width=28).grid(row=2, column=1, sticky="ew", pady=6, padx=(0, 14))
+        actions = tk.Frame(self, bg=COLORS["background"])
+        actions.pack(fill="x", padx=16, pady=(0, 14))
+        ttk.Button(actions, text="确定", style="Accent.TButton", command=self._confirm).pack(side="right")
+        ttk.Button(actions, text="取消", command=self._cancel).pack(side="right", padx=8)
+        _center_dialog(self, parent, 480, 260)
+        self.grab_set()
+
+    def _confirm(self) -> None:
+        try:
+            stars = int(self.stars_var.get() or "0")
+        except ValueError:
+            messagebox.showerror("星级无效", "最低星级必须是 0～9 的整数。", parent=self)
+            return
+        if stars not in range(10):
+            messagebox.showwarning("星级无效", "最低星级必须在 0～9 之间。", parent=self)
+            return
+        requirement = copy.deepcopy(self.requirement)
+        requirement.factor_type = FactorType(self._type_map.get(self.type_var.get(), FactorType.PINK.value))
+        requirement.min_stars = stars
+        requirement.factor_id = self.factor_var.get().strip()
+        self.result = requirement
+        self.destroy()
+
+    def _cancel(self) -> None:
+        self.result = None
+        self.destroy()
+
+
+class InheritanceFactorPresetDialog(tk.Toplevel):
+    COMPLETION_LABELS = {"最接近目标的一组": "closest", "必须完全满足目标": "exact"}
+    SPECIFIED_LABELS = {"不指定": "", "蓝色因子": "blue", "粉色因子": "pink"}
+
+    def __init__(self, parent, service: "AppService", account_id: str, on_changed=None) -> None:
+        super().__init__(parent)
+        self.service = service
+        self.account_id = account_id
+        self.on_changed = on_changed
+        self._preset_map: dict[str, str] = {}
+        self._loaded_id: str | None = None
+        self._targets: list[InheritanceFactorTarget] = []
+        self._star_requirements: list[InheritanceStarRequirement] = []
+        self.title("继承因子预设")
+        self.configure(bg=COLORS["background"])
+        self.transient(parent.winfo_toplevel())
+        self.minsize(880, 650)
+        self.protocol("WM_DELETE_WINDOW", self._close)
+
+        tk.Label(self, text="继承因子预设", bg=COLORS["background"], fg=COLORS["text"], font=("Microsoft YaHei UI", 15, "bold")).pack(anchor="w", padx=20, pady=(14, 2))
+        tk.Label(
+            self,
+            text="维护白色因子优先级、最低数量／等级、粉绿蓝星级要求与可选指定因子；复杂过滤接口已预留。",
+            bg=COLORS["background"],
+            fg=COLORS["muted"],
+            font=("Microsoft YaHei UI", 9),
+        ).pack(anchor="w", padx=20, pady=(0, 8))
+
+        bar = tk.Frame(self, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
+        bar.pack(fill="x", padx=20, pady=(0, 8))
+        ttk.Label(bar, text="已保存预设", style="Card.TLabel").pack(side="left", padx=(12, 6), pady=8)
+        self.preset_combo = ttk.Combobox(bar, state="readonly", width=36)
+        self.preset_combo.pack(side="left")
+        self.preset_combo.bind("<<ComboboxSelected>>", lambda _event: self._load_selected())
+        ttk.Button(bar, text="新建", style="Compact.TButton", command=self._new_preset).pack(side="left", padx=(8, 2))
+        ttk.Button(bar, text="删除", style="Compact.Danger.TButton", command=self._delete_selected).pack(side="left", padx=2)
+
+        detail = tk.Frame(self, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
+        detail.pack(fill="both", expand=True, padx=20)
+        identity = tk.Frame(detail, bg=COLORS["surface"])
+        identity.pack(fill="x", padx=12, pady=(10, 4))
+        ttk.Label(identity, text="预设名称", style="Card.TLabel").pack(side="left")
+        self.name_var = tk.StringVar(value="继承因子预设")
+        ttk.Entry(identity, textvariable=self.name_var, width=26).pack(side="left", padx=(6, 12))
+        self.enabled_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(identity, text="启用", variable=self.enabled_var).pack(side="left")
+        ttk.Label(identity, text="完成策略", style="Card.TLabel").pack(side="left", padx=(12, 5))
+        self.completion_var = tk.StringVar(value="最接近目标的一组")
+        ttk.Combobox(identity, textvariable=self.completion_var, values=list(self.COMPLETION_LABELS), state="readonly", width=18).pack(side="left")
+
+        specified = tk.Frame(detail, bg=COLORS["surface"])
+        specified.pack(fill="x", padx=12, pady=(2, 5))
+        ttk.Label(specified, text="指定因子", style="Card.TLabel").pack(side="left")
+        self.specified_type_var = tk.StringVar(value="不指定")
+        ttk.Combobox(specified, textvariable=self.specified_type_var, values=list(self.SPECIFIED_LABELS), state="readonly", width=14).pack(side="left", padx=(6, 10))
+        ttk.Label(specified, text="因子 ID", style="Card.TLabel").pack(side="left")
+        self.specified_id_var = tk.StringVar()
+        ttk.Entry(specified, textvariable=self.specified_id_var, width=32).pack(side="left", padx=(6, 0))
+
+        ttk.Label(detail, text="目标白色因子", style="Section.TLabel").pack(anchor="w", padx=12, pady=(6, 2))
+        target_bar = tk.Frame(detail, bg=COLORS["surface"])
+        target_bar.pack(fill="x", padx=12, pady=(0, 3))
+        ttk.Button(target_bar, text="从白因子库添加", style="Compact.Accent.TButton", command=self._add_targets_from_catalog).pack(side="left")
+        ttk.Button(target_bar, text="手动添加 ID", style="Compact.TButton", command=self._manual_add_target).pack(side="left", padx=(6, 0))
+        ttk.Button(target_bar, text="编辑", style="Compact.TButton", command=self._edit_target).pack(side="left", padx=(6, 0))
+        ttk.Button(target_bar, text="移除", style="Compact.Danger.TButton", command=self._remove_target).pack(side="left", padx=(6, 0))
+        ttk.Button(target_bar, text="上移", style="Compact.TButton", command=lambda: self._move_target(-1)).pack(side="left", padx=(6, 0))
+        ttk.Button(target_bar, text="下移", style="Compact.TButton", command=lambda: self._move_target(1)).pack(side="left", padx=(6, 0))
+        self.target_tree = ttk.Treeview(detail, columns=("priority", "id", "name", "count", "level", "state"), show="headings", height=6, selectmode="browse")
+        for key, label, width in (("priority", "优先级", 62), ("id", "因子 ID", 160), ("name", "名称快照", 300), ("count", "最低数量", 78), ("level", "最低等级", 78), ("state", "状态", 64)):
+            self.target_tree.heading(key, text=label)
+            self.target_tree.column(key, width=width, anchor="center" if key in {"priority", "count", "level", "state"} else "w")
+        self.target_tree.pack(fill="both", expand=True, padx=12, pady=(0, 5))
+
+        star_header = tk.Frame(detail, bg=COLORS["surface"])
+        star_header.pack(fill="x", padx=12, pady=(3, 2))
+        ttk.Label(star_header, text="星级要求", style="Section.TLabel").pack(side="left")
+        ttk.Button(star_header, text="新增要求", style="Compact.TButton", command=self._add_star_requirement).pack(side="right")
+        ttk.Button(star_header, text="编辑", style="Compact.TButton", command=self._edit_star_requirement).pack(side="right", padx=(0, 4))
+        ttk.Button(star_header, text="移除", style="Compact.Danger.TButton", command=self._remove_star_requirement).pack(side="right", padx=(0, 4))
+        self.star_tree = ttk.Treeview(detail, columns=("type", "stars", "factor"), show="headings", height=3, selectmode="browse")
+        for key, label, width in (("type", "因子类型", 120), ("stars", "最低星级", 90), ("factor", "指定因子 ID", 250)):
+            self.star_tree.heading(key, text=label)
+            self.star_tree.column(key, width=width, anchor="center" if key in {"type", "stars"} else "w")
+        self.star_tree.pack(fill="x", padx=12, pady=(0, 7))
+
+        actions = tk.Frame(self, bg=COLORS["background"])
+        actions.pack(fill="x", padx=20, pady=10)
+        ttk.Button(actions, text="保存预设", style="Accent.TButton", command=self._save).pack(side="left")
+        self.status_label = ttk.Label(actions, text="", style="Muted.TLabel")
+        self.status_label.pack(side="left", padx=10)
+        ttk.Button(actions, text="关闭", command=self._close).pack(side="right")
+        self._reload_presets()
+        _center_dialog(self, parent, 960, 720)
+        self.grab_set()
+
+    def _reload_presets(self, select_id: str | None = None) -> None:
+        presets = self.service.inheritance_factor_presets.list(self.account_id)
+        self._preset_map = {f"{item.name} · {item.preset_id[-6:]}": item.preset_id for item in presets}
+        self.preset_combo.configure(values=list(self._preset_map))
+        if select_id:
+            label = next((key for key, value in self._preset_map.items() if value == select_id), "")
+            if label:
+                self.preset_combo.set(label)
+                self._load_selected()
+                return
+        if self._preset_map:
+            self.preset_combo.set(next(iter(self._preset_map)))
+            self._load_selected()
+        else:
+            self.preset_combo.set("")
+            self._new_preset()
+
+    def _load_selected(self) -> None:
+        preset_id = self._preset_map.get(self.preset_combo.get())
+        preset = self.service.inheritance_factor_presets.get(preset_id) if preset_id else None
+        if preset is None:
+            return
+        self._loaded_id = preset.preset_id
+        self.name_var.set(preset.name)
+        self.enabled_var.set(bool(preset.enabled))
+        self.completion_var.set(next((label for label, value in self.COMPLETION_LABELS.items() if value == preset.completion_mode), "最接近目标的一组"))
+        self.specified_type_var.set(next((label for label, value in self.SPECIFIED_LABELS.items() if value == preset.specified_factor_type), "不指定"))
+        self.specified_id_var.set(preset.specified_factor_id)
+        self._targets = copy.deepcopy(preset.targets)
+        self._star_requirements = copy.deepcopy(preset.star_requirements)
+        self._refresh_trees()
+
+    def _new_preset(self) -> None:
+        self._loaded_id = None
+        self.name_var.set("继承因子预设")
+        self.enabled_var.set(False)
+        self.completion_var.set("最接近目标的一组")
+        self.specified_type_var.set("不指定")
+        self.specified_id_var.set("")
+        self._targets = []
+        self._star_requirements = []
+        self._refresh_trees()
+        self.status_label.configure(text="正在新建预设")
+
+    @staticmethod
+    def _factor_type_label(value: FactorType) -> str:
+        return {FactorType.BLUE: "蓝色因子", FactorType.PINK: "粉色因子", FactorType.GREEN: "绿色因子"}.get(value, value.value)
+
+    def _refresh_trees(self) -> None:
+        self.target_tree.delete(*self.target_tree.get_children())
+        if not self._targets:
+            self.target_tree.insert("", "end", iid="empty", values=("—", "尚未添加因子目标", "—", "—", "—", "—"))
+        else:
+            for index, target in enumerate(self._targets):
+                self.target_tree.insert("", "end", iid=str(index), values=(target.priority, target.factor_id, target.display_name_snapshot or "—", target.min_count, target.min_level, "启用" if target.enabled else "停用"))
+        self.star_tree.delete(*self.star_tree.get_children())
+        if not self._star_requirements:
+            self.star_tree.insert("", "end", iid="empty", values=("—", "—", "—"))
+        else:
+            for index, requirement in enumerate(self._star_requirements):
+                self.star_tree.insert("", "end", iid=str(index), values=(self._factor_type_label(requirement.factor_type), requirement.min_stars, requirement.factor_id or "—"))
+
+    def _append_targets(self, candidates: list[PresetCatalogCandidate]) -> None:
+        existing = {target.factor_id for target in self._targets}
+        for candidate in candidates:
+            if candidate.internal_id in existing:
+                continue
+            self._targets.append(
+                InheritanceFactorTarget(
+                    factor_id=candidate.internal_id,
+                    display_name_snapshot=candidate.display_name,
+                    priority=min(4, len(self._targets) + 1),
+                    metadata={"source_category": candidate.category},
+                )
+            )
+            existing.add(candidate.internal_id)
+        self._refresh_trees()
+
+    def _add_targets_from_catalog(self) -> None:
+        dialog = PresetCatalogPickerDialog(self, self.service, "inheritance_factor", "从白因子库添加目标")
+        self.wait_window(dialog)
+        self._append_targets(dialog.result)
+
+    def _manual_add_target(self) -> None:
+        factor_id = simpledialog.askstring("手动添加因子", "白色因子内部 ID：", parent=self)
+        if not factor_id or not factor_id.strip():
+            return
+        self._append_targets([PresetCatalogCandidate(factor_id.strip(), factor_id.strip(), "white_factor")])
+
+    def _selected_target_index(self) -> int | None:
+        selection = self.target_tree.selection()
+        if not selection or not selection[0].isdigit():
+            return None
+        index = int(selection[0])
+        return index if 0 <= index < len(self._targets) else None
+
+    def _edit_target(self) -> None:
+        index = self._selected_target_index()
+        if index is None:
+            return
+        dialog = FactorTargetEditDialog(self, self._targets[index])
+        self.wait_window(dialog)
+        if dialog.result is not None:
+            self._targets[index] = dialog.result
+            self._refresh_trees()
+
+    def _remove_target(self) -> None:
+        index = self._selected_target_index()
+        if index is not None:
+            self._targets.pop(index)
+            self._refresh_trees()
+
+    def _move_target(self, delta: int) -> None:
+        index = self._selected_target_index()
+        if index is None:
+            return
+        target = index + int(delta)
+        if target not in range(len(self._targets)):
+            return
+        self._targets[index], self._targets[target] = self._targets[target], self._targets[index]
+        self._refresh_trees()
+        self.target_tree.selection_set(str(target))
+
+    def _selected_star_index(self) -> int | None:
+        selection = self.star_tree.selection()
+        if not selection or not selection[0].isdigit():
+            return None
+        index = int(selection[0])
+        return index if 0 <= index < len(self._star_requirements) else None
+
+    def _add_star_requirement(self) -> None:
+        dialog = StarRequirementEditDialog(self, InheritanceStarRequirement(FactorType.PINK, 0))
+        self.wait_window(dialog)
+        if dialog.result is not None:
+            self._star_requirements.append(dialog.result)
+            self._refresh_trees()
+
+    def _edit_star_requirement(self) -> None:
+        index = self._selected_star_index()
+        if index is None:
+            return
+        dialog = StarRequirementEditDialog(self, self._star_requirements[index])
+        self.wait_window(dialog)
+        if dialog.result is not None:
+            self._star_requirements[index] = dialog.result
+            self._refresh_trees()
+
+    def _remove_star_requirement(self) -> None:
+        index = self._selected_star_index()
+        if index is not None:
+            self._star_requirements.pop(index)
+            self._refresh_trees()
+
+    def _save(self) -> None:
+        preset_id = self._loaded_id or f"inheritance_factor_{uuid.uuid4().hex[:12]}"
+        existing = self.service.inheritance_factor_presets.get(preset_id) if self._loaded_id else None
+        preset = InheritanceFactorPreset(
+            preset_id=preset_id,
+            account_id=self.account_id,
+            name=self.name_var.get().strip(),
+            enabled=bool(self.enabled_var.get()),
+            targets=copy.deepcopy(self._targets),
+            star_requirements=copy.deepcopy(self._star_requirements),
+            completion_mode=self.COMPLETION_LABELS.get(self.completion_var.get(), "closest"),
+            specified_factor_type=self.SPECIFIED_LABELS.get(self.specified_type_var.get(), ""),
+            specified_factor_id=self.specified_id_var.get().strip(),
+            metadata=dict(existing.metadata) if existing else {},
+        )
+        errors = self.service.validate_inheritance_factor_preset(preset)
+        if errors:
+            messagebox.showwarning("预设无效", "\n".join(f"· {item}" for item in errors), parent=self)
+            return
+        self.service.inheritance_factor_presets.save(preset)
+        self._loaded_id = preset_id
+        self.status_label.configure(text=f"已保存：{preset.name}")
+        self._reload_presets(select_id=preset_id)
+        if self.on_changed is not None:
+            self.on_changed()
+
+    def _delete_selected(self) -> None:
+        preset_id = self._preset_map.get(self.preset_combo.get())
+        if not preset_id or not messagebox.askyesno("删除预设", "确定删除选中的继承因子预设吗？", parent=self):
+            return
+        self.service.inheritance_factor_presets.delete(preset_id)
+        self._loaded_id = None
+        self._reload_presets()
+        if self.on_changed is not None:
+            self.on_changed()
+
+    def _close(self) -> None:
+        try:
+            self.grab_release()
+        except tk.TclError:
+            pass
+        self.destroy()
