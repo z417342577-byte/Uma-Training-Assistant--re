@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from uma_assistant.runtime.resources import bundled_image_convert_script
+from uma_assistant.runtime.subprocess_utils import silent_windows_subprocess_kwargs
 
 
 class LlmError(RuntimeError):
@@ -54,10 +55,24 @@ def _image_data_url(image_path: str | Path) -> str:
             raise LlmError("BMP 转换脚本不可用")
         temporary = Path(tempfile.gettempdir()) / f"uma-llm-{os.getpid()}-{path.stem}.png"
         completed = subprocess.run(
-            ["powershell.exe", "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script), "-InputPath", str(path.resolve()), "-OutputPath", str(temporary)],
+            [
+                "powershell.exe",
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(script),
+                "-InputPath",
+                str(path.resolve()),
+                "-OutputPath",
+                str(temporary),
+            ],
             capture_output=True,
             timeout=30,
             check=False,
+            **silent_windows_subprocess_kwargs(),
         )
         if completed.returncode != 0 or not temporary.is_file():
             raise LlmError("无法把 BMP 截图转换为 PNG")

@@ -22,6 +22,7 @@ PW_RENDERFULLCONTENT = 0x00000002
 SW_RESTORE = 9
 SW_SHOW = 5
 GA_ROOT = 2
+MONITOR_DEFAULTTONEAREST = 0x00000002
 SRCCOPY = 0x00CC0020
 DIB_RGB_COLORS = 0
 BI_RGB = 0
@@ -55,6 +56,26 @@ class RECT(ctypes.Structure):
 
 class POINT(ctypes.Structure):
     _fields_ = [("x", wt.LONG), ("y", wt.LONG)]
+
+
+class WINDOWPLACEMENT(ctypes.Structure):
+    _fields_ = [
+        ("length", wt.UINT),
+        ("flags", wt.UINT),
+        ("showCmd", wt.UINT),
+        ("ptMinPosition", POINT),
+        ("ptMaxPosition", POINT),
+        ("rcNormalPosition", RECT),
+    ]
+
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wt.DWORD),
+        ("rcMonitor", RECT),
+        ("rcWork", RECT),
+        ("dwFlags", wt.DWORD),
+    ]
 
 
 class BITMAPINFOHEADER(ctypes.Structure):
@@ -127,6 +148,20 @@ class WindowInfo:
     iconic: bool
 
 
+@dataclass(frozen=True, slots=True)
+class WindowPlacementInfo:
+    flags: int
+    show_command: int
+    min_x: int
+    min_y: int
+    max_x: int
+    max_y: int
+    normal_left: int
+    normal_top: int
+    normal_right: int
+    normal_bottom: int
+
+
 def _configure_win32() -> None:
     if not IS_WINDOWS:
         return
@@ -138,6 +173,16 @@ def _configure_win32() -> None:
     user32.IsWindow.restype = wt.BOOL
     user32.IsIconic.argtypes = [wt.HWND]
     user32.IsIconic.restype = wt.BOOL
+    user32.IsZoomed.argtypes = [wt.HWND]
+    user32.IsZoomed.restype = wt.BOOL
+    user32.GetWindowPlacement.argtypes = [wt.HWND, ctypes.POINTER(WINDOWPLACEMENT)]
+    user32.GetWindowPlacement.restype = wt.BOOL
+    user32.SetWindowPlacement.argtypes = [wt.HWND, ctypes.POINTER(WINDOWPLACEMENT)]
+    user32.SetWindowPlacement.restype = wt.BOOL
+    user32.MonitorFromWindow.argtypes = [wt.HWND, wt.DWORD]
+    user32.MonitorFromWindow.restype = wt.HANDLE
+    user32.GetMonitorInfoW.argtypes = [wt.HANDLE, ctypes.POINTER(MONITORINFO)]
+    user32.GetMonitorInfoW.restype = wt.BOOL
     user32.GetWindowTextLengthW.argtypes = [wt.HWND]
     user32.GetWindowTextLengthW.restype = ctypes.c_int
     user32.GetWindowTextW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
@@ -154,6 +199,7 @@ def _configure_win32() -> None:
     user32.PrintWindow.argtypes = [wt.HWND, wt.HDC, wt.UINT]
     user32.PrintWindow.restype = wt.BOOL
     user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
+    user32.ShowWindow.restype = wt.BOOL
     user32.SetForegroundWindow.argtypes = [wt.HWND]
     user32.BringWindowToTop.argtypes = [wt.HWND]
     user32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.UINT]
@@ -279,6 +325,18 @@ def is_window(hwnd: int) -> bool:
     return bool(IS_WINDOWS and user32.IsWindow(hwnd))
 
 
+def is_window_visible(hwnd: int) -> bool:
+    return bool(IS_WINDOWS and user32.IsWindowVisible(hwnd))
+
+
+def is_iconic(hwnd: int) -> bool:
+    return bool(IS_WINDOWS and user32.IsIconic(hwnd))
+
+
+def is_zoomed(hwnd: int) -> bool:
+    return bool(IS_WINDOWS and user32.IsZoomed(hwnd))
+
+
 def client_rect(hwnd: int) -> tuple[int, int]:
     if not IS_WINDOWS:
         raise RuntimeError("Win32 仅在 Windows 可用")
@@ -310,6 +368,71 @@ def move_window(hwnd: int, x: int, y: int, width: int, height: int) -> None:
     flags = SWP_NOREDRAW | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOCOPYBITS | SWP_NOSENDCHANGING | SWP_NOOWNERZORDER
     if not user32.SetWindowPos(hwnd, None, int(x), int(y), int(width), int(height), flags):
         raise OSError(ctypes.get_last_error(), "SetWindowPos failed")
+
+
+def window_placement(hwnd: int) -> WindowPlacementInfo:
+    if not IS_WINDOWS:
+        raise RuntimeError("Win32 仅在 Windows 可用")
+    placement = WINDOWPLACEMENT()
+    placement.length = ctypes.sizeof(WINDOWPLACEMENT)
+    if not user32.GetWindowPlacement(hwnd, ctypes.byref(placement)):
+        raise OSError(ctypes.get_last_error(), "GetWindowPlacement failed")
+    return WindowPlacementInfo(
+        flags=int(placement.flags),
+        show_command=int(placement.showCmd),
+        min_x=int(placement.ptMinPosition.x),
+        min_y=int(placement.ptMinPosition.y),
+        max_x=int(placement.ptMaxPosition.x),
+        max_y=int(placement.ptMaxPosition.y),
+        normal_left=int(placement.rcNormalPosition.left),
+        normal_top=int(placement.rcNormalPosition.top),
+        normal_right=int(placement.rcNormalPosition.right),
+        normal_bottom=int(placement.rcNormalPosition.bottom),
+    )
+
+
+def set_window_placement(hwnd: int, info: WindowPlacementInfo) -> None:
+    if not IS_WINDOWS:
+        raise RuntimeError("Win32 仅在 Windows 可用")
+    placement = WINDOWPLACEMENT()
+    placement.length = ctypes.sizeof(WINDOWPLACEMENT)
+    placement.flags = int(info.flags)
+    placement.showCmd = int(info.show_command)
+    placement.ptMinPosition = POINT(int(info.min_x), int(info.min_y))
+    placement.ptMaxPosition = POINT(int(info.max_x), int(info.max_y))
+    placement.rcNormalPosition = RECT(
+        int(info.normal_left),
+        int(info.normal_top),
+        int(info.normal_right),
+        int(info.normal_bottom),
+    )
+    if not user32.SetWindowPlacement(hwnd, ctypes.byref(placement)):
+        raise OSError(ctypes.get_last_error(), "SetWindowPlacement failed")
+
+
+def monitor_rects(hwnd: int) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int]]:
+    if not IS_WINDOWS:
+        raise RuntimeError("Win32 仅在 Windows 可用")
+    monitor = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+    if not monitor:
+        raise OSError(ctypes.get_last_error(), "MonitorFromWindow failed")
+    info = MONITORINFO()
+    info.cbSize = ctypes.sizeof(MONITORINFO)
+    if not user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+        raise OSError(ctypes.get_last_error(), "GetMonitorInfoW failed")
+    bounds = info.rcMonitor
+    work = info.rcWork
+    return (
+        (int(bounds.left), int(bounds.top), int(bounds.right - bounds.left), int(bounds.bottom - bounds.top)),
+        (int(work.left), int(work.top), int(work.right - work.left), int(work.bottom - work.top)),
+    )
+
+
+def show_window_normal(hwnd: int) -> None:
+    if not IS_WINDOWS:
+        raise RuntimeError("Win32 仅在 Windows 可用")
+    user32.ShowWindow(hwnd, SW_RESTORE)
+    time.sleep(0.08)
 
 
 def cursor_pos() -> tuple[int, int]:

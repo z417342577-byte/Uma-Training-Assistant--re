@@ -19,6 +19,7 @@ from typing import Any, Callable
 
 from PIL import Image, ImageOps
 
+from uma_assistant.ui.scroll_utils import CoalescedCanvasScroll
 from uma_assistant.ui.theme import COLORS
 
 
@@ -431,13 +432,14 @@ class _SupportCardCell:
         self._photo = None
         rarity = str(item.badge or item.metadata.get("rarity", "")).upper()
         accent = self.RARITY_COLORS.get(rarity, "#8A7F73")
+        missing_image = str(item.metadata.get("image_state") or "") == "missing"
         self.image_label.configure(
             image="",
-            text=f"{rarity or '?'}\n{item.metadata.get('command', '')}",
+            text="未匹配\n资料库" if missing_image else f"{rarity or '?'}\n加载中",
             width=6,
             height=2,
-            bg=accent,
-            fg="white",
+            bg="#D8D0C8" if missing_image else accent,
+            fg=COLORS["text"] if missing_image else "white",
         )
         max_title_chars = max(10, int(self.owner.card_width / 4.8))
         title = item.title if len(item.title) <= max_title_chars else item.title[: max_title_chars - 1] + "…"
@@ -542,7 +544,12 @@ class CardGridView(tk.Frame):
             highlightthickness=0,
             height=max(80, int(viewport_height)),
         )
-        self.scrollbar = ttk.Scrollbar(self.viewport, orient="vertical", command=self.canvas.yview)
+        self._canvas_scroll = CoalescedCanvasScroll(self, self.canvas)
+        self.scrollbar = ttk.Scrollbar(
+            self.viewport,
+            orient="vertical",
+            command=self._canvas_scroll.yview,
+        )
         self.scrollbar.pack(side="right", fill="y")
         self.canvas.pack(side="left", fill="both", expand=True)
         self.canvas.configure(yscrollcommand=self.scrollbar.set)
@@ -690,8 +697,7 @@ class CardGridView(tk.Frame):
         self.canvas.itemconfigure(self._body_window, width=event.width)
 
     def _scroll_mousewheel(self, event):
-        self.canvas.yview_scroll(int(-event.delta / 120), "units")
-        return "break"
+        return self._canvas_scroll.mousewheel(event)
 
     def _toggle(self, key: str) -> None:
         item = next((candidate for candidate in self._items if candidate.key == key), None)
@@ -729,6 +735,8 @@ class CardGridView(tk.Frame):
             except tk.TclError:
                 pass
             self._scroll_job = None
+        if hasattr(self, "_canvas_scroll"):
+            self._canvas_scroll.destroy()
         self._thumbs.destroy()
         super().destroy()
 

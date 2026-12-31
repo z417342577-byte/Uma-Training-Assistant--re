@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import os
 import struct
+import time
+import uuid
 import zlib
 from pathlib import Path
 
@@ -54,7 +57,32 @@ def _write_rgb_png(path: Path, width: int, height: int, raw_scanlines: bytes | b
     signature = b"\x89PNG\r\n\x1a\n"
     header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
     compressed = zlib.compress(bytes(raw_scanlines), 6)
-    path.write_bytes(signature + _png_chunk(b"IHDR", header) + _png_chunk(b"IDAT", compressed) + _png_chunk(b"IEND", b""))
+    _atomic_write_bytes(
+        path,
+        signature
+        + _png_chunk(b"IHDR", header)
+        + _png_chunk(b"IDAT", compressed)
+        + _png_chunk(b"IEND", b""),
+    )
+
+
+def _atomic_write_bytes(path: Path, payload: bytes) -> None:
+    """Replace a screenshot without truncating a file still held by WinRT OCR."""
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        temporary.write_bytes(payload)
+        for attempt in range(6):
+            try:
+                os.replace(temporary, path)
+                return
+            except OSError:
+                if attempt >= 5:
+                    raise
+                time.sleep(min(0.25, 0.02 * (attempt + 1)))
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def crop_rgb_png(source: str | Path, target: str | Path, box: tuple[float, float, float, float]) -> Path:

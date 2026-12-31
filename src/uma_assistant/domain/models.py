@@ -10,11 +10,11 @@ from .enums import (
     DeviceKind,
     FactorType,
     GameDisplayMode,
-    InheritanceSetupMode,
     NoItemPolicy,
     ScopeStatus,
     SelectionMode,
     StaminaTriggerMode,
+    TaskEntryMode,
 )
 
 
@@ -155,7 +155,7 @@ class AlarmSkillPreset:
     enabled: bool = False
     rules: list[SkillPresetRule] = field(default_factory=list)
     preferred_hint_levels: list[int] = field(default_factory=lambda: [5, 4])
-    no_match_policy: str = "pause"
+    no_match_policy: str = "continue_retry"
     metadata: dict[str, Any] = field(default_factory=dict)
     updated_at: datetime = field(default_factory=utc_now)
 
@@ -202,6 +202,8 @@ class InheritanceFactorPreset:
     completion_mode: str = "closest"
     specified_factor_type: str = ""
     specified_factor_id: str = ""
+    specified_factor_type_secondary: str = ""
+    specified_factor_id_secondary: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
     updated_at: datetime = field(default_factory=utc_now)
 
@@ -212,15 +214,12 @@ class MultiRoundTask:
     name: str
     account_id: str | None = None
     task_version: int = 1
+    entry_mode: str = TaskEntryMode.NEW_TRAINING.value
     execution_target: ExecutionTarget = field(default_factory=ExecutionTarget)
     character_id: str = ""
     scenario_id: str = ""
-    support_loadout_id: str = ""
     inheritance_loadout_id: str = ""
     game_inheritance_preset_ready: bool = False
-    inheritance_setup_mode: str = InheritanceSetupMode.LAST_USED.value
-    inheritance_set_index: int = 1
-    inheritance_slot_index: int = 1
     game_support_preset_ready: bool = False
     game_auto_setting_ready: bool = False
     race_schedule_preset_id: str = ""
@@ -254,6 +253,8 @@ class AssistantSettings:
     startup_backend_id: str = "steam_pc"
     startup_device_id: str = ""
     display_mode: str = GameDisplayMode.LANDSCAPE.value
+    target_game_client_size: str = "keep_current"
+    saved_game_client_sizes: list[str] = field(default_factory=list)
     auto_reconnect: bool = True
     reconnect_interval_seconds: int = 5
     max_wait_seconds: int = 60
@@ -390,3 +391,15 @@ class ScanResult:
     message: str
     errors: list[str] = field(default_factory=list)
     details: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class CurrentConfigurationScan:
+    """Offline snapshot of the support deck and inheritance parents in game."""
+
+    account_id: str
+    scenario_id: str = ""
+    support_cards: list[dict[str, Any]] = field(default_factory=list)
+    parents: list[dict[str, Any]] = field(default_factory=list)
+    metadata: dict[str, Any] = field(default_factory=dict)
+    scanned_at: datetime = field(default_factory=utc_now)

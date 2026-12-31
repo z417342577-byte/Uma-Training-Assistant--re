@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from uma_assistant.runtime.resources import bundled_windows_ocr_script
+from uma_assistant.runtime.subprocess_utils import silent_windows_subprocess_kwargs
 
 
 class OcrError(RuntimeError):
@@ -78,15 +79,6 @@ class PersistentOcrProcess:
             "-Server",
         ]
 
-    @staticmethod
-    def _startup_info():
-        if os.name != "nt":
-            return None
-        info = subprocess.STARTUPINFO()
-        info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-        info.wShowWindow = 0
-        return info
-
     def _start_locked(self) -> None:
         if self._closed:
             raise OcrError("Windows OCR 常驻进程已经关闭")
@@ -102,8 +94,9 @@ class PersistentOcrProcess:
             "bufsize": 1,
         }
         if os.name == "nt":
-            kwargs["creationflags"] = self.CREATE_NO_WINDOW
-            kwargs["startupinfo"] = self._startup_info()
+            kwargs.update(
+                silent_windows_subprocess_kwargs(extra_creationflags=self.CREATE_NO_WINDOW)
+            )
         process = self._process_factory(self._command(), **kwargs)
         process_id = getattr(process, "pid", 0)
         self._process = process

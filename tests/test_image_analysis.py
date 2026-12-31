@@ -17,6 +17,7 @@ from uma_assistant.recognition.image_analysis import (
     color_ratio,
     crop_region,
     difference_hash,
+    frames_are_visually_unchanged,
     hamming_distance_hex,
     roi_mean_difference,
 )
@@ -107,6 +108,23 @@ class ImageAnalysisTests(unittest.TestCase):
         captured = CapturedViewport(2, 2, 8, "BGRA", bgra.tobytes())
         converted = captured_to_bgr(captured)
         self.assertTrue(np.array_equal(converted, bgr))
+
+    def test_visual_frame_comparison_ignores_noise_and_detects_scroll(self) -> None:
+        base = np.full((180, 120, 3), 180, dtype=np.uint8)
+        for index, top in enumerate(range(8, 172, 22)):
+            base[top : top + 10, 10:110] = (
+                30 + index * 17,
+                80 + index * 11,
+                210 - index * 13,
+            )
+        noise = (np.indices(base.shape[:2]).sum(axis=0) % 3 - 1).astype(np.int16)
+        noisy = np.clip(base.astype(np.int16) + noise[..., None], 0, 255).astype(np.uint8)
+        self.assertFalse(np.array_equal(base, noisy))
+        self.assertTrue(frames_are_visually_unchanged(base, noisy))
+
+        shifted = np.full_like(base, 180)
+        shifted[18:] = base[:-18]
+        self.assertFalse(frames_are_visually_unchanged(base, shifted))
 
 
 if __name__ == "__main__":

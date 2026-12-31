@@ -1,3 +1,3 @@
-from .app import DesktopApp
+from .app import DesktopApp, run_desktop
 
-__all__ = ["DesktopApp"]
+__all__ = ["DesktopApp", "run_desktop"]

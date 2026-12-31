@@ -59,11 +59,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.command in (None, "ui"):
-        from uma_assistant.ui import DesktopApp
+        from uma_assistant.ui import run_desktop
 
-        app = DesktopApp()
-        app.mainloop()
-        return 0
+        return 0 if run_desktop() else 1
     service = AppService()
     if args.command == "doctor":
         from uma_assistant.recognition.image_analysis import image_dependency_versions

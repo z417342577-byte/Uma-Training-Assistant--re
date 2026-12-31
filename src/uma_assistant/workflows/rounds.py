@@ -29,8 +29,6 @@ def decide_next_action(task, outcome: RoundOutcome) -> tuple[NextAction, str]:
         return NextAction.PAUSE, "result_not_safely_saved"
     if outcome.factor_meets_target and outcome.saved_safely:
         return NextAction.GO_HOME_SUCCESS, "target_met_and_saved"
-    if outcome.alarms_used >= task.max_alarm_per_run:
-        return NextAction.GO_HOME_STOP, "alarm_limit_reached"
     if outcome.round_number >= task.max_rounds:
         return NextAction.GO_HOME_STOP, "max_rounds_reached"
     return NextAction.RUN_AGAIN, "continue_next_round"

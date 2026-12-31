@@ -10,7 +10,13 @@ from typing import Any
 
 from uma_assistant.devices.base import NormalizedPoint
 from uma_assistant.domain.layout import display_mode_label, normalize_display_mode
-from uma_assistant.recognition.image_analysis import captured_to_bgr, crop_region, difference_hash
+from uma_assistant.recognition.image_analysis import (
+    captured_to_bgr,
+    crop_region,
+    difference_hash,
+    frames_are_visually_unchanged,
+    load_bgr,
+)
 from uma_assistant.recognition.uma_pages import (
     classify_uma_page,
     compact_ocr_text,
@@ -61,6 +67,23 @@ HALL_DETAIL_CROP = (0.125, 0.04, 0.33, 0.92)
 TRAINING_RESULT_DETAIL_TARGET = NormalizedPoint(0.421, 0.416)
 TRAINING_DETAIL_INHERITANCE_TAB_TARGET = NormalizedPoint(0.288, 0.430)
 TRAINING_DETAIL_CROP = (0.13, 0.02, 0.315, 0.935)
+TRAINING_PREPARATION_SUPPORT_TARGET = NormalizedPoint(0.38, 0.61)
+TRAINING_PREPARATION_INHERITANCE_TARGET = NormalizedPoint(0.38, 0.83)
+INHERITANCE_PARENT_TARGETS: tuple[tuple[str, NormalizedPoint], ...] = (
+    ("inheritance_formation.parent1", NormalizedPoint(0.172, 0.612)),
+    ("inheritance_formation.parent2", NormalizedPoint(0.321, 0.612)),
+)
+INHERITANCE_PARENT_HOLD_MS = 900
+INHERITANCE_FACTOR_LIST_CROP = (0.54, 0.06, 0.33, 0.90)
+INHERITANCE_PARENT_AVATAR_CROP = (0.557, 0.128, 0.043, 0.076)
+INHERITANCE_FACTOR_DRAG_START = NormalizedPoint(0.72, 0.79)
+INHERITANCE_FACTOR_DRAG_END = NormalizedPoint(0.72, 0.24)
+INHERITANCE_FACTOR_DRAG_DURATION_MS = 450
+INHERITANCE_FACTOR_LIST_MAX_STAGES = 32
+INHERITANCE_FACTOR_TABS: tuple[tuple[str, NormalizedPoint], ...] = (
+    ("1人目", NormalizedPoint(0.634, 0.080)),
+    ("2人目", NormalizedPoint(0.786, 0.080)),
+)
 CHARACTER_GRID_COLUMN_FRACTIONS = (0.125, 0.315, 0.505, 0.70, 0.89)
 CHARACTER_GRID_ROW_FRACTIONS = (0.125, 0.31, 0.49, 0.67, 0.855)
 CHARACTER_SCAN_DRAG_START = NormalizedPoint(0.28, 0.68)
@@ -106,6 +129,7 @@ class VisionInventoryScanner:
         control=None,
         fingerprint_index=None,
         character_avatar_matcher=None,
+        support_card_matcher=None,
         display_mode: str = "landscape",
         max_tokens: int = 1600,
     ) -> None:
@@ -124,6 +148,7 @@ class VisionInventoryScanner:
         self.control = control
         self.fingerprint_index = fingerprint_index
         self.character_avatar_matcher = character_avatar_matcher
+        self.support_card_matcher = support_card_matcher
         self._session_support_fingerprints: dict[tuple[str, str], dict[str, Any]] = {}
         self.display_mode = normalize_display_mode(display_mode)
         self.max_tokens = min(8192, max(256, int(max_tokens)))
@@ -216,6 +241,30 @@ class VisionInventoryScanner:
             self.click_executor.click(point, action_id=name, label=label, expected_page=expected_page)
         else:
             backend.tap(point)
+
+    def _long_press(
+        self,
+        backend,
+        name: str,
+        default: tuple[float, float],
+        label: str,
+        *,
+        duration_ms: int,
+        expected_page: str = "",
+    ) -> None:
+        point = self._point(name, default)
+        if self.click_executor is not None:
+            executor = getattr(self.click_executor, "long_press", None)
+            if callable(executor):
+                executor(
+                    point,
+                    duration_ms=duration_ms,
+                    action_id=name,
+                    label=label,
+                    expected_page=expected_page,
+                )
+                return
+        backend.long_press(point, duration_ms=duration_ms)
 
     @staticmethod
     def _int(value: Any, default: int = 0) -> int:
@@ -1035,6 +1084,343 @@ class VisionInventoryScanner:
             result.stopped_reason = "completed"
         return self._finish_scan_result(result)
 
+    def _support_record_from_item(self, item: Any, position: int, *, via: str) -> dict[str, Any] | None:
+        if item is None:
+            return None
+        if isinstance(item, dict):
+            internal_id = str(item.get("internal_id") or "")
+            display_name = str(item.get("canonical_name") or item.get("canonical_japanese_name") or "")
+            metadata = dict(item.get("metadata") or {})
+        else:
+            internal_id = str(getattr(item, "internal_id", "") or "")
+            display_name = str(getattr(item, "canonical_name", "") or "")
+            metadata = dict(getattr(item, "metadata", {}) or {})
+        if not internal_id or not display_name:
+            return None
+        return {
+            "catalog_card_id": internal_id,
+            "display_name": display_name,
+            "rarity": str(metadata.get("rarity") or "").upper(),
+            "card_type": str(metadata.get("command") or ""),
+            "position": position,
+            "confidence": 1.0 if via == "catalog_exact" else 0.9,
+            "metadata": {"match_source": via},
+        }
+
+    def _match_support_formation_lines(self, lines: list[str]) -> list[dict[str, Any]]:
+        if self.support_card_matcher is None:
+            return []
+        records: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for raw in lines:
+            text = str(raw or "").strip()
+            if not text or len(text) < 2:
+                continue
+            try:
+                item = self.support_card_matcher(text)
+            except Exception:
+                item = None
+            record = self._support_record_from_item(
+                item,
+                len(records) + 1,
+                via="offline_catalog",
+            )
+            if record is None or record["catalog_card_id"] in seen:
+                continue
+            seen.add(record["catalog_card_id"])
+            records.append(record)
+            if len(records) >= 6:
+                break
+        return records
+
+    def _support_formation_prompt(self) -> tuple[str, str]:
+        system = (
+            "你是《赛马娘》日语客户端的当前支援卡编成读取器。只读取当前编成页左侧六张支援卡"
+            "（五张自身卡与一个好友借卡位）的名称/标题，不点击任何卡片，不读取详情页，不推测未显示的卡。"
+            "忽略右侧菜单和无关文字。只返回紧凑 JSON，不要 Markdown 或解释："
+            '{"page_type":"support_formation","support_cards":[{"position":1,"display_name":"[标题] 角色名"}],"confidence":0.0}。'
+            "每个 position 对应 1～6 号编成栏位；无法辨认的栏位不要编造。"
+        )
+        return system, "读取当前支援卡编成中的六张支援卡并严格返回 JSON。"
+
+    def _analyze_support_formation_with_llm(
+        self,
+        screenshot: Path,
+        crop: Path,
+        ocr_hint: str,
+    ) -> tuple[list[dict[str, Any]], str]:
+        if self.llm_client is None:
+            return [], "未配置视觉模型，且本地 OCR 未能匹配六张支援卡"
+        system_prompt, user_prompt = self._support_formation_prompt()
+        last_error = "模型没有返回当前支援卡编成"
+        for attempt in range(self.parse_attempts):
+            prompt = user_prompt
+            if attempt:
+                prompt += "\n上一次回复未通过结构校验，请只返回包含 support_cards 数组的 JSON 对象。"
+            if ocr_hint:
+                prompt += f"\nWindows OCR 辅助线索（可能有误）：{ocr_hint}"
+            try:
+                data = self.llm_client.complete_json(
+                    crop,
+                    system_prompt=system_prompt,
+                    user_prompt=prompt,
+                    max_tokens=self.max_tokens,
+                    attempts=1,
+                )
+            except Exception as exc:
+                last_error = str(exc)
+                if attempt + 1 < self.parse_attempts:
+                    time.sleep(min(0.5 * (attempt + 1), 1.5))
+                continue
+            page_type = str(data.get("page_type") or "").casefold()
+            entries = data.get("support_cards") or data.get("cards") or data.get("records") or []
+            if page_type not in {"support_formation", "formation", "support"} or not isinstance(entries, list):
+                last_error = f"模型未确认支援卡编成页（page_type={page_type or 'unknown'}）"
+                continue
+            records: list[dict[str, Any]] = []
+            seen: set[str] = set()
+            for raw in entries:
+                if not isinstance(raw, dict):
+                    continue
+                display_name = str(
+                    raw.get("display_name")
+                    or raw.get("card_name")
+                    or raw.get("name")
+                    or raw.get("title")
+                    or ""
+                ).strip()
+                if not display_name:
+                    continue
+                try:
+                    item = self.support_card_matcher(display_name) if self.support_card_matcher else None
+                except Exception:
+                    item = None
+                record = self._support_record_from_item(
+                    item,
+                    self._int(raw.get("position"), len(records) + 1),
+                    via="vision_plus_offline_catalog",
+                )
+                if record is None or record["catalog_card_id"] in seen:
+                    continue
+                if raw.get("confidence") is not None:
+                    try:
+                        record["confidence"] = float(raw["confidence"])
+                    except (TypeError, ValueError):
+                        pass
+                seen.add(record["catalog_card_id"])
+                records.append(record)
+                if len(records) >= 6:
+                    break
+            if records:
+                return records, ""
+            last_error = "模型返回了空支援卡列表或无法与离线库匹配"
+        return [], last_error
+
+    def scan_support_formation(
+        self,
+        account_id: str,
+        backend,
+        screenshots_dir: str | Path,
+        *,
+        open_page: bool = True,
+    ) -> InventoryScanResult:
+        """Read the six configured support cards without opening card details."""
+
+        result = InventoryScanResult(scan_type="support_formation", account_id=account_id)
+        directory = Path(screenshots_dir)
+        if open_page:
+            self._click(
+                backend,
+                "training_preparation.support_page",
+                (TRAINING_PREPARATION_SUPPORT_TARGET.x, TRAINING_PREPARATION_SUPPORT_TARGET.y),
+                "打开育成准备的支援卡页面",
+                "training_preparation",
+            )
+            time.sleep(self.settle_seconds)
+        self._checkpoint("support_formation:capture")
+        captured = backend.capture_game_viewport()
+        screenshot = save_bgra_png(
+            directory / "scan-support-formation-0001.png",
+            captured,
+        )
+        result.screenshots.append(str(screenshot))
+        result.screens += 1
+        ocr_lines: list[str] = []
+        if self.ocr_engine is not None:
+            try:
+                recognized = self.ocr_engine.recognize(screenshot, language="ja")
+                ocr_lines = [line.text.strip() for line in recognized.lines if line.text.strip()]
+            except Exception:
+                ocr_lines = []
+        records = self._match_support_formation_lines(ocr_lines)
+        if len(records) < 6:
+            crop = crop_rgb_png(
+                screenshot,
+                directory / "scan-support-formation-0001-crop.png",
+                self._box("support_formation.crop", (0.02, 0.02, 0.48, 0.92)),
+            )
+            llm_records, error = self._analyze_support_formation_with_llm(
+                screenshot,
+                crop,
+                "；".join(ocr_lines[:40]),
+            )
+            if llm_records:
+                records = llm_records
+            elif error:
+                result.warnings.append(f"支援卡编成页读取不完整：{error}")
+        result.records = records[:6]
+        if len(result.records) < 6:
+            result.warnings.append(f"仅识别到 {len(result.records)} / 6 张编成支援卡")
+        if not result.records:
+            result.stopped_reason = "parse_failed"
+        else:
+            result.stopped_reason = "completed" if len(result.records) >= 6 else "partial"
+        self._event(
+            "inventory_scan.support_formation_completed",
+            "支援卡编成页读取完成",
+            cards=len(result.records),
+            method="offline_ocr" if len(records) >= 6 and not any(
+                item.get("metadata", {}).get("match_source") == "vision_plus_offline_catalog"
+                for item in records
+            ) else "vision_plus_offline_catalog",
+        )
+        return self._finish_scan_result(result)
+
+    def scan_inheritance_formation(
+        self,
+        account_id: str,
+        backend,
+        screenshots_dir: str | Path,
+        *,
+        open_page: bool = True,
+    ) -> InventoryScanResult:
+        """Scan 1人目/2人目 factor panels by dragging inside the right-side list."""
+
+        result = InventoryScanResult(scan_type="inheritance_formation", account_id=account_id)
+        directory = Path(screenshots_dir)
+        if open_page:
+            self._click(
+                backend,
+                "training_preparation.inheritance_page",
+                (
+                    TRAINING_PREPARATION_INHERITANCE_TARGET.x,
+                    TRAINING_PREPARATION_INHERITANCE_TARGET.y,
+                ),
+                "打开育成准备的种马编成页面",
+                "training_preparation",
+            )
+            time.sleep(self.settle_seconds)
+        system_prompt, user_prompt = self._inheritance_factor_list_prompt()
+        for index, (tab_name, tab_target) in enumerate(INHERITANCE_FACTOR_TABS, start=1):
+            self._checkpoint(f"inheritance_formation:tab:{index}:select")
+            self._click(
+                backend,
+                f"inheritance_factor_list.tab{index}",
+                (tab_target.x, tab_target.y),
+                f"切换到{tab_name}继承因子列表",
+                "inheritance_formation",
+            )
+            time.sleep(self.settle_seconds)
+            groups, screenshots, warnings, reached_bottom = self._scan_inheritance_factor_tab(
+                backend,
+                directory,
+                index,
+                system_prompt,
+                user_prompt,
+            )
+            result.screens += len(screenshots)
+            result.screenshots.extend(str(screenshot) for screenshot in screenshots)
+            result.warnings.extend(warnings)
+            if not reached_bottom:
+                result.warnings.append(
+                    f"{tab_name}在 {INHERITANCE_FACTOR_LIST_MAX_STAGES} 屏安全上限前未确认滚动到底，继承因子可能不完整"
+                )
+            if not groups:
+                result.warnings.append(f"{tab_name}未读取到继承因子")
+                continue
+            parent = groups[0]
+            if screenshots:
+                self._match_inheritance_parent_avatar(
+                    directory,
+                    index,
+                    parent,
+                    screenshots[0],
+                )
+            entry = {
+                "parent_index": index,
+                "display_name": str(
+                    parent.get("display_name")
+                    or parent.get("avatar_hint")
+                    or f"{tab_name}亲本"
+                ),
+                "variant": str(parent.get("variant") or ""),
+                "factors": list(parent.get("factors") or []),
+                "grandparents": [dict(item) for item in groups[1:]],
+                "metadata": {
+                    "detail_source": "inheritance_factor_list",
+                    "source_tab": tab_name,
+                    "catalog_card_id": str(parent.get("catalog_card_id") or ""),
+                    "dress_id": str(parent.get("dress_id") or ""),
+                    "local_image": str(parent.get("local_image") or ""),
+                    "avatar_hint": str(parent.get("avatar_hint") or ""),
+                    "avatar_match_score": float(parent.get("avatar_match_score") or 0.0),
+                },
+            }
+            result.records.append(entry)
+            if len(groups) != 3:
+                result.warnings.append(
+                    f"{tab_name}读取到 {len(groups)} 组继承因子（预期 3 组）"
+                )
+        grandparent_total = sum(
+            len(item.get("grandparents") or []) for item in result.records
+        )
+        all_tabs_reached_bottom = len(result.records) >= 2 and not any(
+            "未确认滚动到底" in warning for warning in result.warnings
+        )
+        result.stopped_reason = "completed" if all_tabs_reached_bottom and grandparent_total >= 4 else (
+            "partial" if result.records else "parse_failed"
+        )
+        self._event(
+            "inventory_scan.inheritance_formation_completed",
+            "种马编成右侧继承因子列表读取完成",
+            parents=len(result.records),
+            grandparents=grandparent_total,
+        )
+        return self._finish_scan_result(result)
+
+    def _match_inheritance_parent_avatar(
+        self,
+        directory: Path,
+        tab_index: int,
+        parent: dict[str, Any],
+        screenshot: Path,
+    ) -> None:
+        """Identify only the top parent avatar; ancestor avatars are intentionally ignored."""
+
+        matcher = self.character_avatar_matcher
+        if matcher is None or getattr(matcher, "available_count", 0) <= 0:
+            return
+        try:
+            avatar_crop = crop_rgb_png(
+                screenshot,
+                directory / f"scan-inheritance-parent-avatar-slot{tab_index}.png",
+                self._box(
+                    "inheritance_factor_list.parent_avatar_crop",
+                    INHERITANCE_PARENT_AVATAR_CROP,
+                ),
+            )
+            match = matcher.match(load_bgr(avatar_crop))
+        except Exception:
+            match = None
+        if match is None:
+            return
+        parent["display_name"] = match.character_name
+        parent["variant"] = match.title
+        parent["catalog_card_id"] = match.card_id
+        parent["dress_id"] = match.dress_id
+        parent["local_image"] = match.local_image
+        parent["avatar_match_score"] = round(float(match.score), 3)
+
     def _hall_detail_prompt(self) -> tuple[str, str]:
         system = (
             "你是《赛马娘》日语客户端的殿堂马娘详情页抽取器。当前必须读取“継承”页签，而不是スキル或育成情報页。"
@@ -1045,6 +1431,194 @@ class VisionInventoryScanner:
             "rank 读取顶部评价等级，rating 读取顶部整数评价点；看不清时 rank 留空、rating 填 0。"
         )
         return system, "读取当前殿堂马娘的“継承”页因子列表并严格返回 JSON。"
+
+    def _inheritance_formation_detail_prompt(self) -> tuple[str, str]:
+        system = (
+            "你是《赛马娘》日语客户端的种马编成继承页读取器。当前已点击一个亲本头像，"
+            "并切换到该亲本的“継承”页签。弹窗顶部始终显示当前亲本资料，中下部是可滚动因子区。"
+            "滚动前“因子”下只显示当前亲本自己的因子；继续向下滚动出现“継承元”分组，"
+            "其中从上到下依次是两名祖亲的头像及各自因子。"
+            "只读取当前截图里实际可见的内容，忽略右侧日志栏、底部菜单和空白，不猜测被遮挡内容。"
+            "只返回紧凑 JSON，不要 Markdown、解释或推理过程。固定结构："
+            '{"page_type":"uma_detail","hall_of_fame":{"display_name":"当前亲本本名",'
+            '"variant":"[皮肤标题]","factors":[{"name":"当前亲本因子","stars":1,"kind":"blue/red/green/white"}],'
+            '"grandparents":[{"slot":1,"display_name":"祖亲本名，若画面没有文字可留空",'
+            '"avatar_hint":"左侧圆形头像的简要外观描述",'
+            '"factors":[{"name":"祖亲因子","stars":1,"kind":"blue/red/green/white"}]}],'
+            '"confidence":0.0},"confidence":0.0}。'
+            "hall_of_fame.factors 只填“継承元”标题上方、当前亲本自己的因子；若当前截图已经滚到祖亲区域，"
+            "不要重复填写不属于当前亲本的因子。grandparents 只填本截图中“継承元”下实际可见的祖亲分组，"
+            "按页面从上到下排列；若这一屏只看见一名祖亲，就只返回一个对象；若尚未滚到“継承元”，返回空数组。"
+            "每个祖亲的 factors 只填该圆形头像下方同一组内可见的因子。蓝色是基础能力，红色是适性，"
+            "绿色是固有，白色是普通/技能/比赛等因子。"
+        )
+        return system, "分别读取当前截图中当前亲本与可见祖亲分组的“継承”页因子，并严格返回 JSON。"
+
+    def _inheritance_factor_list_prompt(self) -> tuple[str, str]:
+        system = (
+            "你是《赛马娘》日语客户端的育成准备继承因子列表读取器。当前只读取右侧“因子一覧”面板，"
+            "面板上方有“1人目”和“2人目”两个页签。当前页签的纵向列表依次显示 3 名种马："
+            "第 1 名为已选亲本，后 2 名为其祖亲。每组通常以左侧圆形头像开始，后面是该种马的因子行。"
+            "只读取当前截图中实际可见的内容，不猜测被遮挡或尚未滚动到的因子。"
+            "只返回紧凑 JSON，不要 Markdown、解释或推理过程。固定结构："
+            '{"page_type":"inheritance_factor_list","active_tab":"1人目或2人目",'
+            '"horses":[{"starts_new_group":true,"display_name":"若画面有名字则填写，否则留空","avatar_hint":"头像简要外观",'
+            '"factors":[{"name":"因子名","stars":1,"kind":"blue/red/green/white"}]}],'
+            '"confidence":0.0}。'
+            "horses 必须按当前截图中从上到下的顺序列出实际可见的种马分组；同一屏可能只出现 1 组或跨越多组。"
+            "不要把不同种马的因子合并到同一 factors；若某组只露出部分，只填写当前可见的完整因子行。"
+            "左侧圆形头像出现的位置标记一匹新种马：看到新头像时 starts_new_group=true。"
+            "若截图顶部直接出现因子行、没有与之对应的新头像，说明它们是上一屏最后一匹种马的续行，"
+            "此时单列一个 starts_new_group=false 的分组，不要把续行误判为新的种马；"
+            "同一屏后续再出现新头像时，后续分组重新设为 starts_new_group=true。"
+            "蓝色是基础能力因子，红色是适性因子，绿色是固有因子，白色是技能／比赛／剧情等普通因子。"
+        )
+        return system, "读取右侧“因子一覧”当前滚动位置里可见的种马因子分组并严格返回 JSON。"
+
+    def _factor_panel_ocr_hint(self, image_path: Path) -> str:
+        if self.ocr_engine is None:
+            return ""
+        try:
+            result = self.ocr_engine.recognize(image_path, language="ja")
+        except Exception:
+            return ""
+        lines = [line.text.strip() for line in result.lines if line.text.strip()]
+        return "；".join(lines[:60])
+
+    def _analyze_inheritance_factor_panel(
+        self,
+        backend,
+        directory: Path,
+        tab_index: int,
+        stage_index: int,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> tuple[list[dict[str, Any]], str, Path, Path]:
+        captured = backend.capture_game_viewport()
+        screenshot = save_bgra_png(
+            directory / f"scan-inheritance-factors-slot{tab_index}-stage{stage_index + 1:02d}.png",
+            captured,
+        )
+        crop = crop_rgb_png(
+            screenshot,
+            directory / f"scan-inheritance-factors-slot{tab_index}-stage{stage_index + 1:02d}-crop.png",
+            self._box("inheritance_factor_list.crop", INHERITANCE_FACTOR_LIST_CROP),
+        )
+        ocr_hint = self._factor_panel_ocr_hint(crop)
+        last_error = "视觉模型没有返回继承因子列表"
+        request_max_tokens = self.max_tokens
+        for attempt in range(self.parse_attempts):
+            self._checkpoint(
+                f"inheritance_factor_list:{tab_index}:stage:{stage_index + 1}:llm:{attempt + 1}"
+            )
+            prompt = user_prompt
+            if attempt:
+                prompt += "\n上一次回复未通过结构校验，请只返回包含 horses 数组的 JSON 对象。"
+            if ocr_hint:
+                prompt += f"\nWindows OCR 辅助线索（可能有误，请与图像核对）：{ocr_hint}"
+            try:
+                data = self.llm_client.complete_json(
+                    crop,
+                    system_prompt=system_prompt,
+                    user_prompt=prompt,
+                    max_tokens=request_max_tokens,
+                    attempts=1,
+                )
+            except Exception as exc:
+                last_error = str(exc)
+                if "达到 max_tokens" in last_error:
+                    request_max_tokens = min(
+                        4096,
+                        max(request_max_tokens * 2, request_max_tokens + 400),
+                    )
+                if attempt + 1 < self.parse_attempts:
+                    time.sleep(min(0.5 * (attempt + 1), 1.5))
+                continue
+            raw_horses = data.get("horses") or data.get("groups") or data.get("records")
+            if not isinstance(raw_horses, list):
+                last_error = "模型响应缺少 horses 数组"
+                continue
+            groups = self._normalize_grandparents(raw_horses, limit=6)
+            if groups:
+                return groups, "", screenshot, crop
+            last_error = "当前因子列表截图未解析出可见种马分组"
+        return [], last_error, screenshot, crop
+
+    def _scan_inheritance_factor_tab(
+        self,
+        backend,
+        directory: Path,
+        tab_index: int,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> tuple[list[dict[str, Any]], list[Path], list[str], bool]:
+        groups: list[dict[str, Any]] = []
+        screenshots: list[Path] = []
+        warnings: list[str] = []
+        start = self._point(
+            "inheritance_factor_list.drag_start",
+            (INHERITANCE_FACTOR_DRAG_START.x, INHERITANCE_FACTOR_DRAG_START.y),
+        )
+        end = self._point(
+            "inheritance_factor_list.drag_end",
+            (INHERITANCE_FACTOR_DRAG_END.x, INHERITANCE_FACTOR_DRAG_END.y),
+        )
+        previous_crop: Path | None = None
+        unchanged_views = 0
+        reached_bottom = False
+        for stage in range(INHERITANCE_FACTOR_LIST_MAX_STAGES):
+            self._checkpoint(f"inheritance_factor_list:{tab_index}:capture:{stage + 1}")
+            visible_groups, error, screenshot, crop = self._analyze_inheritance_factor_panel(
+                backend,
+                directory,
+                tab_index,
+                stage,
+                system_prompt,
+                user_prompt,
+            )
+            screenshots.append(screenshot)
+            if previous_crop is not None and frames_are_visually_unchanged(previous_crop, crop):
+                unchanged_views += 1
+            else:
+                unchanged_views = 0
+            previous_crop = crop
+            if visible_groups:
+                for visible_index, group in enumerate(visible_groups):
+                    if (
+                        visible_index == 0
+                        and groups
+                        and not bool(group.get("starts_new_group", True))
+                    ):
+                        target = groups[-1]
+                        target["factors"] = self._merge_inheritance_factors(
+                            target.get("factors") or [],
+                            group.get("factors") or [],
+                        )
+                        if not target.get("display_name") and group.get("display_name"):
+                            target["display_name"] = group["display_name"]
+                        if not target.get("avatar_hint") and group.get("avatar_hint"):
+                            target["avatar_hint"] = group["avatar_hint"]
+                    else:
+                        self._merge_inheritance_grandparent(groups, group)
+            elif error:
+                warnings.append(f"第 {tab_index} 人目第 {stage + 1} 屏读取失败：{error}")
+            self._event(
+                "inventory_scan.inheritance_factor_stage",
+                "已读取右侧继承因子列表当前滚动位置",
+                tab=tab_index,
+                stage=stage + 1,
+                visible_groups=len(visible_groups),
+                merged_groups=len(groups),
+                unchanged_views=unchanged_views,
+            )
+            if unchanged_views >= 2:
+                reached_bottom = True
+                break
+            if stage + 1 >= INHERITANCE_FACTOR_LIST_MAX_STAGES:
+                break
+            backend.drag(start, end, duration_ms=INHERITANCE_FACTOR_DRAG_DURATION_MS)
+            time.sleep(self.settle_seconds)
+        return groups, screenshots, warnings, reached_bottom
 
     @staticmethod
     def _hall_payload(data: dict[str, Any]) -> dict[str, Any] | None:
@@ -1100,6 +1674,42 @@ class VisionInventoryScanner:
                 }
             )
         return factors
+
+    @classmethod
+    def _normalize_grandparents(cls, value: Any, *, limit: int = 2) -> list[dict[str, Any]]:
+        if not isinstance(value, list):
+            return []
+        grandparents: list[dict[str, Any]] = []
+        for index, item in enumerate(value, start=1):
+            if not isinstance(item, dict):
+                continue
+            factors = cls._normalize_factors(item.get("factors") or item.get("factor_list") or [])
+            display_name = str(
+                item.get("display_name")
+                or item.get("name")
+                or item.get("character_name")
+                or ""
+            ).strip()
+            if not display_name and not factors:
+                continue
+            grandparents.append(
+                {
+                    "slot": max(1, cls._int(item.get("slot", item.get("position", index)), index)),
+                    "relation": str(item.get("relation") or item.get("side") or "").strip(),
+                    "display_name": display_name,
+                    "variant": str(item.get("variant") or item.get("title") or "").strip(),
+                    "avatar_hint": str(
+                        item.get("avatar_hint")
+                        or item.get("avatar_description")
+                        or ""
+                    ).strip(),
+                    "starts_new_group": bool(item.get("starts_new_group", True)),
+                    "factors": factors,
+                }
+            )
+            if len(grandparents) >= max(1, int(limit)):
+                break
+        return grandparents
 
     def _analyze_hall_detail(
         self,
@@ -1167,6 +1777,20 @@ class VisionInventoryScanner:
             raw_character["factors"] = self._normalize_factors(
                 raw_character.get("factors", raw_character.get("factor_list", []))
             )
+            raw_grandparents = next(
+                (
+                    raw_character.get(key)
+                    for key in (
+                        "grandparents",
+                        "ancestors",
+                        "parent_factors",
+                        "inheritance_parents",
+                    )
+                    if raw_character.get(key) is not None
+                ),
+                None,
+            )
+            grandparents = self._normalize_grandparents(raw_grandparents)
             entry = self._normalize_entry("hall_of_fame", raw_character)
             if entry is None:
                 last_error = "殿堂马娘本名缺失、过长或结构无效"
@@ -1180,9 +1804,154 @@ class VisionInventoryScanner:
                 if attempt + 1 < self.parse_attempts:
                     time.sleep(min(0.6 * (attempt + 1), 2.0))
                 continue
+            if grandparents:
+                entry["grandparents"] = grandparents
             entry.setdefault("metadata", {})["detail_source"] = "hall_inheritance_tab"
             return entry, True, "", screenshot
         return None, False, last_error, screenshot
+
+    @staticmethod
+    def _factor_identity(factor: dict[str, Any]) -> tuple[str, int, str]:
+        return (
+            str(factor.get("name") or "").strip().casefold(),
+            VisionInventoryScanner._int(factor.get("stars")),
+            str(factor.get("kind") or "").strip().casefold(),
+        )
+
+    @classmethod
+    def _merge_inheritance_factors(
+        cls,
+        current: list[dict[str, Any]],
+        incoming: Any,
+    ) -> list[dict[str, Any]]:
+        merged = [dict(item) for item in current if isinstance(item, dict)]
+        seen = {cls._factor_identity(item) for item in merged}
+        for raw in incoming or []:
+            if not isinstance(raw, dict):
+                continue
+            factor = dict(raw)
+            identity = cls._factor_identity(factor)
+            if not identity[0] or identity in seen:
+                continue
+            seen.add(identity)
+            merged.append(factor)
+        return merged
+
+    @classmethod
+    def _merge_inheritance_grandparent(
+        cls,
+        groups: list[dict[str, Any]],
+        incoming: dict[str, Any],
+    ) -> None:
+        candidate = dict(incoming)
+        candidate_factors = cls._merge_inheritance_factors([], candidate.get("factors"))
+        candidate["factors"] = candidate_factors
+        candidate_name = str(candidate.get("display_name") or "").strip().casefold()
+        candidate_hint = str(candidate.get("avatar_hint") or "").strip().casefold()
+        candidate_signatures = {cls._factor_identity(item) for item in candidate_factors}
+        matched: dict[str, Any] | None = None
+        for existing in groups:
+            existing_name = str(existing.get("display_name") or "").strip().casefold()
+            existing_hint = str(existing.get("avatar_hint") or "").strip().casefold()
+            if candidate_name and existing_name and candidate_name == existing_name:
+                matched = existing
+                break
+            if candidate_hint and existing_hint and candidate_hint == existing_hint:
+                matched = existing
+                break
+            existing_signatures = {
+                cls._factor_identity(item) for item in existing.get("factors") or []
+            }
+            overlap = candidate_signatures & existing_signatures
+            smaller = min(len(candidate_signatures), len(existing_signatures))
+            if overlap and smaller and len(overlap) / smaller >= 0.5:
+                matched = existing
+                break
+        if matched is None:
+            groups.append(candidate)
+            return
+        matched["factors"] = cls._merge_inheritance_factors(
+            matched.get("factors") or [],
+            candidate_factors,
+        )
+        if not matched.get("display_name") and candidate.get("display_name"):
+            matched["display_name"] = candidate["display_name"]
+        if not matched.get("avatar_hint") and candidate.get("avatar_hint"):
+            matched["avatar_hint"] = candidate["avatar_hint"]
+
+    def _scan_inheritance_parent_detail(
+        self,
+        backend,
+        directory: Path,
+        base_index: int,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> tuple[dict[str, Any] | None, bool, str, list[Path]]:
+        """Capture top/current factors, scroll down, and merge both ancestor groups."""
+
+        screenshots: list[Path] = []
+        parent_entry: dict[str, Any] | None = None
+        parent_factors: list[dict[str, Any]] = []
+        grandparents: list[dict[str, Any]] = []
+        scroll_point = self._point("detail.inheritance_scroll", (0.30, 0.69))
+        scrolled = False
+        last_error = "无法读取当前亲本的继承页"
+        max_stages = 5
+        for stage in range(max_stages):
+            self._checkpoint(f"inheritance_detail:stage:{stage + 1}")
+            entry, is_detail, error, screenshot = self._analyze_hall_detail(
+                backend,
+                directory,
+                base_index + stage,
+                system_prompt,
+                user_prompt,
+            )
+            screenshots.append(screenshot)
+            if not is_detail or entry is None:
+                last_error = error
+                if stage == 0:
+                    return None, False, error, screenshots
+                break
+            if parent_entry is None:
+                parent_entry = dict(entry)
+            parent_factors = self._merge_inheritance_factors(
+                parent_factors,
+                entry.get("factors") or [],
+            )
+            for grandparent in entry.get("grandparents") or []:
+                if isinstance(grandparent, dict):
+                    self._merge_inheritance_grandparent(grandparents, grandparent)
+            self._event(
+                "inventory_scan.inheritance_detail_stage",
+                "已读取亲本继承页当前滚动位置",
+                stage=stage + 1,
+                parent_factors=len(parent_factors),
+                grandparent_groups=len(grandparents),
+            )
+            if len(grandparents) >= 2:
+                break
+            if stage + 1 >= max_stages:
+                break
+            backend.scroll(scroll_point, "down", amount=3)
+            scrolled = True
+            time.sleep(self.settle_seconds)
+        if parent_entry is None:
+            return None, False, last_error, screenshots
+        if scrolled:
+            try:
+                backend.scroll(scroll_point, "up", amount=20)
+                time.sleep(min(self.settle_seconds, 0.6))
+            except Exception:
+                pass
+        parent_entry["factors"] = parent_factors
+        if len(grandparents) > 2:
+            grandparents = sorted(
+                grandparents,
+                key=lambda item: len(item.get("factors") or []),
+                reverse=True,
+            )[:2]
+        parent_entry["grandparents"] = grandparents
+        return parent_entry, True, "", screenshots
 
     def _scan_hall_of_fame_details(
         self,

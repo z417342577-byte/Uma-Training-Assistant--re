@@ -18,12 +18,14 @@ from uma_assistant.catalog_bot import (  # noqa: E402
     PURE_DB_SEARCH_URL,
     UTOOLS_RACE_URLS,
     UTOOLS_SKILLS_URL,
+    UTOOLS_SUPPORTS_RANKINGS_URL,
     UTOOLS_SUPPORTS_URL,
     PoliteFetcher,
     build_catalog_package,
     build_race_definition_package,
     download_skill_icon_assets,
     download_support_card_assets,
+    merge_utools_support_cards,
     parse_pure_db_factors,
     parse_utools_skills,
     parse_utools_races,
@@ -73,7 +75,11 @@ def main(argv: list[str] | None = None) -> int:
         force=args.refresh,
     )
     skills_html, skills_record = fetcher.fetch_text(UTOOLS_SKILLS_URL, "utools-skills.html")
-    supports_html, supports_record = fetcher.fetch_text(UTOOLS_SUPPORTS_URL, "utools-supports.html")
+    supports_html, supports_record = fetcher.fetch_text(UTOOLS_SUPPORTS_URL, "utools-supports-all.html")
+    support_rankings_html, support_rankings_record = fetcher.fetch_text(
+        UTOOLS_SUPPORTS_RANKINGS_URL,
+        "utools-supports-rankings.html",
+    )
     factors_html, factors_record = fetcher.fetch_text(PURE_DB_SEARCH_URL, "pure-db-search.html")
     race_programs: dict[int, list[dict]] = {}
     race_snapshots = {}
@@ -87,7 +93,10 @@ def main(argv: list[str] | None = None) -> int:
         race_snapshots[career_year] = race_record
 
     skills = parse_utools_skills(skills_html)
-    support_cards = parse_utools_support_cards(supports_html)
+    support_cards = merge_utools_support_cards(
+        parse_utools_support_cards(supports_html),
+        parse_utools_support_cards(support_rankings_html),
+    )
     factor_groups = parse_pure_db_factors(factors_html)
     package, counts = build_catalog_package(
         version=args.version,
@@ -153,6 +162,7 @@ def main(argv: list[str] | None = None) -> int:
         "snapshots": {
             "skills": asdict(skills_record),
             "support_cards": asdict(supports_record),
+            "support_rankings": asdict(support_rankings_record),
             "white_factors": asdict(factors_record),
             "race_programs": {
                 race_names[year]: asdict(record)

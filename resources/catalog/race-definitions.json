@@ -1,6 +1,6 @@
 {
   "schema": "uma.race-definitions.v1",
-  "version": "2026.12.30.3",
+  "version": "2026.12.30.4",
   "source": "utools",
   "notes": "由 U-tools ジュニア／クラシック／シニア赛程页抓取，包含月份、上下半月、级别、赛场、场地与距离。",
   "sources": {

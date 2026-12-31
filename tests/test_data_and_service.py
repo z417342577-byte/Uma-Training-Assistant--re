@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from uma_assistant.data.catalog import load_catalog_package
-from uma_assistant.domain.enums import BackendStatus, FactorType, InheritanceSetupMode, SelectionMode
+from uma_assistant.domain.enums import BackendStatus, FactorType, SelectionMode
 from uma_assistant.domain.models import (
     AlarmSkillPreset,
     AssistantSettings,
@@ -30,7 +30,7 @@ from uma_assistant.domain.models import (
     TrainerAbilityRule,
 )
 from uma_assistant.runtime.paths import AppPaths
-from uma_assistant.service import AppService
+from uma_assistant.service import AppService, PreflightResult
 
 
 class DataAndServiceTests(unittest.TestCase):
@@ -116,6 +116,25 @@ class DataAndServiceTests(unittest.TestCase):
         self.assertEqual(index.entries["support:" + self.account_id + ":support_1"].label, "速度卡")
 
     def test_support_card_labels_use_catalog_rarity_and_type(self) -> None:
+        self.assertGreaterEqual(len(self.service.support_card_catalog_items()), 575)
+        self.service.account_library.upsert_support_card(
+            OwnedSupportCard(
+                account_id=self.account_id,
+                card_id="support_r_wrong_name",
+                display_name="[巫女]西野花",
+                rarity="R",
+                card_type="友人",
+            )
+        )
+        self.service.account_library.upsert_support_card(
+            OwnedSupportCard(
+                account_id=self.account_id,
+                card_id="support_r_fuzzy",
+                display_name="[無人島PJ責任者]タッケープライン",
+                rarity="R",
+                card_type="友人",
+            )
+        )
         self.service.account_library.upsert_support_card(
             OwnedSupportCard(
                 account_id=self.account_id,
@@ -128,11 +147,29 @@ class DataAndServiceTests(unittest.TestCase):
             )
         )
         updated = self.service.repair_support_card_labels(self.account_id)
-        self.assertEqual(updated, 1)
-        card = self.service.account_library.list_support_cards(self.account_id)[0]
+        self.assertEqual(updated, 3)
+        cards = {card.card_id: card for card in self.service.account_library.list_support_cards(self.account_id)}
+        card = cards["support_bad_labels"]
         self.assertEqual(card.display_name, "[As if Guided] エフフォーリア")
         self.assertEqual(card.rarity, "SSR")
         self.assertEqual(card.card_type, "速度")
+        self.assertEqual(card.metadata.get("catalog_card_id"), "support_card_30311")
+        self.assertTrue(card.metadata.get("local_image"))
+        r_character = cards["support_r_wrong_name"]
+        self.assertEqual(r_character.display_name, "[巫女] 吾妻")
+        self.assertEqual(r_character.metadata.get("catalog_card_id"), "support_card_10149")
+        r_fuzzy = cards["support_r_fuzzy"]
+        self.assertEqual(r_fuzzy.display_name, "[無人島PJ責任者] タッカーブライン")
+        self.assertEqual(r_fuzzy.metadata.get("catalog_card_id"), "support_card_10128")
+
+        self.service.bind_support_card_to_catalog(self.account_id, "support_bad_labels", "support_card_10149")
+        manual = next(
+            card
+            for card in self.service.account_library.list_support_cards(self.account_id)
+            if card.card_id == "support_bad_labels"
+        )
+        self.assertEqual(manual.metadata.get("catalog_card_id"), "support_card_10149")
+        self.assertEqual(manual.metadata.get("catalog_match_method"), "manual_binding")
         self.assertEqual(
             self.service.canonicalize_support_card_fields("[『フレフレ、ツヨシ！』]ツルマルツヨシ", "SSR", "力量"),
             ("[『フレフレ、ツヨシ！』] ツルマルツヨシ", "SR", "根性"),
@@ -177,21 +214,95 @@ class DataAndServiceTests(unittest.TestCase):
         self.assertTrue(loaded.stamina_recovery_preset.enabled)
         self.assertEqual(loaded.stamina_recovery_preset.per_round_limit, 2)
 
-    def test_task_round_trip_preserves_inheritance_mode_and_support_flag(self) -> None:
+    def test_task_round_trip_preserves_manual_support_flag(self) -> None:
         task = MultiRoundTask(
             task_id="task_manual_game_ready",
             name="手动准备标记",
             account_id=self.account_id,
-            inheritance_setup_mode=InheritanceSetupMode.FORMATION_SLOT.value,
-            inheritance_set_index=3,
-            inheritance_slot_index=4,
             game_support_preset_ready=True,
         )
         self.service.save_task(task)
         loaded = self.service.tasks.get(task.task_id)
-        self.assertEqual(loaded.inheritance_setup_mode, InheritanceSetupMode.FORMATION_SLOT.value)
-        self.assertEqual((loaded.inheritance_set_index, loaded.inheritance_slot_index), (3, 4))
         self.assertTrue(loaded.game_support_preset_ready)
+
+    def test_rename_task_updates_persisted_task_and_version(self) -> None:
+        task = MultiRoundTask(task_id="task_rename", name="旧名称", account_id=self.account_id)
+        self.service.save_task(task)
+        renamed = self.service.rename_task(task.task_id, "  新   名称  ")
+        loaded = self.service.tasks.get(task.task_id)
+        self.assertEqual(renamed.name, "新 名称")
+        self.assertEqual(loaded.name, "新 名称")
+        self.assertEqual(loaded.task_version, 2)
+        with self.assertRaises(ValueError):
+            self.service.rename_task(task.task_id, "   ")
+
+    def test_legacy_task_payload_ignores_removed_formation_fields(self) -> None:
+        from uma_assistant.domain.serialization import dataclass_from_dict
+
+        loaded = dataclass_from_dict(
+            MultiRoundTask,
+            {
+                "task_id": "task_legacy_formation_fields",
+                "name": "旧任务",
+                "support_loadout_id": "support_old",
+                "inheritance_setup_mode": "formation_slot",
+                "inheritance_set_index": 3,
+                "inheritance_slot_index": 4,
+                "game_support_preset_ready": True,
+                "max_alarm_per_run": 2,
+            },
+        )
+        self.assertEqual(loaded.task_id, "task_legacy_formation_fields")
+        self.assertTrue(loaded.game_support_preset_ready)
+        self.assertEqual(loaded.max_alarm_per_run, 2)
+        self.assertFalse(hasattr(loaded, "support_loadout_id"))
+        self.assertFalse(hasattr(loaded, "inheritance_setup_mode"))
+
+    def test_delete_task_removes_run_session_and_stamina_history(self) -> None:
+        task = self.service.create_task("带历史任务", account_id=self.account_id)
+        run_id = self.service.runs.create_pending(
+            task,
+            1,
+            {"test": True},
+            account_id=self.account_id,
+        )
+        session_id = self.service.task_sessions.create(
+            task.task_id,
+            account_id=self.account_id,
+            status="completed",
+            phase="completed",
+            round_number=1,
+            run_id=run_id,
+        )
+        usage_id = self.service.stamina_usage.begin(
+            run_id,
+            task,
+            1,
+            "energy_drink",
+            1,
+            10,
+        )
+        settings = self.service.settings()
+        settings.active_task_id = task.task_id
+        self.service.save_settings(settings)
+
+        self.service.delete_task(task.task_id)
+
+        self.assertIsNone(self.service.tasks.get(task.task_id))
+        self.assertIsNone(self.service.runs.get(run_id))
+        self.assertIsNone(self.service.task_sessions.get(session_id))
+        self.assertEqual(self.service.stamina_usage.pending(run_id), [])
+        self.assertNotIn(usage_id, [item["usage_id"] for item in self.service.stamina_usage.pending()])
+        self.assertNotEqual(self.service.settings().active_task_id, task.task_id)
+
+    def test_delete_task_rejects_running_or_paused_task(self) -> None:
+        task = self.service.create_task("运行中的任务")
+        with patch.object(self.service, "preflight", return_value=PreflightResult(True)):
+            self.assertTrue(self.service.start_task(task.task_id).ok)
+        with self.assertRaisesRegex(RuntimeError, "请先停止"):
+            self.service.delete_task(task.task_id)
+        self.assertIsNotNone(self.service.tasks.get(task.task_id))
+        self.service.stop_task_control()
 
     def test_clear_account_characters_preserves_other_libraries_and_accounts(self) -> None:
         other_account = self.service.accounts.create("其他账号")
@@ -363,8 +474,10 @@ class DataAndServiceTests(unittest.TestCase):
             ],
             star_requirements=[InheritanceStarRequirement(FactorType.PINK, 2)],
             completion_mode="exact",
-            specified_factor_type="blue",
-            specified_factor_id="speed_1",
+            specified_factor_type="pink",
+            specified_factor_id="pink_turf",
+            specified_factor_type_secondary="blue",
+            specified_factor_id_secondary="blue_stamina",
         )
         self.service.alarm_skill_presets.save(alarm)
         self.service.ending_skill_presets.save(ending)
@@ -379,9 +492,22 @@ class DataAndServiceTests(unittest.TestCase):
         self.assertTrue(loaded_ending.rules[1].reserve_first)
         self.assertEqual((loaded_factors.targets[0].min_count, loaded_factors.targets[0].min_level), (2, 4))
         self.assertEqual(loaded_factors.star_requirements[0].factor_type, FactorType.PINK)
+        self.assertEqual(loaded_factors.specified_factor_id, "pink_turf")
+        self.assertEqual(loaded_factors.specified_factor_id_secondary, "blue_stamina")
         self.assertEqual(self.service.validate_alarm_skill_preset(loaded_alarm), [])
         self.assertEqual(self.service.validate_ending_skill_preset(loaded_ending), [])
         self.assertEqual(self.service.validate_inheritance_factor_preset(loaded_factors), [])
+
+        loaded_alarm.rules[1].priority = 1
+        loaded_ending.rules[1].priority = 1
+        self.assertEqual(self.service.validate_alarm_skill_preset(loaded_alarm), [])
+        self.assertEqual(self.service.validate_ending_skill_preset(loaded_ending), [])
+        loaded_alarm.rules[1].priority = 5
+        loaded_ending.rules[1].priority = 5
+        self.assertIn("优先级别必须在 1～4", "；".join(self.service.validate_alarm_skill_preset(loaded_alarm)))
+        self.assertIn("优先级别必须在 1～4", "；".join(self.service.validate_ending_skill_preset(loaded_ending)))
+        loaded_alarm.rules[1].priority = 2
+        loaded_ending.rules[1].priority = 1
 
         other_account = self.service.accounts.create("另一个预设账号")
         self.assertEqual(self.service.alarm_skill_presets.list(other_account), [])
@@ -406,10 +532,64 @@ class DataAndServiceTests(unittest.TestCase):
         self.assertEqual(self.service.alarm_skill_preset_for_task(task).preset_id, "alarm_1")
         self.assertEqual(self.service.ending_skill_preset_for_task(task).preset_id, "ending_1")
         self.assertEqual(self.service.inheritance_factor_preset_for_task(task).preset_id, "factor_1")
+        fallback = self.service.resolve_specified_factor_for_task(
+            task,
+            aptitude_grades={"芝": "B"},
+        )
+        self.assertTrue(fallback.fallback_used)
+        self.assertEqual(fallback.selected_factor_id, "blue_stamina")
+
+        loaded_factors.specified_factor_id = ""
+        loaded_factors.specified_factor_type = ""
+        self.assertIn(
+            "设置第二顺位指定因子时必须先选择第一顺位指定因子",
+            "；".join(self.service.validate_inheritance_factor_preset(loaded_factors)),
+        )
+        loaded_factors.specified_factor_id = "pink_turf"
+        loaded_factors.specified_factor_type = "pink"
+        loaded_factors.specified_factor_id_secondary = "pink_turf"
+        loaded_factors.specified_factor_type_secondary = "pink"
+        self.assertIn(
+            "不能选择相同因子",
+            "；".join(self.service.validate_inheritance_factor_preset(loaded_factors)),
+        )
 
         task.alarm_skill_preset_id = "missing_alarm"
         missing = self.service.preflight(task)
         self.assertIn("闹钟技能方案不存在", missing.errors)
+
+    def test_specified_factor_options_cover_all_blue_and_pink_factors(self) -> None:
+        from uma_assistant.data.factor_options import SPECIFIED_FACTOR_OPTIONS
+
+        blue_names = {
+            option.name
+            for option in SPECIFIED_FACTOR_OPTIONS
+            if option.factor_type is FactorType.BLUE
+        }
+        pink_names = {
+            option.name
+            for option in SPECIFIED_FACTOR_OPTIONS
+            if option.factor_type is FactorType.PINK
+        }
+        self.assertEqual(
+            blue_names,
+            {"スピード", "スタミナ", "パワー", "根性", "賢さ"},
+        )
+        self.assertEqual(
+            pink_names,
+            {
+                "芝",
+                "ダート",
+                "短距離",
+                "マイル",
+                "中距離",
+                "長距離",
+                "逃げ",
+                "先行",
+                "差し",
+                "追込",
+            },
+        )
 
     def test_preset_catalog_database_interface_supports_query_and_metadata_filters(self) -> None:
         skills = self.service.preset_catalog.list_candidates("alarm_skill", query="右回り")
@@ -424,6 +604,20 @@ class DataAndServiceTests(unittest.TestCase):
         self.assertTrue(all(item.metadata["factor_type"] == "race" for item in white_factors))
         with self.assertRaises(ValueError):
             self.service.preset_catalog.list_candidates("unknown_kind")
+
+    def test_task_preflight_does_not_require_a_bound_account(self) -> None:
+        task = MultiRoundTask(
+            task_id="task_without_bound_account",
+            name="不绑定账号任务",
+            account_id="deleted_or_unrelated_account",
+            character_id="100101",
+            scenario_id="ura_finals",
+            game_support_preset_ready=True,
+            max_rounds=1,
+        )
+        result = self.service.preflight(task)
+        self.assertNotIn("任务账号不存在", result.errors)
+        self.assertFalse(any("不属于任务账号" in error for error in result.errors))
 
     def test_completed_training_run_scans_current_meta_factor_uma_without_navigation(self) -> None:
         from uma_assistant.recognition.inventory_scanner import InventoryScanResult
@@ -479,6 +673,30 @@ class DataAndServiceTests(unittest.TestCase):
         self.assertEqual(entries[0].entry_id, "hall_latest")
         self.assertEqual(entries[0].factors[0]["stars"], 2)
         self.assertEqual(self.service.runs.get(run_id)["status"], "committed")
+
+    def test_aborted_run_cannot_be_resurrected_by_late_commit(self) -> None:
+        task = self.service.create_task("中止后禁止提交")
+        run_id = self.service.runs.create_pending(
+            task,
+            1,
+            {},
+            account_id=self.account_id,
+        )
+        self.service.runs.abort(run_id, "user_stopped")
+
+        committed = self.service.runs.commit(run_id, {"late": True})
+        report = self.service.complete_training_run(
+            run_id,
+            {"late": True},
+            trigger_auto_hall_scan=False,
+        )
+
+        self.assertFalse(committed)
+        self.assertTrue(report["already_aborted"])
+        run = self.service.runs.get(run_id)
+        assert run is not None
+        self.assertEqual(run["status"], "aborted")
+        self.assertEqual(run["result_payload"]["reason"], "user_stopped")
 
     def test_auto_hall_failure_keeps_completed_run_committed(self) -> None:
         settings = self.service.settings()
@@ -540,7 +758,6 @@ class DataAndServiceTests(unittest.TestCase):
             execution_target=ExecutionTarget(selection_mode=SelectionMode.FIXED, backend_id="mumu_emulator"),
             character_id="char",
             scenario_id="scenario",
-            support_loadout_id="support",
             inheritance_loadout_id="inherit",
         )
         result = self.service.preflight(task)
@@ -552,8 +769,7 @@ class DataAndServiceTests(unittest.TestCase):
         result = self.service.preflight(task)
         self.assertFalse(result.ok)
         self.assertTrue(any("育成马娘" in error for error in result.errors))
-        self.assertIn("未选择支援卡编成", result.errors)
-        self.assertNotIn("未选择继承编成", result.errors)
+        self.assertIn("请先确认支援卡编成已手动完成", result.errors)
 
     def test_preflight_accepts_manual_game_preparation_without_preset_ids(self) -> None:
         task = MultiRoundTask(
@@ -562,11 +778,10 @@ class DataAndServiceTests(unittest.TestCase):
             account_id=self.account_id,
             character_id="char",
             scenario_id="scenario",
-            inheritance_setup_mode=InheritanceSetupMode.LAST_USED.value,
             game_support_preset_ready=True,
         )
         result = self.service.preflight(task)
-        self.assertNotIn("未选择支援卡编成", result.errors)
+        self.assertNotIn("请先确认支援卡编成已手动完成", result.errors)
         actions = {
             item["step_id"]: item["action"]
             for item in result.details["preparation_plan"]
@@ -576,36 +791,20 @@ class DataAndServiceTests(unittest.TestCase):
             {"inheritance": "skip_manual_complete", "support_cards": "skip_manual_complete"},
         )
 
-    def test_preflight_recalls_selected_formation_set_and_slot(self) -> None:
+    def test_training_plan_always_uses_last_inheritance_without_slot_recall(self) -> None:
         task = MultiRoundTask(
-            task_id="task_formation_slot",
-            name="编成一览呼出",
+            task_id="task_no_slot_recall",
+            name="沿用当前继承",
             account_id=self.account_id,
             character_id="char",
             scenario_id="scenario",
-            support_loadout_id="support",
-            inheritance_setup_mode=InheritanceSetupMode.FORMATION_SLOT.value,
-            inheritance_set_index=3,
-            inheritance_slot_index=4,
+            game_support_preset_ready=True,
         )
         result = self.service.preflight(task)
         self.assertFalse(any("种马编成" in error for error in result.errors))
         inheritance = result.details["preparation_plan"][0]
-        self.assertEqual(inheritance["action"], "recall_formation_slot")
-        self.assertEqual((inheritance["set_index"], inheritance["slot_index"]), (3, 4))
-
-    def test_preflight_rejects_out_of_range_formation_slot(self) -> None:
-        task = MultiRoundTask(
-            task_id="task_bad_formation_slot",
-            name="无效编成栏位",
-            account_id=self.account_id,
-            inheritance_setup_mode=InheritanceSetupMode.FORMATION_SLOT.value,
-            inheritance_set_index=0,
-            inheritance_slot_index=6,
-        )
-        result = self.service.preflight(task)
-        self.assertIn("种马编成页面必须在 1～5 之间", result.errors)
-        self.assertIn("种马编成栏位必须在 1～5 之间", result.errors)
+        self.assertEqual(inheritance["action"], "skip_manual_complete")
+        self.assertEqual(inheritance["reason"], "use_last_used_combination")
 
     def test_catalog_import_requires_confirmation_and_can_rollback(self) -> None:
         package_path = self.temp_path / "catalog-v1.json"

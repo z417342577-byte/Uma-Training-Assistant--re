@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
 
@@ -34,25 +35,69 @@ class PurchasePlan:
 
 def plan_retry_purchases(
     offers: list[SkillOffer],
-    allowed_order: list[str],
+    allowed_order: Sequence[str] | Mapping[str, int],
     available_points: int,
     *,
     prefer_hints: tuple[int, ...] = (5, 4),
 ) -> PurchasePlan:
-    """Plan alarm-race skill purchases: hint tier first, then user order."""
+    """Plan alarm-race skill purchases by priority group, then hint level.
+
+    A mapping maps skill ids to priority levels 1-4.  Skills in the same group
+    have no relative user priority; their ids only stabilize planning output.
+    Lists keep the legacy explicit-order behavior for existing callers.
+    """
     if available_points < 0:
         raise ValueError("available_points 不能为负数")
-    rank = {skill_id: index for index, skill_id in enumerate(allowed_order)}
     by_id = {offer.skill_id: offer for offer in offers}
     remaining = available_points
     selected: list[SkillOffer] = []
     skipped: dict[str, str] = {}
     selected_ids: set[str] = set()
-    for hint in prefer_hints:
-        tier_ids = sorted(
-            [skill_id for skill_id in allowed_order if skill_id in by_id and by_id[skill_id].hint_level == hint],
-            key=lambda skill_id: rank[skill_id],
-        )
+
+    if isinstance(allowed_order, Mapping):
+        priority_levels = {
+            str(skill_id): max(1, min(4, int(level or 1)))
+            for skill_id, level in allowed_order.items()
+        }
+        ordered_ids: list[str] = []
+        for level in range(1, 5):
+            for hint in prefer_hints:
+                ordered_ids.extend(
+                    sorted(
+                        skill_id
+                        for skill_id, skill_level in priority_levels.items()
+                        if skill_level == level
+                        and skill_id in by_id
+                        and by_id[skill_id].hint_level == hint
+                    )
+                )
+        ordered_ids = list(dict.fromkeys(ordered_ids))
+        ordered_ids_set = set(priority_levels)
+        tiers = [
+            [
+                skill_id
+                for skill_id in ordered_ids
+                if priority_levels.get(skill_id) == level
+            ]
+            for level in range(1, 5)
+        ]
+    else:
+        ordered_ids = list(allowed_order)
+        rank = {skill_id: index for index, skill_id in enumerate(ordered_ids)}
+        ordered_ids_set = set(ordered_ids)
+        tiers = [
+            sorted(
+                [
+                    skill_id
+                    for skill_id in ordered_ids
+                    if skill_id in by_id and by_id[skill_id].hint_level == hint
+                ],
+                key=lambda skill_id: rank[skill_id],
+            )
+            for hint in prefer_hints
+        ]
+
+    for tier_ids in tiers:
         for skill_id in tier_ids:
             offer = by_id[skill_id]
             if offer.owned or offer.selected or skill_id in selected_ids:
@@ -70,7 +115,7 @@ def plan_retry_purchases(
             else:
                 skipped[skill_id] = "insufficient_points"
     for offer in offers:
-        if offer.skill_id not in rank and offer.skill_id not in skipped:
+        if offer.skill_id not in ordered_ids_set and offer.skill_id not in skipped:
             skipped[offer.skill_id] = "not_in_preset"
     return PurchasePlan(selected=selected, remaining_points=remaining, skipped_reason=skipped)
 
@@ -83,7 +128,12 @@ def plan_ending_stage(
     stage_level: int,
     higher_priority_reserve: int = 0,
 ) -> PurchasePlan:
-    """Plan one ending-skill stage while preserving points for higher-priority purchases."""
+    """Plan one priority group while preserving points for higher groups.
+
+    ``stage_level`` selects the 1-4 priority group.  Multiple rules may share a
+    group; purchases are handled before upgrades, with skill ids used only for
+    deterministic output rather than user-defined ordering.
+    """
     if available_points < 0 or higher_priority_reserve < 0:
         raise ValueError("点数不能为负数")
     by_id = {offer.skill_id: offer for offer in offers}

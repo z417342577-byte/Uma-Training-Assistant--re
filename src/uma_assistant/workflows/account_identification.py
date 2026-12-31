@@ -37,10 +37,14 @@ def account_identification_steps() -> list[AccountIdentificationStep]:
         ),
         AccountIdentificationStep(
             "read_profile",
-            "在プロフィール页面读取トレーナーID和昵称",
+            "在プロフィール页面读取训练员数字 ID；昵称仅用于显示",
             expected_page="profile",
         ),
-        AccountIdentificationStep("bind_account", "按训练员 ID 与昵称匹配或创建账号并绑定任务", expected_page="profile"),
+        AccountIdentificationStep(
+            "confirm_current_account",
+            "按训练员 ID 确认或登记当前账号；昵称不参与身份判定，不修改任务绑定",
+            expected_page="profile",
+        ),
     ]
 
 

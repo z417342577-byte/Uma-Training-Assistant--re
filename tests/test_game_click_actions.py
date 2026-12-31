@@ -19,9 +19,14 @@ from uma_assistant.runtime.control import ExecutionControl, RunStopped
 
 class FakeClickBackend:
     def __init__(self, *, fail: bool = False) -> None:
-        self.capabilities = SimpleNamespace(input_tap=True, min_action_interval_ms=0)
+        self.capabilities = SimpleNamespace(
+            input_tap=True,
+            input_long_press=True,
+            min_action_interval_ms=0,
+        )
         self.click_mode = "window_message"
         self.taps: list[NormalizedPoint] = []
+        self.long_presses: list[tuple[NormalizedPoint, int]] = []
         self.fail = fail
         self.restored = 0
 
@@ -41,6 +46,11 @@ class FakeClickBackend:
         if self.fail:
             raise OSError("tap failed")
         self.taps.append(point)
+
+    def long_press(self, point: NormalizedPoint, duration_ms: int = 800) -> None:
+        if self.fail:
+            raise OSError("long press failed")
+        self.long_presses.append((point, duration_ms))
 
     def restore_window_position(self) -> bool:
         self.restored += 1
@@ -78,6 +88,23 @@ class GameClickExecutorTests(unittest.TestCase):
             executor.click(NormalizedPoint(0.5, 0.5), action_id="task.fail")
         kinds = [item["kind"] for item in self.log.tail()]
         self.assertEqual(kinds, ["game_click.started", "game_click.failed"])
+
+    def test_long_press_records_hold_duration_and_audit_events(self) -> None:
+        backend = FakeClickBackend()
+        executor = GameClickExecutor(backend, self.root / "screens", event_log=self.log, settle_seconds=0)
+        result = executor.long_press(
+            NormalizedPoint(0.25, 0.5),
+            duration_ms=900,
+            action_id="inheritance.parent1",
+            label="长按亲本一",
+        )
+        self.assertEqual(len(backend.long_presses), 1)
+        self.assertEqual(backend.long_presses[0][0], NormalizedPoint(0.25, 0.5))
+        self.assertEqual(backend.long_presses[0][1], 900)
+        self.assertTrue(Path(result.before_screenshot).is_file())
+        events = self.log.tail()
+        self.assertEqual([item["kind"] for item in events], ["game_long_press.started", "game_long_press.completed"])
+        self.assertEqual(events[1]["details"]["hold_duration_ms"], 900)
 
     def test_stopped_control_blocks_click_before_cursor_action(self) -> None:
         backend = FakeClickBackend()

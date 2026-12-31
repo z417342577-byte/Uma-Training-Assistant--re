@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from uma_assistant.runtime.resources import bundled_crop_script
+from uma_assistant.runtime.subprocess_utils import silent_windows_subprocess_kwargs
 
 
 TEMPLATES = [
@@ -204,12 +205,13 @@ def main() -> int:
         target = output / relative
         completed = subprocess.run(
             [
-                "powershell.exe", "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(crop_script),
+                "powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(crop_script),
                 "-InputPath", str(source), "-OutputPath", str(target),
                 "-X", str(box[0]), "-Y", str(box[1]), "-Width", str(box[2]), "-Height", str(box[3]),
             ],
             capture_output=True,
             check=False,
+            **silent_windows_subprocess_kwargs(),
         )
         if completed.returncode != 0 or not target.is_file():
             raise SystemExit(f"裁剪失败：{name}: {completed.stderr.decode('utf-8', errors='replace')}")

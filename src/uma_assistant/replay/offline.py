@@ -9,12 +9,17 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from PIL import Image
+
+from uma_assistant.devices.base import CapturedViewport
 from uma_assistant.recognition.inventory_scanner import SUPPORT_DETAIL_CROP, VisionInventoryScanner
-from uma_assistant.recognition.image_analysis import UiTemplateMatcher
+from uma_assistant.recognition.image_analysis import UiTemplateMatcher, as_bgr
 from uma_assistant.recognition.uma_pages import classify_ocr_lines, compact_ocr_text
 from uma_assistant.recognition.windows_ocr import WindowsOcrEngine
 from uma_assistant.runtime.screenshots import crop_rgb_png
 from uma_assistant.workflows.game_navigation import GamePageNavigator
+from uma_assistant.workflows.task_page_classifier import TaskPageClassifier
+from uma_assistant.workflows.task_screen_observer import TaskScreenObservation
 
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".bmp"}
@@ -94,6 +99,205 @@ def replay_page_classification(
         "directory": str(Path(directory).resolve()),
         "frames": frames,
         "counts": {page: sum(1 for item in frames if item["page"] == page) for page in sorted({item["page"] for item in frames})},
+    }
+    _write_report(output_path, report)
+    return report
+
+
+def _expected_task_page_kinds(
+    directory: str | Path,
+    *,
+    expected_pages: dict[str, Any] | None = None,
+    manifest_path: str | Path | None = None,
+) -> tuple[dict[str, list[str]], Path | None]:
+    if expected_pages is not None:
+        normalized: dict[str, list[str]] = {}
+        for name, value in expected_pages.items():
+            values = [value] if isinstance(value, str) else list(value or [])
+            normalized[Path(str(name)).name] = [str(item) for item in values if str(item or "")]
+        return normalized, None
+
+    root = Path(directory)
+    candidate = Path(manifest_path) if manifest_path is not None else root / "capture-manifest.json"
+    if not candidate.is_file():
+        if manifest_path is not None:
+            raise FileNotFoundError(f"回放清单不存在：{candidate}")
+        return {}, None
+    payload = json.loads(candidate.read_text(encoding="utf-8"))
+    entries = payload.get("captures", []) if isinstance(payload, dict) else payload
+    normalized = {}
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict) or not entry.get("file"):
+            continue
+        raw_kinds = entry.get("page_kinds") or entry.get("page_kind") or []
+        kinds = [raw_kinds] if isinstance(raw_kinds, str) else list(raw_kinds)
+        normalized[Path(str(entry["file"])).name] = [
+            str(item) for item in kinds if str(item or "")
+        ]
+    return normalized, candidate
+
+
+def _task_replay_crop(ui_pack) -> tuple[tuple[int, int] | None, tuple[int, int, int, int] | None]:
+    if ui_pack is None:
+        return None, None
+    manifest = dict(getattr(ui_pack, "manifest", {}) or {})
+    source_size = manifest.get("source_capture_size") or manifest.get("reference_capture_size")
+    crop = manifest.get("runtime_client_crop") or manifest.get("reference_client_crop")
+    if not (isinstance(source_size, list) and len(source_size) == 2):
+        return None, None
+    if not (isinstance(crop, list) and len(crop) == 4):
+        return None, None
+    return (
+        (max(1, int(source_size[0])), max(1, int(source_size[1]))),
+        tuple(max(0, int(item)) for item in crop),
+    )
+
+
+def replay_task_page_classification(
+    directory: str | Path,
+    *,
+    ui_pack=None,
+    ocr_engine=None,
+    template_matcher=None,
+    classifier=None,
+    output_path: str | Path | None = None,
+    manifest_path: str | Path | None = None,
+    expected_pages: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Replay multi-round task classification without connecting to the game.
+
+    Reference captures are cropped to the runtime client viewport before OCR and
+    visual matching. Unexpected pages are retained as evidence rather than being
+    silently coerced into a known page kind.
+    """
+
+    root = Path(directory)
+    images = _image_files(root)
+    engine = ocr_engine or WindowsOcrEngine()
+    matcher = template_matcher or (UiTemplateMatcher(ui_pack) if ui_pack is not None else None)
+    task_classifier = classifier or TaskPageClassifier()
+    expected, used_manifest = _expected_task_page_kinds(
+        root,
+        expected_pages=expected_pages,
+        manifest_path=manifest_path,
+    )
+    expected_size, client_crop = _task_replay_crop(ui_pack)
+    frames: list[dict[str, Any]] = []
+    temp_root = Path(tempfile.gettempdir()) / f"uma-task-replay-{uuid.uuid4().hex}"
+    temp_root.mkdir(parents=True, exist_ok=True)
+    try:
+        for index, image in enumerate(images):
+            expected_kinds = list(expected.get(image.name, []))
+            expectation = "unchecked"
+            try:
+                bgr = as_bgr(image)
+                height, width = bgr.shape[:2]
+                cropped = bool(
+                    expected_size == (width, height)
+                    and client_crop is not None
+                    and client_crop[0] + client_crop[2] <= width
+                    and client_crop[1] + client_crop[3] <= height
+                )
+                if cropped:
+                    left, top, crop_width, crop_height = client_crop
+                    bgr = bgr[top : top + crop_height, left : left + crop_width].copy()
+                    rgb = bgr[:, :, ::-1].copy()
+                    ocr_source = temp_root / f"{index + 1:04d}-{image.stem}.png"
+                    Image.fromarray(rgb).save(ocr_source)
+                else:
+                    ocr_source = image
+                height, width = bgr.shape[:2]
+                result = engine.recognize(ocr_source, language="ja")
+                lines = [line.text for line in result.lines]
+                ocr_text = compact_ocr_text(lines)
+                ocr_page_hint = classify_ocr_lines(lines)
+                visual = None
+                if matcher is not None:
+                    try:
+                        visual = matcher.best_page(bgr)
+                    except Exception:
+                        visual = None
+                observation = TaskScreenObservation(
+                    captured=CapturedViewport(width, height, width * 3, "BGR", b""),
+                    bgr=bgr,
+                    image_path=str(image),
+                    ocr=result,
+                    ocr_text=ocr_text,
+                    ocr_page_hint=ocr_page_hint,
+                    ocr_error="",
+                    visual=visual,
+                    anchor_hit=None,
+                    retained_image=False,
+                    duration_ms=0,
+                )
+                classification = task_classifier.classify(observation)
+                page_kind = classification.page_kind if classification.known else ""
+                if expected_kinds:
+                    expectation = "matched" if page_kind in expected_kinds else "mismatch"
+                frames.append(
+                    {
+                        "file": image.name,
+                        "page_kind": page_kind,
+                        "known": classification.known,
+                        "confidence": round(float(classification.confidence), 4),
+                        "source": classification.source,
+                        "substate": classification.substate,
+                        "evidence": list(classification.evidence),
+                        "ocr_page_hint": ocr_page_hint,
+                        "visual_page": visual.page if visual is not None else "",
+                        "visual_score": round(float(visual.score), 4) if visual is not None else 0.0,
+                        "ocr_excerpt": ocr_text[:800],
+                        "expected_page_kinds": expected_kinds,
+                        "expectation": expectation,
+                        "client_cropped": cropped,
+                        "error": "",
+                    }
+                )
+            except Exception as exc:
+                if expected_kinds:
+                    expectation = "mismatch"
+                frames.append(
+                    {
+                        "file": image.name,
+                        "page_kind": "",
+                        "known": False,
+                        "confidence": 0.0,
+                        "source": "error",
+                        "substate": "",
+                        "evidence": [],
+                        "ocr_page_hint": "",
+                        "visual_page": "",
+                        "visual_score": 0.0,
+                        "ocr_excerpt": "",
+                        "expected_page_kinds": expected_kinds,
+                        "expectation": expectation,
+                        "client_cropped": False,
+                        "error": str(exc),
+                    }
+                )
+    finally:
+        shutil.rmtree(temp_root, ignore_errors=True)
+
+    actual_counts: dict[str, int] = {}
+    for frame in frames:
+        key = str(frame["page_kind"] or "unknown")
+        actual_counts[key] = actual_counts.get(key, 0) + 1
+    report = {
+        "schema": "uma.replay.task_pages.v1",
+        "directory": str(root.resolve()),
+        "manifest": str(used_manifest.resolve()) if used_manifest is not None else "",
+        "ui_pack_version": str(getattr(ui_pack, "version", "")) if ui_pack is not None else "",
+        "frames": frames,
+        "counts": dict(sorted(actual_counts.items())),
+        "summary": {
+            "frames": len(frames),
+            "known": sum(1 for frame in frames if frame["known"]),
+            "unknown": sum(1 for frame in frames if not frame["known"]),
+            "errors": sum(1 for frame in frames if frame["error"]),
+            "checked": sum(1 for frame in frames if frame["expectation"] != "unchecked"),
+            "matched": sum(1 for frame in frames if frame["expectation"] == "matched"),
+            "mismatched": sum(1 for frame in frames if frame["expectation"] == "mismatch"),
+        },
     }
     _write_report(output_path, report)
     return report

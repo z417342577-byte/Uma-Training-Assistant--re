@@ -1,7 +1,7 @@
 param(
-    [string]$Version = "0.1.1",
-    [string]$BaseUrl = "https://github.com/z417342577-byte/uma-training-assistant/releases/download/v$Version",
-    [string]$ManifestUrl = "https://github.com/z417342577-byte/uma-training-assistant/releases/download/v$Version/release-manifest.json",
+    [string]$Version = "0.2.0",
+    [string]$BaseUrl = "https://github.com/z417342577-byte/Uma-Training-Assistant--re/releases/download/v$Version",
+    [string]$ManifestUrl = "https://github.com/z417342577-byte/Uma-Training-Assistant--re/releases/download/v$Version/release-manifest.json",
     [switch]$SkipInstaller
 )
 

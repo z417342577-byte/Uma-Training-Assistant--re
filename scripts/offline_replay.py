@@ -4,21 +4,34 @@ import argparse
 import json
 from pathlib import Path
 
-from uma_assistant.replay import replay_page_classification, replay_support_detail_recognition
+from uma_assistant.replay import (
+    replay_page_classification,
+    replay_support_detail_recognition,
+    replay_task_page_classification,
+)
 from uma_assistant.runtime.paths import AppPaths
 from uma_assistant.service import AppService
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Replay saved Uma screenshots without touching the game")
-    parser.add_argument("mode", choices=("pages", "support-details"))
+    parser.add_argument("mode", choices=("pages", "task-pages", "support-details"))
     parser.add_argument("directory")
     parser.add_argument("--out", default="")
+    parser.add_argument("--manifest", default="")
     parser.add_argument("--parse-attempts", type=int, default=3)
     args = parser.parse_args()
     output = Path(args.out) if args.out else None
     if args.mode == "pages":
         report = replay_page_classification(args.directory, output_path=output)
+    elif args.mode == "task-pages":
+        service = AppService(AppPaths.discover())
+        report = replay_task_page_classification(
+            args.directory,
+            ui_pack=service.require_calibrated_task_ui_pack(),
+            manifest_path=args.manifest or None,
+            output_path=output,
+        )
     else:
         service = AppService(AppPaths.discover())
         settings = service.settings()

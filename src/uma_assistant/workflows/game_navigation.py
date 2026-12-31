@@ -11,10 +11,28 @@ from uma_assistant.domain.layout import display_mode_label, normalize_display_mo
 from uma_assistant.recognition.image_analysis import UiTemplateMatcher
 from uma_assistant.recognition.uma_pages import classify_ocr_lines, compact_ocr_text
 from uma_assistant.runtime.screenshots import save_bgra_png
+from uma_assistant.workflows.page_loading import is_loading_text
 
 
 class NavigationError(RuntimeError):
     pass
+
+
+def has_persistent_side_menu(
+    display_mode: str,
+    viewport_width: int,
+    viewport_height: int,
+    *,
+    page: str = "home_menu",
+) -> bool:
+    """Whether the current landscape page displays the persistent side menu."""
+
+    return (
+        normalize_display_mode(display_mode) == "landscape"
+        and int(viewport_width) > int(viewport_height)
+        and str(page or "").strip()
+        in {"home_menu", "scenario_select", "training_character_select"}
+    )
 
 
 @dataclass(slots=True)
@@ -38,6 +56,8 @@ HOME_PROFILE_BUTTON = (0.79, 0.145)
 HOME_MENU_BUTTON = (0.955, 0.90)
 HOME_BOTTOM_BUTTON = (0.287, 0.955)
 HOME_FORMATION_ENTRY = (0.17, 0.955)
+HOME_TRAINING_BUTTON = (0.38, 0.88)
+PREPARATION_NEXT_BUTTON = (0.288, 0.84)
 TRAINING_UMA_BUTTON = (0.235, 0.61)
 TRAINING_SUPPORT_BUTTON = (0.38, 0.61)
 TRAINING_HALL_BUTTON = (0.235, 0.83)
@@ -64,6 +84,8 @@ class GamePageNavigator:
         event_log=None,
         settle_seconds: float = 0.9,
         observe_interval_seconds: float = 0.45,
+        loading_timeout_seconds: float = 60.0,
+        loading_poll_interval_seconds: float = 0.5,
         max_unknown_probes: int = 6,
         max_action_attempts: int = 3,
         max_steps: int = 30,
@@ -87,6 +109,8 @@ class GamePageNavigator:
         self.event_log = event_log
         self.settle_seconds = max(0.0, float(settle_seconds))
         self.observe_interval_seconds = max(0.0, float(observe_interval_seconds))
+        self.loading_timeout_seconds = max(0.0, float(loading_timeout_seconds))
+        self.loading_poll_interval_seconds = max(0.0, float(loading_poll_interval_seconds))
         self.max_unknown_probes = max(1, int(max_unknown_probes))
         self.max_action_attempts = max(1, int(max_action_attempts))
         self.max_steps = max(1, int(max_steps))
@@ -106,6 +130,23 @@ class GamePageNavigator:
         if ocr_page != "unknown":
             return ocr_page
         return visual_page or "unknown"
+
+    @staticmethod
+    def has_persistent_side_menu(
+        display_mode: str,
+        viewport_width: int,
+        viewport_height: int,
+        *,
+        page: str = "home_menu",
+    ) -> bool:
+        """Whether the current landscape page displays the persistent side menu."""
+
+        return has_persistent_side_menu(
+            display_mode,
+            viewport_width,
+            viewport_height,
+            page=page,
+        )
 
     def observe(self) -> ObservedPage:
         if self.control is not None:
@@ -156,6 +197,44 @@ class GamePageNavigator:
             )
         return observed
 
+    def observe_until_ready(self) -> ObservedPage:
+        """Wait until an explicit loading screen no longer occupies the capture."""
+
+        deadline = time.monotonic() + self.loading_timeout_seconds
+        waits = 0
+        while True:
+            observed = self.observe()
+            if not is_loading_text(observed.text):
+                if waits and self.event_log is not None:
+                    self.event_log.write(
+                        "navigation.loading_cleared",
+                        "导航页面 loading 已结束",
+                        attempts=waits + 1,
+                    )
+                return observed
+            if time.monotonic() >= deadline:
+                if self.event_log is not None:
+                    self.event_log.write(
+                        "navigation.loading_timeout",
+                        "导航页面持续 loading，已暂停导航",
+                        attempts=waits + 1,
+                        timeout_seconds=self.loading_timeout_seconds,
+                    )
+                raise NavigationError(
+                    f"游戏页面持续 loading 超过 {self.loading_timeout_seconds:g} 秒；最后截图：{observed.image_path}"
+                )
+            waits += 1
+            if self.event_log is not None:
+                self.event_log.write(
+                    "navigation.loading_wait",
+                    "导航检测到 loading，等待后重新观察",
+                    attempt=waits,
+                    timeout_seconds=self.loading_timeout_seconds,
+                )
+            if self.control is not None:
+                self.control.checkpoint("navigation:loading_wait")
+            self.sleep(self.loading_poll_interval_seconds)
+
     def _point(self, action: NavigationClick) -> NormalizedPoint:
         if self.ui_pack is not None:
             if action.point_name in self.ui_pack.points:
@@ -185,14 +264,20 @@ class GamePageNavigator:
         if self.control is not None:
             self.control.checkpoint(f"navigation:after:{action.action_id}")
 
-    def _run(self, target_page: str, planner: Callable[[str], NavigationClick | None]) -> ObservedPage:
+    def _run(
+        self,
+        target_page: str,
+        planner: Callable[[str], NavigationClick | None],
+        *,
+        accept_pages: set[str] | frozenset[str] = frozenset(),
+    ) -> ObservedPage:
         attempts: dict[tuple[str, str], int] = defaultdict(int)
         unknown_probes = 0
         last_page = "unknown"
         for _step in range(self.max_steps):
-            observed = self.observe()
+            observed = self.observe_until_ready()
             last_page = observed.page
-            if observed.page == target_page:
+            if observed.page == target_page or observed.page in accept_pages:
                 return observed
             if observed.page == "unknown":
                 unknown_probes += 1
@@ -249,6 +334,97 @@ class GamePageNavigator:
             "hall_menu": NavigationClick(
                 "navigation.hall_menu.home", "返回游戏首页", "home.bottom_button", HOME_BOTTOM_BUTTON
             ),
+            "training_preparation": NavigationClick(
+                "navigation.training_preparation.home", "返回游戏首页", "home.bottom_button", HOME_BOTTOM_BUTTON
+            ),
+            "scenario_select": NavigationClick(
+                "navigation.scenario_select.home", "退出育成准备并返回游戏首页", "home.bottom_button", HOME_BOTTOM_BUTTON
+            ),
+            "training_character_select": NavigationClick(
+                "navigation.training_character_select.home", "退出育成准备并返回游戏首页", "home.bottom_button", HOME_BOTTOM_BUTTON
+            ),
+            "inheritance_formation": NavigationClick(
+                "navigation.inheritance_formation.home", "退出种马编成并返回游戏首页", "home.bottom_button", HOME_BOTTOM_BUTTON
+            ),
+        }.get(page)
+
+    @staticmethod
+    def _home_plan(page: str) -> NavigationClick | None:
+        return {
+            "profile": NavigationClick(
+                "navigation.profile.home", "点击主页按钮返回游戏首页", "home.bottom_button", HOME_BOTTOM_BUTTON
+            ),
+            "home_menu": NavigationClick(
+                "navigation.home_menu.home", "主页右侧菜单展开状态视为主页", "home.bottom_button", HOME_BOTTOM_BUTTON
+            ),
+            "training_preparation": NavigationClick(
+                "navigation.training_preparation.home", "点击主页按钮返回游戏首页", "home.bottom_button", HOME_BOTTOM_BUTTON
+            ),
+            "scenario_select": NavigationClick(
+                "navigation.scenario_select.home", "退出育成准备并返回游戏首页", "home.bottom_button", HOME_BOTTOM_BUTTON
+            ),
+            "training_character_select": NavigationClick(
+                "navigation.training_character_select.home", "退出育成准备并返回游戏首页", "home.bottom_button", HOME_BOTTOM_BUTTON
+            ),
+            "inheritance_formation": NavigationClick(
+                "navigation.inheritance_formation.home", "退出种马编成并返回游戏首页", "home.bottom_button", HOME_BOTTOM_BUTTON
+            ),
+            "training_menu": NavigationClick(
+                "navigation.training_menu.home", "返回游戏首页", "home.bottom_button", HOME_BOTTOM_BUTTON
+            ),
+            "training_uma_menu": NavigationClick(
+                "navigation.training_uma_menu.home", "返回游戏首页", "home.bottom_button", HOME_BOTTOM_BUTTON
+            ),
+            "support_menu": NavigationClick(
+                "navigation.support_menu.home", "返回游戏首页", "home.bottom_button", HOME_BOTTOM_BUTTON
+            ),
+            "support_card_detail": NavigationClick(
+                "navigation.detail.close", "关闭支援卡详情页", "support_detail.close", SUPPORT_DETAIL_CLOSE_BUTTON
+            ),
+            "support_card_list": NavigationClick(
+                "navigation.support_list.back", "从支援卡列表返回上级", "support_list.back", LIST_BACK_BUTTON
+            ),
+            "uma_detail": NavigationClick(
+                "navigation.uma_detail.close", "关闭马娘详情页", "uma_detail.close", UMA_DETAIL_CLOSE_BUTTON
+            ),
+            "character_list": NavigationClick(
+                "navigation.character_list.back", "从育成马娘一览返回", "support_list.back", LIST_BACK_BUTTON
+            ),
+            "hall_list": NavigationClick(
+                "navigation.hall_list.back", "从殿堂一览返回", "support_list.back", LIST_BACK_BUTTON
+            ),
+            "hall_menu": NavigationClick(
+                "navigation.hall_menu.home", "返回游戏首页", "home.bottom_button", HOME_BOTTOM_BUTTON
+            ),
+        }.get(page)
+
+    @staticmethod
+    def _training_preparation_plan(page: str) -> NavigationClick | None:
+        return {
+            "home": NavigationClick(
+                "navigation.home.open_training",
+                "点击育成按钮进入育成准备阶段",
+                "home.training_button",
+                HOME_TRAINING_BUTTON,
+            ),
+            "home_menu": NavigationClick(
+                "navigation.home_menu.open_training",
+                "从主页右侧菜单展开状态点击育成按钮进入育成准备阶段",
+                "home.training_button",
+                HOME_TRAINING_BUTTON,
+            ),
+            "scenario_select": NavigationClick(
+                "navigation.scenario_select.next",
+                "直接使用当前显示的育成剧本并点击下一步",
+                "preparation.next_button",
+                PREPARATION_NEXT_BUTTON,
+            ),
+            "training_character_select": NavigationClick(
+                "navigation.training_character_select.next",
+                "直接使用默认选中的育成马娘并点击下一步",
+                "preparation.next_button",
+                PREPARATION_NEXT_BUTTON,
+            ),
         }.get(page)
 
     @staticmethod
@@ -288,6 +464,19 @@ class GamePageNavigator:
 
     def goto_profile(self) -> ObservedPage:
         return self._run("profile", self._profile_plan)
+
+    def goto_home(self) -> ObservedPage:
+        return self._run(
+            "home",
+            self._home_plan,
+            accept_pages=frozenset({"home_menu"}),
+        )
+
+    def goto_training_preparation(self) -> ObservedPage:
+        return self.goto_inheritance_formation()
+
+    def goto_inheritance_formation(self) -> ObservedPage:
+        return self._run("inheritance_formation", self._training_preparation_plan)
 
     def goto_support_list(self) -> ObservedPage:
         return self._run("support_card_list", self._support_list_plan)

@@ -18,10 +18,10 @@ from tkinter import ttk
 
 from uma_assistant.data.catalog import load_catalog_package
 from uma_assistant.domain.enums import (
-    InheritanceSetupMode,
     NoItemPolicy,
     SelectionMode,
     StaminaTriggerMode,
+    TaskEntryMode,
 )
 from uma_assistant.domain.layout import display_mode_label, normalize_display_mode, viewport_display_mode
 from uma_assistant.domain.models import (
@@ -46,8 +46,11 @@ from uma_assistant.domain.models import (
 from uma_assistant.domain.trainer_abilities import TRAINER_ABILITY_DEFINITIONS
 from uma_assistant.service import AppService
 from uma_assistant.ui.card_grid import CardGridView, CardViewItem, TreeThumbnailLoader
+from uma_assistant.ui.scroll_utils import CoalescedCanvasScroll
 from uma_assistant.runtime.screenshots import save_bgra_bmp, save_bgra_png
 from uma_assistant.runtime.control import RunStopped
+from uma_assistant.runtime.paths import AppPaths
+from uma_assistant.runtime.single_instance import SingleInstanceLock, notify_already_running
 from uma_assistant.ui.theme import COLORS, configure_styles
 from uma_assistant.ui.support_deck import SupportCardChoice, SupportDeckPanel
 from uma_assistant.ui.training_presets import (
@@ -57,6 +60,7 @@ from uma_assistant.ui.training_presets import (
 )
 from uma_assistant.version import APP_NAME, VERSION
 from uma_assistant.workflows.account_identification import AccountIdentificationWorkflow, account_identification_steps
+from uma_assistant.windowing import KEEP_CURRENT_SIZE_KEY, SUPPORTED_CLIENT_SIZES
 
 
 SUPPORT_TYPE_LABELS = {
@@ -93,10 +97,13 @@ TASK_SCENARIOS = [
     ("shundai_sai", "朋、史解き ―午式駿大祭―", "駿大祭"),
 ]
 
-TASK_INHERITANCE_MODES = (
-    ("沿用上次使用组合", InheritanceSetupMode.LAST_USED.value),
-    ("从编成一览呼出", InheritanceSetupMode.FORMATION_SLOT.value),
+TASK_ENTRY_MODES = (
+    ("从主页开始新育成", TaskEntryMode.NEW_TRAINING.value),
+    ("接着游戏内正在进行的育成", TaskEntryMode.ATTACH_ONGOING_TRAINING.value),
 )
+
+CHARACTER_SELECTION_AVATAR_SIZE = (64, 64)
+CHARACTER_SELECTION_POPUP_SIZE = (640, 520)
 
 RACE_YEARS = (
     (1, "第一年"),
@@ -117,9 +124,15 @@ class ScrollablePageViewport(tk.Frame):
         super().__init__(parent, bg=COLORS["background"])
         self.grid_rowconfigure(0, weight=1)
         self.grid_columnconfigure(0, weight=1)
-        self.canvas = tk.Canvas(self, bg=COLORS["background"], highlightthickness=0)
-        self.v_scroll = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
-        self.h_scroll = ttk.Scrollbar(self, orient="horizontal", command=self.canvas.xview)
+        self.canvas = tk.Canvas(
+            self,
+            bg=COLORS["background"],
+            highlightthickness=0,
+            xscrollincrement=24,
+        )
+        self._canvas_scroll = CoalescedCanvasScroll(self, self.canvas)
+        self.v_scroll = ttk.Scrollbar(self, orient="vertical", command=self._canvas_scroll.yview)
+        self.h_scroll = ttk.Scrollbar(self, orient="horizontal", command=self._scroll_horizontal)
         self.canvas.grid(row=0, column=0, sticky="nsew")
         self.v_scroll.grid(row=0, column=1, sticky="ns")
         self.h_scroll.grid(row=1, column=0, sticky="ew")
@@ -200,9 +213,11 @@ class ScrollablePageViewport(tk.Frame):
     def scroll_wheel(self, event) -> str:
         if not self.v_scroll.winfo_ismapped():
             return ""
-        steps = -1 if event.delta > 0 else 1
-        self.canvas.yview_scroll(steps * 3, "units")
-        return "break"
+        return self._canvas_scroll.mousewheel(event)
+
+    def _scroll_horizontal(self, *args) -> None:
+        self.canvas.xview(*args)
+        self._canvas_scroll.repaint()
 
     def destroy(self) -> None:
         if self._refresh_job is not None:
@@ -217,6 +232,8 @@ class ScrollablePageViewport(tk.Frame):
             except tk.TclError:
                 pass
             self._verify_job = None
+        if hasattr(self, "_canvas_scroll"):
+            self._canvas_scroll.destroy()
         super().destroy()
 
 
@@ -224,6 +241,7 @@ class DesktopApp(tk.Tk):
     def __init__(self, service: AppService | None = None) -> None:
         super().__init__()
         self.service = service or AppService()
+        self._closed = False
         self.title(f"{APP_NAME} {VERSION}")
         self.geometry("1240x800")
         self.minsize(1100, 700)
@@ -232,6 +250,16 @@ class DesktopApp(tk.Tk):
         self.bind_all("<MouseWheel>", self._route_mousewheel, add="+")
         self._build_shell()
         self.show_page("home")
+        self.protocol("WM_DELETE_WINDOW", self._close)
+
+    def _close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.service.close()
+        finally:
+            self.destroy()
 
     def _build_shell(self) -> None:
         self.sidebar = tk.Frame(self, bg=COLORS["sidebar"], width=220)
@@ -314,8 +342,19 @@ class DesktopApp(tk.Tk):
             page.refresh()
 
     def _route_mousewheel(self, event):
+        widget = getattr(event, "widget", None)
+        if widget is None:
+            return None
+        try:
+            if widget.winfo_toplevel() is not self:
+                return "break"
+            grabbed = self.grab_current()
+            if grabbed is not None and grabbed is not self:
+                return "break"
+        except tk.TclError:
+            return "break"
         viewport = self.page_viewports.get(self.current_page_id)
-        if viewport is None or not str(event.widget).startswith(str(viewport)):
+        if viewport is None or not str(widget).startswith(str(viewport)):
             return None
         if event.widget.winfo_class() in {"Treeview", "TEntry", "TCombobox", "TSpinbox", "Text", "Listbox"}:
             return None
@@ -394,12 +433,14 @@ class SelectionDropdown(tk.Frame):
         *,
         cache_dir: str | Path | None = None,
         show_images: bool = False,
+        selected_image_only: bool = False,
         on_change=None,
         empty_text: str = "点击选择",
     ) -> None:
         super().__init__(parent, bg=COLORS["surface"])
         self.cache_dir = Path(cache_dir) if cache_dir is not None else None
         self.show_images = bool(show_images)
+        self.selected_image_only = bool(selected_image_only)
         self.on_change = on_change
         self.empty_text = empty_text
         self.options: list[DropdownOption] = []
@@ -410,7 +451,10 @@ class SelectionDropdown(tk.Frame):
         self._popup_close_button: ttk.Button | None = None
         self._popup_filtered: list[DropdownOption] = []
         self._popup_search_var: tk.StringVar | None = None
+        self._popup_size: tuple[int, int] = (0, 0)
         self._outside_click_binding: tuple[tk.Misc, str] | None = None
+        self._focus_check_job: str | None = None
+        self._selected_image_photo: tk.PhotoImage | None = None
         ttk.Label(self, text=label, style="Card.TLabel").pack(anchor="w", pady=(0, 4))
         self.button = tk.Button(
             self,
@@ -438,15 +482,55 @@ class SelectionDropdown(tk.Frame):
     def set_value(self, value: str, *, notify: bool = False) -> None:
         self.value = str(value or "")
         option = next((item for item in self.options if item.value == self.value), None)
+        if option is not None and self.selected_image_only:
+            photo = self._load_selected_image(option.image_path)
+            self._configure_image_button(compact=True)
+            self._selected_image_photo = photo
+            if photo is not None:
+                self.button.configure(image=photo, text="", anchor="center")
+            else:
+                self.button.configure(image="", text="已选择", anchor="center")
+            if notify and self.on_change is not None:
+                self.on_change(self.value)
+            return
         if option is not None:
             text = f"{option.title} · {option.subtitle}" if option.subtitle else option.title
         elif self.value:
             text = f"当前值：{self.value}"
         else:
             text = self.empty_text
-        self.button.configure(text=text if len(text) <= 64 else text[:63] + "…")
+        self._configure_image_button(compact=False)
+        self.button.configure(
+            image="",
+            text=text if len(text) <= 64 else text[:63] + "…",
+            anchor="w",
+        )
         if notify and self.on_change is not None:
             self.on_change(self.value)
+
+    def _configure_image_button(self, *, compact: bool) -> None:
+        if compact:
+            self.button.configure(padx=4, pady=4)
+            self.button.pack_configure(fill="none", expand=False, anchor="w")
+            return
+        self.button.configure(padx=10, pady=8)
+        self.button.pack_configure(fill="x", expand=False, anchor="w")
+
+    def _load_selected_image(self, path: Path | None) -> tk.PhotoImage | None:
+        if path is None:
+            return None
+        try:
+            from PIL import Image, ImageOps, ImageTk
+
+            with Image.open(path) as source:
+                image = ImageOps.fit(
+                    source.convert("RGBA"),
+                    CHARACTER_SELECTION_AVATAR_SIZE,
+                    method=Image.Resampling.LANCZOS,
+                )
+                return ImageTk.PhotoImage(image, master=self.button)
+        except (OSError, tk.TclError, ValueError):
+            return None
 
     def open_popup(self) -> None:
         if self._popup is not None and self._popup.winfo_exists():
@@ -456,8 +540,10 @@ class SelectionDropdown(tk.Frame):
         popup.overrideredirect(True)
         popup.configure(bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
         popup.transient(self.winfo_toplevel())
-        width = 540 if self.show_images else 460
-        height = 420 if self.show_images else 340
+        width, height = (
+            CHARACTER_SELECTION_POPUP_SIZE if self.show_images else (460, 340)
+        )
+        self._popup_size = (width, height)
         screen_w = self.winfo_screenwidth()
         screen_h = self.winfo_screenheight()
         x = min(self.button.winfo_rootx(), max(0, screen_w - width - 12))
@@ -494,9 +580,16 @@ class SelectionDropdown(tk.Frame):
             tree.heading("#0", text="头像")
             tree.heading("name", text="马娘")
             tree.heading("skin", text="皮肤")
-            tree.column("#0", width=56, minwidth=56, stretch=False, anchor="center")
-            tree.column("name", width=210)
-            tree.column("skin", width=240)
+            avatar_column_width = CHARACTER_SELECTION_AVATAR_SIZE[0] + 24
+            tree.column(
+                "#0",
+                width=avatar_column_width,
+                minwidth=avatar_column_width,
+                stretch=False,
+                anchor="center",
+            )
+            tree.column("name", width=220)
+            tree.column("skin", width=270)
         else:
             columns = ("name", "detail")
             tree = ttk.Treeview(body, columns=columns, show="headings", selectmode="browse")
@@ -511,7 +604,7 @@ class SelectionDropdown(tk.Frame):
         tree.bind("<<TreeviewSelect>>", self._select_popup_item)
         tree.bind("<Escape>", lambda _event: self.close_popup())
         popup.bind("<Escape>", lambda _event: self.close_popup())
-        popup.bind("<FocusOut>", lambda _event: self.after(100, self._check_popup_focus))
+        popup.bind("<FocusOut>", lambda _event: self._schedule_popup_focus_check())
         root = self.winfo_toplevel()
         if self._outside_click_binding is None:
             funcid = root.bind("<ButtonPress-1>", self._on_outside_click, add="+")
@@ -523,8 +616,8 @@ class SelectionDropdown(tk.Frame):
             self._popup_loader = TreeThumbnailLoader(
                 tree,
                 self.cache_dir,
-                size=(42, 48),
-                cache_subdir="character_avatars",
+                size=CHARACTER_SELECTION_AVATAR_SIZE,
+                cache_subdir="character_avatars_64",
             )
         self._populate_popup()
         popup.update_idletasks()
@@ -578,7 +671,19 @@ class SelectionDropdown(tk.Frame):
         self.set_value(option.value, notify=True)
         self.close_popup()
 
+    def _schedule_popup_focus_check(self) -> None:
+        if self._focus_check_job is not None:
+            try:
+                self.after_cancel(self._focus_check_job)
+            except tk.TclError:
+                pass
+        try:
+            self._focus_check_job = self.after(100, self._check_popup_focus)
+        except tk.TclError:
+            self._focus_check_job = None
+
     def _check_popup_focus(self) -> None:
+        self._focus_check_job = None
         popup = self._popup
         if popup is None or not popup.winfo_exists():
             return
@@ -594,6 +699,12 @@ class SelectionDropdown(tk.Frame):
         self.close_popup()
 
     def close_popup(self) -> None:
+        if self._focus_check_job is not None:
+            try:
+                self.after_cancel(self._focus_check_job)
+            except tk.TclError:
+                pass
+            self._focus_check_job = None
         binding = self._outside_click_binding
         self._outside_click_binding = None
         if binding is not None:
@@ -620,6 +731,12 @@ class SelectionDropdown(tk.Frame):
 
     def _on_destroy(self, event) -> None:
         if event.widget is self.button:
+            if self._focus_check_job is not None:
+                try:
+                    self.after_cancel(self._focus_check_job)
+                except tk.TclError:
+                    pass
+                self._focus_check_job = None
             self.close_popup()
 
 
@@ -630,7 +747,7 @@ class TaskPage(BasePage):
         self.account_map: dict[str, str] = {}
         self.backend_map: dict[str, str] = {}
         self.device_map: dict[str, object] = {}
-        self.header("多轮任务", "仅配置基础育成参数；任务开始时无需选择账号，运行后从游戏资料页识别绑定。")
+        self.header("多轮任务", "仅配置基础育成参数；任务不绑定账号，启动后可直接进入运行状态查看。")
         body = tk.Frame(self, bg=COLORS["background"])
         body.pack(fill="both", expand=True)
         left = tk.Frame(body, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1, width=275)
@@ -642,12 +759,41 @@ class TaskPage(BasePage):
         self.task_list.bind("<<ListboxSelect>>", self._on_task_select)
         buttons = tk.Frame(left, bg=COLORS["surface"])
         buttons.pack(fill="x", padx=10, pady=10)
-        ttk.Button(buttons, text="新建", command=self._new_task).pack(side="left")
-        ttk.Button(buttons, text="删除", style="Danger.TButton", command=self._delete_task).pack(side="left", padx=(6, 0))
+        for column in range(3):
+            buttons.grid_columnconfigure(column, weight=1, uniform="task_action")
+        ttk.Button(
+            buttons,
+            text="新建",
+            style="Compact.TButton",
+            command=self._new_task,
+        ).grid(row=0, column=0, sticky="ew", padx=(0, 3))
+        self.rename_task_button = ttk.Button(
+            buttons,
+            text="重命名",
+            style="Compact.TButton",
+            command=self._rename_task,
+        )
+        self.rename_task_button.grid(row=0, column=1, sticky="ew", padx=3)
+        self.delete_task_button = ttk.Button(
+            buttons,
+            text="删除",
+            style="Compact.Danger.TButton",
+            command=self._delete_task,
+        )
+        self.delete_task_button.grid(row=0, column=2, sticky="ew", padx=(3, 0))
+        self.attach_task_button = ttk.Button(
+            left,
+            text="以接续育成启动所选任务",
+            style="Accent.TButton",
+            command=self._start_saved_task_attach,
+        )
+        self.attach_task_button.pack(fill="x", padx=10, pady=(0, 10))
+        self._update_task_action_buttons()
         form_shell = tk.Frame(body, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
         form_shell.pack(side="left", fill="both", expand=True)
         canvas = tk.Canvas(form_shell, bg=COLORS["surface"], highlightthickness=0)
-        scrollbar = ttk.Scrollbar(form_shell, orient="vertical", command=canvas.yview)
+        self._task_form_scroll = CoalescedCanvasScroll(self, canvas)
+        scrollbar = ttk.Scrollbar(form_shell, orient="vertical", command=self._task_form_scroll.yview)
         self.form = tk.Frame(canvas, bg=COLORS["surface"])
         self.form.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
         canvas.create_window((0, 0), window=self.form, anchor="nw")
@@ -660,19 +806,19 @@ class TaskPage(BasePage):
         self._numeric_validate_command = (self.register(self._validate_numeric_input), "%P")
         self._build_form()
 
+    def _update_task_action_buttons(self, *, enabled: bool | None = None) -> None:
+        selected = bool(enabled) if enabled is not None else bool(
+            self.current_task is not None and self.current_task.task_id
+        )
+        state = "normal" if selected else "disabled"
+        self.rename_task_button.configure(state=state)
+        self.delete_task_button.configure(state=state)
+        self.attach_task_button.configure(state=state)
+
     def _var(self, name: str, default: str = "") -> tk.StringVar:
         variable = tk.StringVar(value=default)
         self.vars[name] = variable
         return variable
-
-    def _entry(self, row: int, column: int, label: str, name: str, width: int = 28) -> ttk.Entry:
-        frame = tk.Frame(self.form, bg=COLORS["surface"])
-        frame.grid(row=row, column=column, sticky="ew", padx=18, pady=7)
-        ttk.Label(frame, text=label, style="Card.TLabel").pack(anchor="w", pady=(0, 4))
-        entry = ttk.Entry(frame, textvariable=self._var(name), width=width)
-        entry.pack(fill="x")
-        self.entries[name] = entry
-        return entry
 
     @staticmethod
     def _validate_numeric_input(proposed: str) -> bool:
@@ -710,18 +856,12 @@ class TaskPage(BasePage):
         self.number_entries[name] = spinbox
         return spinbox
 
-    def _selected_inheritance_mode(self) -> str:
-        selected = self.vars["inheritance_mode"].get().strip()
+    def _selected_entry_mode(self) -> str:
+        selected = self.vars["entry_mode"].get().strip()
         return next(
-            (mode for label, mode in TASK_INHERITANCE_MODES if label == selected),
-            InheritanceSetupMode.LAST_USED.value,
+            (mode for label, mode in TASK_ENTRY_MODES if label == selected),
+            TaskEntryMode.NEW_TRAINING.value,
         )
-
-    def _update_inheritance_mode_controls(self) -> None:
-        enabled = self._selected_inheritance_mode() == InheritanceSetupMode.FORMATION_SLOT.value
-        state = "normal" if enabled else "disabled"
-        self.inheritance_set_spin.configure(state=state)
-        self.inheritance_slot_spin.configure(state=state)
 
     def _combo(self, row: int, column: int, label: str, name: str, values: list[str] | None = None) -> ttk.Combobox:
         frame = tk.Frame(self.form, bg=COLORS["surface"])
@@ -739,6 +879,7 @@ class TaskPage(BasePage):
         name: str,
         *,
         show_images: bool = False,
+        selected_image_only: bool = False,
         empty_text: str = "点击选择",
     ) -> SelectionDropdown:
         frame = tk.Frame(self.form, bg=COLORS["surface"])
@@ -749,6 +890,7 @@ class TaskPage(BasePage):
             label,
             cache_dir=self.service.paths.cache_dir,
             show_images=show_images,
+            selected_image_only=selected_image_only,
             on_change=lambda value, key=name: self.vars[key].set(value),
             empty_text=empty_text,
         )
@@ -765,12 +907,21 @@ class TaskPage(BasePage):
         self.backend_combo.bind("<<ComboboxSelected>>", lambda _e: self._refresh_task_devices())
         self.device_combo = self._combo(row, 1, "设备", "device")
         row += 1
+        self.entry_mode_combo = self._combo(
+            row,
+            0,
+            "开始方式",
+            "entry_mode",
+            values=[label for label, _mode in TASK_ENTRY_MODES],
+        )
+        row += 1
         self.character_dropdown = self._dropdown(
             row,
             0,
             "选择育成马娘",
             "character_id",
             show_images=True,
+            selected_image_only=True,
             empty_text="点击选择育成马娘",
         )
         self.scenario_dropdown = self._dropdown(
@@ -779,38 +930,6 @@ class TaskPage(BasePage):
             "选择育成剧本",
             "scenario_id",
             empty_text="点击选择育成剧本",
-        )
-        row += 1
-        self._entry(row, 0, "支援卡编成 ID", "support_loadout_id")
-        self.inheritance_mode_combo = self._combo(
-            row,
-            1,
-            "种马继承方式",
-            "inheritance_mode",
-            values=[label for label, _mode in TASK_INHERITANCE_MODES],
-        )
-        self.inheritance_mode_combo.bind(
-            "<<ComboboxSelected>>",
-            lambda _event: self._update_inheritance_mode_controls(),
-        )
-        row += 1
-        self.inheritance_set_spin = self._number_entry(
-            row,
-            0,
-            "编成页面（1-5）",
-            "inheritance_set_index",
-            default=1,
-            minimum=1,
-            maximum=5,
-        )
-        self.inheritance_slot_spin = self._number_entry(
-            row,
-            1,
-            "编成栏位（1-5）",
-            "inheritance_slot_index",
-            default=1,
-            minimum=1,
-            maximum=5,
         )
         row += 1
         ttk.Label(self.form, text="多轮与安全停止", style="Section.TLabel").grid(row=row, column=0, columnspan=2, sticky="w", padx=18, pady=(16, 4))
@@ -862,8 +981,7 @@ class TaskPage(BasePage):
         ttk.Button(actions, text="开始执行任务", command=self._start_task).pack(side="left", padx=8)
         self.preflight_label = ttk.Label(actions, text="", style="CardMuted.TLabel")
         self.preflight_label.pack(side="left", padx=8)
-        self.vars["inheritance_mode"].set(TASK_INHERITANCE_MODES[0][0])
-        self._update_inheritance_mode_controls()
+        self.vars["entry_mode"].set(TASK_ENTRY_MODES[0][0])
 
     def refresh(self) -> None:
         self._refresh_scenario_dropdown()
@@ -939,15 +1057,23 @@ class TaskPage(BasePage):
 
     def _reload_tasks(self, select_id: str | None = None) -> None:
         self.tasks = self.service.tasks.list()
-        self.task_map = {f"任务 · {item.task_id[-6:]}": item.task_id for item in self.tasks}
+        self.task_map = {
+            self._task_list_label(item): item.task_id
+            for item in self.tasks
+        }
         self.task_list.delete(0, "end")
         selected_index = None
         for index, task in enumerate(self.tasks):
-            self.task_list.insert("end", f"任务 · {task.task_id[-6:]}")
+            self.task_list.insert("end", self._task_list_label(task))
             if task.task_id == select_id:
                 selected_index = index
         if selected_index is not None:
             self.task_list.selection_set(selected_index)
+
+    @staticmethod
+    def _task_list_label(task: MultiRoundTask) -> str:
+        name = str(task.name or "未命名任务").strip()
+        return f"{name} · {task.task_id[-6:]}"
 
     def _on_task_select(self, _event=None) -> None:
         selection = self.task_list.curselection()
@@ -968,29 +1094,26 @@ class TaskPage(BasePage):
         mapping = {
             "character_id": task.character_id,
             "scenario_id": task.scenario_id,
-            "support_loadout_id": task.support_loadout_id,
             "max_alarm_per_run": str(task.max_alarm_per_run),
             "max_rounds": str(task.max_rounds),
-            "inheritance_set_index": str(task.inheritance_set_index),
-            "inheritance_slot_index": str(task.inheritance_slot_index),
         }
         for key, value in mapping.items():
             self.vars[key].set(value)
+        entry_mode_value = str(
+            getattr(task, "entry_mode", TaskEntryMode.NEW_TRAINING.value)
+            or TaskEntryMode.NEW_TRAINING.value
+        ).strip()
+        entry_mode_label = next(
+            (label for label, mode in TASK_ENTRY_MODES if mode == entry_mode_value),
+            TASK_ENTRY_MODES[0][0],
+        )
+        self.vars["entry_mode"].set(entry_mode_label)
         self.character_dropdown.set_value(task.character_id)
         self.scenario_dropdown.set_value(task.scenario_id)
-        mode_value = str(
-            getattr(task, "inheritance_setup_mode", InheritanceSetupMode.LAST_USED.value)
-            or InheritanceSetupMode.LAST_USED.value
-        ).strip()
-        mode_label = next(
-            (label for label, mode in TASK_INHERITANCE_MODES if mode == mode_value),
-            TASK_INHERITANCE_MODES[0][0],
-        )
-        self.vars["inheritance_mode"].set(mode_label)
-        self._update_inheritance_mode_controls()
         self.vars["game_support"].set(task.game_support_preset_ready)
         self.vars["game_auto"].set(task.game_auto_setting_ready)
         self.vars["stop_on_target"].set(task.stop_on_target)
+        self._update_task_action_buttons(enabled=bool(task.task_id))
 
     def _new_task(self) -> None:
         self.current_task = None
@@ -998,9 +1121,6 @@ class TaskPage(BasePage):
         defaults = {
             "character_id": "",
             "scenario_id": "",
-            "support_loadout_id": "",
-            "inheritance_set_index": "1",
-            "inheritance_slot_index": "1",
             "max_alarm_per_run": "5",
             "max_rounds": "1",
         }
@@ -1008,19 +1128,23 @@ class TaskPage(BasePage):
             self.vars[key].set(value)
         self.character_dropdown.set_value("")
         self.scenario_dropdown.set_value("")
-        self.vars["inheritance_mode"].set(TASK_INHERITANCE_MODES[0][0])
-        self._update_inheritance_mode_controls()
+        self.vars["entry_mode"].set(TASK_ENTRY_MODES[0][0])
         self.vars["game_support"].set(False)
         self.vars["game_auto"].set(False)
         self.vars["stop_on_target"].set(True)
+        self._update_task_action_buttons(enabled=False)
 
     def _delete_task(self) -> None:
         if not self.current_task:
             return
         if messagebox.askyesno("删除任务", f"确定删除“{self.current_task.name}”吗？", parent=self):
-            self.service.tasks.delete(self.current_task.task_id)
+            try:
+                self.service.delete_task(self.current_task.task_id)
+            except Exception as exc:
+                messagebox.showerror("删除任务失败", str(exc), parent=self)
+                return
             self._new_task()
-            self._reload_tasks()
+            self._sync_task_views()
 
     def _refresh_task_devices(self, selected_device_id: str | None = None) -> None:
         backend_label = self.vars["backend"].get()
@@ -1063,49 +1187,112 @@ class TaskPage(BasePage):
         else:
             task = MultiRoundTask(task_id="", name="育成任务", account_id=None)
         task.execution_target = target
+        task.entry_mode = self._selected_entry_mode()
         task.character_id = self.vars["character_id"].get().strip()
         task.scenario_id = self.vars["scenario_id"].get().strip()
-        task.support_loadout_id = self.vars["support_loadout_id"].get().strip()
-        task.inheritance_setup_mode = self._selected_inheritance_mode()
-        task.inheritance_set_index = max(0, int(self.vars["inheritance_set_index"].get() or "0"))
-        task.inheritance_slot_index = max(0, int(self.vars["inheritance_slot_index"].get() or "0"))
         task.max_alarm_per_run = max(0, int(self.vars["max_alarm_per_run"].get() or "0"))
         task.max_rounds = max(1, int(self.vars["max_rounds"].get() or "1"))
-        task.game_inheritance_preset_ready = (
-            task.inheritance_setup_mode == InheritanceSetupMode.LAST_USED.value
-        )
+        task.game_inheritance_preset_ready = True
         task.game_support_preset_ready = bool(self.vars["game_support"].get())
         task.game_auto_setting_ready = bool(self.vars["game_auto"].get())
         task.stop_on_target = bool(self.vars["stop_on_target"].get())
         return task
 
+    def _prompt_task_name(self, title: str, initial: str) -> str | None:
+        value = simpledialog.askstring(
+            title,
+            "请输入任务名称：",
+            initialvalue=initial,
+            parent=self,
+        )
+        if value is None:
+            return None
+        normalized = " ".join(value.split())
+        if not normalized:
+            messagebox.showwarning("任务名称为空", "任务名称不能为空。", parent=self)
+            return None
+        return normalized
+
+    def _sync_task_views(self, select_id: str | None = None) -> None:
+        self._reload_tasks(select_id=select_id)
+        self._update_task_action_buttons(enabled=bool(select_id))
+        formations = getattr(self.app, "pages", {}).get("formations")
+        if formations is not None and hasattr(formations, "_refresh_data"):
+            formations._refresh_data()
+        runtime = getattr(self.app, "pages", {}).get("runtime")
+        if runtime is not None and hasattr(runtime, "refresh"):
+            runtime.refresh()
+
+    def _rename_task(self) -> None:
+        if self.current_task is None or not self.current_task.task_id:
+            messagebox.showwarning("未选择任务", "请先选择一个已保存任务。", parent=self)
+            return
+        name = self._prompt_task_name("重命名任务", self.current_task.name)
+        if name is None:
+            return
+        try:
+            task = self.service.rename_task(self.current_task.task_id, name)
+        except Exception as exc:
+            messagebox.showerror("重命名失败", str(exc), parent=self)
+            return
+        self.current_task = task
+        self._sync_task_views(select_id=task.task_id)
+
     def _save_task(self) -> None:
         try:
             task = self._task_from_form()
+            if not task.task_id:
+                name = self._prompt_task_name("任务名称", task.name)
+                if name is None:
+                    return
+                task.name = name
             self.service.save_task(task)
             self.current_task = task
         except Exception as exc:
             messagebox.showerror("保存任务失败", str(exc), parent=self)
             return
-        self._reload_tasks(select_id=task.task_id)
+        self._sync_task_views(select_id=task.task_id)
         messagebox.showinfo("任务已保存", f"{task.name} 已保存为版本 {task.task_version}。", parent=self)
 
     def _start_task(self) -> None:
         try:
             task = self._task_from_form()
+            if not task.task_id:
+                name = self._prompt_task_name("任务名称", task.name)
+                if name is None:
+                    return
+                task.name = name
             self.service.save_task(task)
             self.current_task = task
             result = self.service.start_task(task.task_id)
         except Exception as exc:
             messagebox.showerror("启动失败", str(exc), parent=self)
             return
-        self._reload_tasks(select_id=task.task_id)
+        self._sync_task_views(select_id=task.task_id)
         if not result.ok:
             self.preflight_label.configure(text="预检未通过", foreground=COLORS["danger"])
             messagebox.showwarning("启动前预检未通过", "\n".join(f"· {item}" for item in result.errors), parent=self)
             return
+        try:
+            self.service.launch_task_run(task.task_id)
+        except Exception as exc:
+            self.preflight_label.configure(text="启动流程失败", foreground=COLORS["danger"])
+            messagebox.showerror("启动流程失败", str(exc), parent=self)
+            return
         self.preflight_label.configure(text="任务已启动", foreground=COLORS["success"])
-        messagebox.showinfo("任务已启动", "请打开“运行状态”页面，完成游戏资料页账号识别与绑定。", parent=self)
+        self.app.show_page("runtime")
+
+    def _start_saved_task_attach(self) -> None:
+        if self.current_task is None or not self.current_task.task_id:
+            messagebox.showwarning("未选择任务", "请先选择一个已保存任务。", parent=self)
+            return
+        attach_label = next(
+            label
+            for label, mode in TASK_ENTRY_MODES
+            if mode == TaskEntryMode.ATTACH_ONGOING_TRAINING.value
+        )
+        self.vars["entry_mode"].set(attach_label)
+        self._start_task()
 
     def _preflight(self) -> None:
         try:
@@ -1121,14 +1308,8 @@ class TaskPage(BasePage):
                 for item in result.details.get("preparation_plan", [])
                 if item.get("action") == "skip_manual_complete"
             ]
-            recalled = [
-                f"{item.get('label') or item.get('step_id')}（セット{item.get('set_index')} / 第{item.get('slot_index')}栏）"
-                for item in result.details.get("preparation_plan", [])
-                if item.get("action") == "recall_formation_slot"
-            ]
             skipped_text = f"\n将跳过育成准备步骤：{'、'.join(skipped)}" if skipped else ""
-            recalled_text = f"\n将从编成一览呼出：{'、'.join(recalled)}" if recalled else ""
-            messagebox.showinfo("预检通过", f"平台：{result.target.backend_display_name_snapshot}\n设备：{result.target.device_display_name_snapshot}\n视口：{result.details.get('viewport', '—')}{skipped_text}{recalled_text}", parent=self)
+            messagebox.showinfo("预检通过", f"平台：{result.target.backend_display_name_snapshot}\n设备：{result.target.device_display_name_snapshot}\n视口：{result.details.get('viewport', '—')}{skipped_text}", parent=self)
         else:
             self.preflight_label.configure(text="预检未通过", foreground=COLORS["danger"])
             messagebox.showwarning("预检未通过", "\n".join(f"· {item}" for item in result.errors), parent=self)
@@ -1399,6 +1580,105 @@ class TrainerAbilityPresetDialog(tk.Toplevel):
         self.destroy()
 
 
+class SupportCardCatalogDialog(tk.Toplevel):
+    """Manual support-card image binding dialog using the shared paged grid."""
+
+    def __init__(self, parent, service: AppService, display_name: str, on_selected) -> None:
+        super().__init__(parent)
+        self.service = service
+        self.on_selected = on_selected
+        self._closed = False
+        self.title("绑定支援卡资料")
+        self.configure(bg=COLORS["background"])
+        self.transient(parent.winfo_toplevel())
+        self.geometry("920x620")
+        self.minsize(760, 520)
+        self.protocol("WM_DELETE_WINDOW", self._close)
+
+        tk.Label(
+            self,
+            text="绑定支援卡资料",
+            bg=COLORS["background"],
+            fg=COLORS["text"],
+            font=("Microsoft YaHei UI", 15, "bold"),
+        ).pack(anchor="w", padx=20, pady=(16, 2))
+        tk.Label(
+            self,
+            text=f"当前库存记录：{display_name}。请选择对应的支援卡目录项，卡面与名称会同步修正。",
+            bg=COLORS["background"],
+            fg=COLORS["muted"],
+            font=("Microsoft YaHei UI", 9),
+        ).pack(anchor="w", padx=20, pady=(0, 10))
+
+        items: list[CardViewItem] = []
+        for model in service.support_card_catalog_items():
+            metadata = dict(model.metadata)
+            rarity = str(metadata.get("rarity") or "").upper()
+            card_type = support_type_label(metadata.get("command") or metadata.get("card_type"))
+            image_path = service.catalog_local_image(metadata)
+            metadata["image_state"] = "ready" if image_path is not None else "missing"
+            metadata["rarity"] = rarity
+            metadata["command_label"] = card_type
+            u_tools_id = metadata.get("u_tools_id")
+            items.append(
+                CardViewItem(
+                    key=model.internal_id,
+                    title=model.canonical_name,
+                    subtitle=f"{rarity or '—'} · {card_type or '—'}",
+                    badge=rarity,
+                    image_path=image_path,
+                    raw=model,
+                    metadata=metadata,
+                    thumbnail_key=f"support_catalog_{u_tools_id}" if u_tools_id is not None else model.internal_id,
+                )
+            )
+        self.grid = CardGridView(
+            self,
+            service.paths.cache_dir,
+            page_size=12,
+            columns=4,
+            selection_mode="single",
+            card_width=126,
+            card_height=168,
+            image_size=(76, 96),
+            cache_subdir="support_cards_binding",
+            viewport_height=370,
+            on_item_activate=self._choose,
+        )
+        self.grid.pack(fill="both", expand=True, padx=20)
+        self.grid.set_items(items)
+
+        actions = tk.Frame(self, bg=COLORS["background"])
+        actions.pack(fill="x", padx=20, pady=12)
+        ttk.Button(actions, text="确认绑定", style="Accent.TButton", command=self._confirm).pack(side="right")
+        ttk.Button(actions, text="取消", command=self._close).pack(side="right", padx=8)
+        self.grab_set()
+
+    def _confirm(self) -> None:
+        selected = self.grid.selected_items()
+        if not selected:
+            messagebox.showwarning("选择支援卡", "请先选择一张对应的支援卡。", parent=self)
+            return
+        self._choose(selected[0])
+
+    def _choose(self, item: CardViewItem) -> None:
+        if self._closed:
+            return
+        self.on_selected(item.key)
+        self._close()
+
+    def _close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.grab_release()
+        except tk.TclError:
+            pass
+        self.grid.destroy()
+        self.destroy()
+
+
 class RaceBookingDialog(tk.Toplevel):
     """Modal race selector used by the two half-month slots of the calendar."""
 
@@ -1613,6 +1893,8 @@ class FormationPage(BasePage):
         self._loaded_support_preset_id: str | None = None
         self._last_support_account_id: str | None = None
         self._support_filter_job: str | None = None
+        self._notebook_height_job: str | None = None
+        self._closing = False
         self._suppress_support_list_pick = False
         self._trainer_ability_preset_map: dict[str, str] = {}
         self._trainer_ability_label_by_id: dict[str, str] = {}
@@ -1629,9 +1911,18 @@ class FormationPage(BasePage):
         self._race_editor_initialized = False
         self._race_year = 1
         self._schedule_entries: dict[tuple[int, int, str], str] = {}
+        self._skill_task_map: dict[str, str] = {}
+        self._skill_character_id = ""
+        self._skill_scenario_id = ""
+        self._skill_scope_task_id = ""
+        self._skill_scope_user_selected = False
+        self._last_skill_scope_account_id: str | None = None
+        self._latest_configuration_scan = None
+        self.configuration_scan_in_progress = False
+        self.configuration_scan_queue: queue.Queue | None = None
         self.race_year_buttons: dict[int, tk.Button] = {}
         self.race_month_buttons: dict[tuple[int, int, str], tk.Button] = {}
-        self.header("编成方案", "账号库存扫描、支援卡编成、种马继承与比赛日程均在编成方案中维护。")
+        self.header("编成方案", "账号库存、支援卡、种马、比赛日程与技能预设均在编成方案中维护。")
         bar = tk.Frame(self, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
         bar.pack(fill="x", pady=(0, 12))
         ttk.Label(bar, text="账号", style="Card.TLabel").pack(side="left", padx=(14, 8), pady=10)
@@ -1644,26 +1935,57 @@ class FormationPage(BasePage):
         self.scan_status_label.pack(side="right", padx=10)
         self.notebook = ttk.Notebook(self)
         self.notebook.pack(fill="both", expand=True)
-        self.tab_support = tk.Frame(self.notebook, bg=COLORS["background"])
-        self.tab_inheritance = tk.Frame(self.notebook, bg=COLORS["background"])
         self.tab_characters = tk.Frame(self.notebook, bg=COLORS["background"])
         self.tab_races = tk.Frame(self.notebook, bg=COLORS["background"])
         self.tab_presets = tk.Frame(self.notebook, bg=COLORS["background"])
-        self.notebook.add(self.tab_support, text="支援卡编成")
-        self.notebook.add(self.tab_inheritance, text="种马编成")
+        self.tab_skill_presets = tk.Frame(self.notebook, bg=COLORS["background"])
         self.notebook.add(self.tab_characters, text="马娘卡")
         self.notebook.add(self.tab_races, text="比赛日程")
         self.notebook.add(self.tab_presets, text="比赛与技能预设")
-        self._build_support_tab()
-        self._build_inheritance_tab()
+        self.notebook.add(self.tab_skill_presets, text="技能与继承因子预设")
+        self._init_preset_variables()
+        self._build_skill_presets_tab()
         self._build_characters_tab()
         self._build_races_tab()
         self._build_presets_tab()
         self.notebook.bind("<<NotebookTabChanged>>", self._on_formation_tab_changed)
-        self.after_idle(self._sync_formation_notebook_height)
+        self.bind("<Destroy>", self._on_formation_destroy, add="+")
+        self._queue_formation_notebook_height_sync()
 
     def _on_formation_tab_changed(self, _event=None) -> None:
-        self.after_idle(self._sync_formation_notebook_height)
+        self._queue_formation_notebook_height_sync()
+
+    def _queue_formation_notebook_height_sync(self) -> None:
+        if self._closing:
+            return
+        if self._notebook_height_job is not None:
+            try:
+                self.after_cancel(self._notebook_height_job)
+            except tk.TclError:
+                pass
+        try:
+            self._notebook_height_job = self.after_idle(self._run_formation_height_sync)
+        except tk.TclError:
+            self._notebook_height_job = None
+
+    def _run_formation_height_sync(self) -> None:
+        self._notebook_height_job = None
+        if not self._closing:
+            self._sync_formation_notebook_height()
+
+    def _on_formation_destroy(self, event) -> None:
+        if event.widget is not self:
+            return
+        self._closing = True
+        for attribute in ("_notebook_height_job", "_support_filter_job"):
+            job = getattr(self, attribute, None)
+            if job is None:
+                continue
+            try:
+                self.after_cancel(job)
+            except tk.TclError:
+                pass
+            setattr(self, attribute, None)
 
     def _sync_formation_notebook_height(self) -> None:
         selected = self.notebook.select()
@@ -1745,6 +2067,12 @@ class FormationPage(BasePage):
             )
             button.grid(row=0, column=column, sticky="ew", padx=2)
             self.support_library_buttons[key] = button
+        ttk.Button(
+            tabs,
+            text="绑定选中卡面",
+            style="Compact.TButton",
+            command=self._bind_selected_support_card,
+        ).grid(row=0, column=2, sticky="e", padx=(8, 2))
 
         filter_row = tk.Frame(picker, bg=COLORS["surface"])
         filter_row.pack(fill="x", padx=8, pady=(0, 3))
@@ -2053,6 +2381,81 @@ class FormationPage(BasePage):
         ttk.Button(toolbar, text="新增殿堂马娘", command=self._add_hall_of_fame).pack(side="left", padx=(10, 4), pady=10)
         ttk.Button(toolbar, text="删除选中殿堂", style="Danger.TButton", command=self._delete_hall).pack(side="left", padx=4)
         ttk.Label(toolbar, text="选择两匹父辈后保存到游戏 5×5 编成栏位", style="CardMuted.TLabel").pack(side="left", padx=10)
+
+        avatar_row = tk.Frame(self.tab_inheritance, bg=COLORS["background"])
+        avatar_row.pack(fill="x", pady=(6, 4))
+        self.inherit_parent_avatar_frames: list[tk.Frame] = []
+        self.inherit_parent_avatar_areas: list[tk.Frame] = []
+        self.inherit_parent_avatar_images: list[tk.Label] = []
+        self.inherit_parent_name_labels: list[tk.Label] = []
+        self.inherit_parent_meta_labels: list[tk.Label] = []
+        for index in range(2):
+            frame = tk.Frame(
+                avatar_row,
+                bg=COLORS["surface"],
+                highlightbackground=COLORS["border"],
+                highlightthickness=1,
+                cursor="hand2",
+            )
+            frame.pack(side="left", padx=(0, 10))
+            image_area = tk.Frame(
+                frame,
+                bg="#F3E8DB",
+                width=82,
+                height=78,
+                highlightthickness=0,
+            )
+            image_area.pack(fill="x", padx=4, pady=(4, 0))
+            image_area.pack_propagate(False)
+            image_label = tk.Label(
+                image_area,
+                text="＋",
+                bg="#F3E8DB",
+                fg=COLORS["muted"],
+                font=("Microsoft YaHei UI", 16, "bold"),
+                cursor="hand2",
+            )
+            image_label.place(x=0, y=0, relwidth=1.0, relheight=1.0)
+            name_label = tk.Label(
+                frame,
+                text=f"亲本 {index + 1} 未设置",
+                bg=COLORS["surface"],
+                fg=COLORS["text"],
+                font=("Microsoft YaHei UI", 9, "bold"),
+                width=20,
+                height=2,
+                wraplength=160,
+                justify="center",
+                cursor="hand2",
+            )
+            name_label.pack(fill="x", padx=6, pady=(4, 0))
+            meta_label = tk.Label(
+                frame,
+                text="扫描亲本与两名祖亲因子",
+                bg=COLORS["surface"],
+                fg=COLORS["muted"],
+                font=("Microsoft YaHei UI", 8),
+                width=20,
+                height=2,
+                wraplength=160,
+                justify="center",
+                cursor="hand2",
+            )
+            meta_label.pack(fill="x", padx=6, pady=(0, 5))
+            for widget in (frame, image_area, image_label, name_label, meta_label):
+                widget.bind(
+                    "<Button-1>",
+                    lambda _event, value=index: self._select_scanned_parent(value),
+                )
+                widget.bind(
+                    "<Double-Button-1>",
+                    lambda _event, value=index: self._show_inherit_parent_detail(value),
+                )
+            self.inherit_parent_avatar_frames.append(frame)
+            self.inherit_parent_avatar_areas.append(image_area)
+            self.inherit_parent_avatar_images.append(image_label)
+            self.inherit_parent_name_labels.append(name_label)
+            self.inherit_parent_meta_labels.append(meta_label)
         self.trees["hall_of_fame"] = self._tree(
             self.tab_inheritance,
             [("id", "条目 ID", 170), ("name", "马娘", 210), ("rank", "评价", 90), ("rating", "评分", 90), ("scenario", "剧本", 100)],
@@ -2211,7 +2614,7 @@ class FormationPage(BasePage):
         self._update_race_year_buttons()
         self._render_race_calendar()
 
-    def _build_presets_tab(self) -> None:
+    def _init_preset_variables(self) -> None:
         self.preset_vars: dict[str, tk.Variable] = {
             key: tk.StringVar()
             for key in (
@@ -2233,30 +2636,149 @@ class FormationPage(BasePage):
         }
         self.preset_vars["stamina_enabled"] = tk.BooleanVar(value=False)
         self.preset_vars["allow_stop_auto"] = tk.BooleanVar(value=False)
+
+    def _build_skill_presets_tab(self) -> None:
+        task_bar = tk.Frame(
+            self.tab_skill_presets,
+            bg=COLORS["surface"],
+            highlightbackground=COLORS["border"],
+            highlightthickness=1,
+        )
+        task_bar.pack(fill="x")
+        ttk.Label(task_bar, text="目标多轮任务", style="Card.TLabel").pack(
+            side="left", padx=(12, 6), pady=10
+        )
+        self.skill_task_combo = ttk.Combobox(task_bar, state="readonly", width=30)
+        self.skill_task_combo.pack(side="left")
+        self.skill_task_combo.bind("<<ComboboxSelected>>", self._on_skill_task_changed)
+        self.configuration_scan_status_label = ttk.Label(
+            task_bar,
+            text="尚未扫描当前配置",
+            style="CardMuted.TLabel",
+            width=34,
+            anchor="e",
+        )
+        self.configuration_scan_status_label.pack(side="right", padx=8)
+        self.scan_configuration_button = ttk.Button(
+            task_bar,
+            text="扫描当前配置",
+            style="Accent.TButton",
+            command=self._scan_current_configuration,
+        )
+        self.scan_configuration_button.pack(side="right", padx=4, pady=7)
+
+        management = tk.Frame(
+            self.tab_skill_presets,
+            bg=COLORS["surface"],
+            highlightbackground=COLORS["border"],
+            highlightthickness=1,
+        )
+        management.pack(fill="x", pady=(8, 0))
+        for column in range(4):
+            management.grid_columnconfigure(column, weight=1 if column % 2 else 0)
+        ttk.Label(management, text="技能与继承因子预设", style="Section.TLabel").grid(
+            row=0, column=0, columnspan=4, sticky="w", padx=12, pady=(8, 2)
+        )
+        selector_bar = tk.Frame(management, bg=COLORS["surface"])
+        selector_bar.grid(row=1, column=0, columnspan=4, sticky="ew", padx=16, pady=(4, 6))
+        selector_bar.grid_columnconfigure(0, weight=1)
+        selector_bar.grid_columnconfigure(1, weight=1)
+        self.skill_character_dropdown = SelectionDropdown(
+            selector_bar,
+            "育成马娘（用于筛选自带与事件技能）",
+            cache_dir=self.service.paths.cache_dir,
+            show_images=True,
+            selected_image_only=True,
+            on_change=self._on_skill_character_changed,
+            empty_text="未选择育成马娘",
+        )
+        self.skill_character_dropdown.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        self.skill_scenario_dropdown = SelectionDropdown(
+            selector_bar,
+            "育成剧本（用于筛选剧本事件技能）",
+            on_change=self._on_skill_scenario_changed,
+            empty_text="未选择育成剧本",
+        )
+        self.skill_scenario_dropdown.grid(row=0, column=1, sticky="ew", padx=(8, 0))
+        self.preset_alarm_skill_combo = ttk.Combobox(
+            management,
+            textvariable=self.preset_vars["alarm_skill_preset_id"],
+            values=[""],
+            width=25,
+            state="readonly",
+        )
+        self.preset_ending_skill_combo = ttk.Combobox(
+            management,
+            textvariable=self.preset_vars["ending_skill_preset_id"],
+            values=[""],
+            width=25,
+            state="readonly",
+        )
+        self.preset_inheritance_factor_combo = ttk.Combobox(
+            management,
+            textvariable=self.preset_vars["inheritance_factor_preset_id"],
+            values=[""],
+            width=25,
+            state="readonly",
+        )
+        preset_rows = (
+            (2, "闹钟技能方案", self.preset_alarm_skill_combo, "管理闹钟技能", self._manage_alarm_skill_presets),
+            (3, "结局技能方案", self.preset_ending_skill_combo, "管理结局技能", self._manage_ending_skill_presets),
+            (4, "继承因子预设", self.preset_inheritance_factor_combo, "管理继承因子", self._manage_inheritance_factor_presets),
+        )
+        for row, label, combo, button_text, command in preset_rows:
+            ttk.Label(management, text=label, style="Card.TLabel").grid(
+                row=row, column=0, sticky="w", padx=(16, 6), pady=4
+            )
+            combo.grid(row=row, column=1, sticky="ew", padx=(0, 10), pady=4)
+            ttk.Button(
+                management,
+                text=button_text,
+                style="Compact.TButton",
+                command=command,
+            ).grid(row=row, column=2, sticky="e", padx=(4, 12), pady=4)
+        ttk.Button(
+            management,
+            text="保存技能与继承因子预设",
+            style="Accent.TButton",
+            command=self._save_advanced_preset,
+        ).grid(row=5, column=0, columnspan=2, sticky="w", padx=16, pady=(4, 10))
+        self.skill_scope_status_label = ttk.Label(
+            management,
+            text="扫描后生成育成马娘、支援卡、继承与剧本范围",
+            style="CardMuted.TLabel",
+            wraplength=330,
+            justify="left",
+        )
+        self.skill_scope_status_label.grid(
+            row=5, column=2, columnspan=2, sticky="w", padx=(4, 12), pady=(4, 10)
+        )
+
+        ttk.Label(
+            self.tab_skill_presets,
+            text="支援卡编成",
+            style="Section.TLabel",
+        ).pack(anchor="w", pady=(12, 4))
+        self.tab_support = tk.Frame(self.tab_skill_presets, bg=COLORS["background"])
+        self.tab_support.pack(fill="x")
+        self._build_support_tab()
+
+        ttk.Label(
+            self.tab_skill_presets,
+            text="种马编成",
+            style="Section.TLabel",
+        ).pack(anchor="w", pady=(14, 4))
+        self.tab_inheritance = tk.Frame(self.tab_skill_presets, bg=COLORS["background"])
+        self.tab_inheritance.pack(fill="x")
+        self._build_inheritance_tab()
+
+    def _build_presets_tab(self) -> None:
         task_bar = tk.Frame(self.tab_presets, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
         task_bar.pack(fill="x")
         ttk.Label(task_bar, text="目标多轮任务", style="Card.TLabel").pack(side="left", padx=(12, 6), pady=10)
         self.preset_task_combo = ttk.Combobox(task_bar, state="readonly", width=32)
         self.preset_task_combo.pack(side="left")
         self.preset_task_combo.bind("<<ComboboxSelected>>", lambda _e: self._load_advanced_preset())
-        ttk.Button(
-            task_bar,
-            text="管理继承因子",
-            style="Compact.TButton",
-            command=self._manage_inheritance_factor_presets,
-        ).pack(side="right", padx=(2, 8), pady=7)
-        ttk.Button(
-            task_bar,
-            text="管理结局技能",
-            style="Compact.TButton",
-            command=self._manage_ending_skill_presets,
-        ).pack(side="right", padx=2, pady=7)
-        ttk.Button(
-            task_bar,
-            text="管理闹钟技能",
-            style="Compact.TButton",
-            command=self._manage_alarm_skill_presets,
-        ).pack(side="right", padx=2, pady=7)
         form = tk.Frame(self.tab_presets, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
         form.pack(fill="both", expand=True, pady=(10, 0))
         for column in range(4):
@@ -2287,7 +2809,7 @@ class FormationPage(BasePage):
             widget.grid(row=row, column=column + 1, sticky="ew", padx=(0, 14), pady=7)
             return widget
 
-        ttk.Label(form, text="比赛与技能预设", style="Section.TLabel").grid(row=0, column=0, columnspan=4, sticky="w", padx=16, pady=(18, 4))
+        ttk.Label(form, text="比赛与训练预设", style="Section.TLabel").grid(row=0, column=0, columnspan=4, sticky="w", padx=16, pady=(18, 4))
         add_field(1, 0, "比赛日程预设", "race_schedule_preset_id", values=[""])
         self.preset_trainer_ability_combo = add_field(
             1,
@@ -2297,61 +2819,77 @@ class FormationPage(BasePage):
             values=[""],
         )
         self.preset_trainer_ability_combo.configure(state="readonly", width=20)
-        self.preset_alarm_skill_combo = add_field(
-            2,
-            0,
-            "闹钟技能方案",
-            "alarm_skill_preset_id",
-            values=[""],
-            readonly=True,
-        )
-        self.preset_ending_skill_combo = add_field(
-            2,
-            2,
-            "结局技能方案",
-            "ending_skill_preset_id",
-            values=[""],
-            readonly=True,
-        )
-        self.preset_inheritance_factor_combo = add_field(
-            3,
-            0,
-            "继承因子预设",
-            "inheritance_factor_preset_id",
-            values=[""],
-            readonly=True,
-        )
-        add_field(3, 2, "单场闹钟上限", "max_alarm_per_run")
-        ttk.Label(form, text="多轮与体力补充", style="Section.TLabel").grid(row=4, column=0, columnspan=4, sticky="w", padx=16, pady=(18, 4))
-        add_field(5, 0, "最大轮数", "max_rounds")
-        add_field(5, 2, "每轮体力道具上限", "stamina_per_round")
-        add_field(6, 0, "整批体力道具上限", "stamina_per_batch")
-        add_field(6, 2, "最低库存保留量", "stamina_stock_keep")
-        add_field(7, 0, "允许道具 ID（逗号分隔，按优先级）", "stamina_items")
-        add_field(7, 2, "体力触发方式", "stamina_trigger", values=["仅在明确不足时", "按体力阈值"])
-        add_field(8, 0, "体力阈值（主动模式必填）", "stamina_threshold")
-        add_field(8, 2, "无可用道具时", "no_item_policy", values=["暂停任务", "结束批次"])
+        add_field(2, 0, "单场闹钟上限", "max_alarm_per_run")
+        ttk.Label(form, text="多轮与体力补充", style="Section.TLabel").grid(row=3, column=0, columnspan=4, sticky="w", padx=16, pady=(18, 4))
+        add_field(4, 0, "最大轮数", "max_rounds")
+        add_field(4, 2, "每轮体力道具上限", "stamina_per_round")
+        add_field(5, 0, "整批体力道具上限", "stamina_per_batch")
+        add_field(5, 2, "最低库存保留量", "stamina_stock_keep")
+        add_field(6, 0, "允许道具 ID（逗号分隔，按优先级）", "stamina_items")
+        add_field(6, 2, "体力触发方式", "stamina_trigger", values=["仅在明确不足时", "按体力阈值"])
+        add_field(7, 0, "体力阈值（主动模式必填）", "stamina_threshold")
+        add_field(7, 2, "无可用道具时", "no_item_policy", values=["暂停任务", "结束批次"])
         checks = tk.Frame(form, bg=COLORS["surface"])
-        checks.grid(row=9, column=0, columnspan=4, sticky="w", padx=16, pady=10)
+        checks.grid(row=8, column=0, columnspan=4, sticky="w", padx=16, pady=10)
         ttk.Checkbutton(checks, text="启用体力恢复", variable=self.preset_vars["stamina_enabled"]).pack(side="left", padx=(0, 16))
         ttk.Checkbutton(checks, text="允许临时停止 Auto", variable=self.preset_vars["allow_stop_auto"]).pack(side="left")
         self.preset_save_button = ttk.Button(
             form,
-            text="保存比赛与技能预设",
+            text="保存比赛与训练预设",
             style="Accent.TButton",
             command=self._save_advanced_preset,
         )
-        self.preset_save_button.grid(row=10, column=0, columnspan=2, sticky="w", padx=16, pady=(8, 12))
+        self.preset_save_button.grid(row=9, column=0, columnspan=2, sticky="w", padx=16, pady=(8, 12))
         self.preset_manage_button = ttk.Button(
             form,
             text="管理训练员能力预设",
             command=self._manage_trainer_ability_presets,
         )
-        self.preset_manage_button.grid(row=10, column=2, columnspan=2, sticky="w", padx=16, pady=(8, 12))
+        self.preset_manage_button.grid(row=9, column=2, columnspan=2, sticky="w", padx=16, pady=(8, 12))
 
     def _selected_preset_task(self) -> MultiRoundTask | None:
         task_id = getattr(self, "preset_task_map", {}).get(self.preset_task_combo.get())
         return self.service.tasks.get(task_id) if task_id else None
+
+    def _selected_skill_task(self) -> MultiRoundTask | None:
+        task_id = self._skill_task_map.get(self.skill_task_combo.get())
+        return self.service.tasks.get(task_id) if task_id else None
+
+    def _on_skill_task_changed(self, _event=None) -> None:
+        task = self._selected_skill_task()
+        if task is None:
+            return
+        label = next(
+            (
+                text
+                for text, mapped_id in getattr(self, "preset_task_map", {}).items()
+                if mapped_id == task.task_id
+            ),
+            "",
+        )
+        if label and self.preset_task_combo.get() != label:
+            self.preset_task_combo.set(label)
+        self._load_advanced_preset(task=task)
+        self._update_skill_scope_status(self._account_id(), task)
+
+    def _current_skill_scope(self, account_id: str | None = None) -> tuple[str, dict | None]:
+        account_id = account_id or self._account_id()
+        task = self._selected_skill_task() or self._selected_preset_task()
+        scenario_id = self._skill_scenario_id
+        character_id = self._skill_character_id
+        if hasattr(self, "skill_scenario_dropdown") and not self._skill_scope_user_selected:
+            scenario_id = scenario_id or (task.scenario_id if task is not None else "")
+            character_id = character_id or (task.character_id if task is not None else "")
+        if not account_id:
+            return scenario_id, None
+        support_preset_id = self._support_preset_id_for_scan(account_id, task)
+        scope = self.service.configuration_learnable_scope(
+            account_id,
+            scenario_id=scenario_id,
+            character_id=character_id,
+            support_preset_id=support_preset_id,
+        )
+        return scenario_id, scope
 
     def _refresh_trainer_ability_presets(self, account_id: str | None) -> None:
         presets = self.service.trainer_ability_presets.list(account_id) if account_id else []
@@ -2423,6 +2961,75 @@ class FormationPage(BasePage):
             account_id,
         )
 
+    def _skill_character_options(self, account_id: str | None) -> list[DropdownOption]:
+        options_by_id: dict[str, DropdownOption] = {}
+        for item in self.service.character_card_catalog():
+            card_id = str(item.get("card_id") or "").strip()
+            if not card_id:
+                continue
+            options_by_id[card_id] = DropdownOption(
+                value=card_id,
+                title=str(item.get("character_name") or item.get("canonical_name") or card_id),
+                subtitle=str(item.get("title") or ""),
+                image_path=self.service.character_card_local_image(item),
+            )
+        if account_id:
+            for card in self.service.account_library.list_characters(account_id):
+                catalog_item = self.service.resolve_task_character_catalog(account_id, card.item_id)
+                if isinstance(catalog_item, dict):
+                    continue
+                item_id = str(card.item_id or "").strip()
+                if not item_id or item_id in options_by_id:
+                    continue
+                name, skin = TaskPage._split_character_label(card.display_name, card.variant)
+                options_by_id[item_id] = DropdownOption(
+                    value=item_id,
+                    title=name,
+                    subtitle=skin,
+                )
+        ordered = sorted(
+            options_by_id.values(),
+            key=lambda option: (option.title.casefold(), option.subtitle.casefold(), option.value),
+        )
+        return [DropdownOption(value="", title="未选择育成马娘"), *ordered]
+
+    def _refresh_skill_scope_selectors(self, account_id: str | None) -> None:
+        if not hasattr(self, "skill_character_dropdown"):
+            return
+        if account_id != self._last_skill_scope_account_id:
+            self._skill_scope_user_selected = False
+            self._skill_scope_task_id = ""
+            self._skill_character_id = ""
+            self._skill_scenario_id = ""
+            self._last_skill_scope_account_id = account_id
+        if self._skill_character_id:
+            resolved = self.service.resolve_task_character_catalog(
+                account_id or "",
+                self._skill_character_id,
+            )
+            if isinstance(resolved, dict) and str(resolved.get("card_id") or "").strip():
+                self._skill_character_id = str(resolved.get("card_id") or "").strip()
+        self.skill_character_dropdown.set_options(
+            self._skill_character_options(account_id),
+            self._skill_character_id,
+        )
+        scenario_options = [DropdownOption(value="", title="未选择育成剧本")]
+        scenario_options.extend(
+            DropdownOption(value=value, title=title, subtitle=subtitle)
+            for value, title, subtitle in TASK_SCENARIOS
+        )
+        self.skill_scenario_dropdown.set_options(scenario_options, self._skill_scenario_id)
+
+    def _on_skill_character_changed(self, value: str) -> None:
+        self._skill_character_id = str(value or "").strip()
+        self._skill_scope_user_selected = True
+        self._update_skill_scope_status(self._account_id())
+
+    def _on_skill_scenario_changed(self, value: str) -> None:
+        self._skill_scenario_id = str(value or "").strip()
+        self._skill_scope_user_selected = True
+        self._update_skill_scope_status(self._account_id())
+
     def _manage_trainer_ability_presets(self) -> None:
         account_id = self._account_id()
         if not account_id:
@@ -2440,11 +3047,14 @@ class FormationPage(BasePage):
         if not account_id:
             messagebox.showwarning("没有账号", "请先选择账号，再管理闹钟技能方案。", parent=self)
             return
+        scenario_id, scope = self._current_skill_scope(account_id)
         AlarmSkillPresetDialog(
             self,
             self.service,
             account_id,
             on_changed=lambda: self._refresh_skill_factor_presets(account_id),
+            scenario_id=scenario_id,
+            learnable_scope=scope,
         )
 
     def _manage_ending_skill_presets(self) -> None:
@@ -2452,11 +3062,14 @@ class FormationPage(BasePage):
         if not account_id:
             messagebox.showwarning("没有账号", "请先选择账号，再管理结局技能方案。", parent=self)
             return
+        scenario_id, scope = self._current_skill_scope(account_id)
         EndingSkillPresetDialog(
             self,
             self.service,
             account_id,
             on_changed=lambda: self._refresh_skill_factor_presets(account_id),
+            scenario_id=scenario_id,
+            learnable_scope=scope,
         )
 
     def _manage_inheritance_factor_presets(self) -> None:
@@ -2471,10 +3084,39 @@ class FormationPage(BasePage):
             on_changed=lambda: self._refresh_skill_factor_presets(account_id),
         )
 
-    def _load_advanced_preset(self) -> None:
-        task = self._selected_preset_task()
+    def _load_advanced_preset(self, _event=None, *, task: MultiRoundTask | None = None) -> None:
+        task = task or self._selected_preset_task()
         if task is None:
             return
+        if hasattr(self, "skill_character_dropdown") and (
+            not self._skill_scope_user_selected
+            or self._skill_scope_task_id != task.task_id
+        ):
+            character_item = self.service.resolve_task_character_catalog(
+                task.account_id or self._account_id() or "",
+                task.character_id,
+            )
+            self._skill_character_id = (
+                str(character_item.get("card_id") or "").strip()
+                if isinstance(character_item, dict)
+                else str(task.character_id or "").strip()
+            )
+            self._skill_scenario_id = str(task.scenario_id or "").strip()
+            self.skill_character_dropdown.set_value(self._skill_character_id)
+            self.skill_scenario_dropdown.set_value(self._skill_scenario_id)
+            self._skill_scope_task_id = task.task_id
+            self._skill_scope_user_selected = False
+        if hasattr(self, "skill_task_combo"):
+            skill_label = next(
+                (
+                    label
+                    for label, mapped_id in self._skill_task_map.items()
+                    if mapped_id == task.task_id
+                ),
+                "",
+            )
+            if skill_label and self.skill_task_combo.get() != skill_label:
+                self.skill_task_combo.set(skill_label)
         mapping = {
             "race_schedule_preset_id": task.race_schedule_preset_id,
             "trainer_ability_preset_id": self._trainer_ability_label_by_id.get(
@@ -2504,6 +3146,8 @@ class FormationPage(BasePage):
         self.preset_vars["stamina_trigger"].set("按体力阈值" if preset.trigger_mode is StaminaTriggerMode.THRESHOLD else "仅在明确不足时")
         self.preset_vars["stamina_threshold"].set("" if preset.stamina_threshold is None else str(preset.stamina_threshold))
         self.preset_vars["no_item_policy"].set("结束批次" if preset.no_item_policy is NoItemPolicy.STOP_BATCH else "暂停任务")
+        if hasattr(self, "skill_scope_status_label"):
+            self._update_skill_scope_status(self._account_id(), task)
 
     def _save_advanced_preset(self) -> None:
         task = self._selected_preset_task()
@@ -2553,7 +3197,7 @@ class FormationPage(BasePage):
         except Exception as exc:
             messagebox.showerror("保存失败", str(exc), parent=self)
             return
-        messagebox.showinfo("已保存", "比赛、技能、多轮与体力预设已保存到所选任务。", parent=self)
+        messagebox.showinfo("已保存", "比赛、技能、继承因子、多轮与体力预设已保存到所选任务。", parent=self)
         self._refresh_data()
 
     def refresh(self) -> None:
@@ -2581,7 +3225,7 @@ class FormationPage(BasePage):
     def _support_card_view_items(self, cards: list) -> list[CardViewItem]:
         view_items: list[CardViewItem] = []
         for card in cards:
-            catalog_item = self.service.match_support_card_catalog(card.display_name)
+            catalog_item, match_method = self.service.resolve_support_card_catalog(card)
             metadata = dict(catalog_item.metadata) if catalog_item is not None else {}
             title = catalog_item.canonical_name if catalog_item is not None else card.display_name
             rarity = str(metadata.get("rarity") or card.rarity or "").upper()
@@ -2594,7 +3238,18 @@ class FormationPage(BasePage):
                     "level": card.level,
                     "limit_break": card.limit_break,
                     "library_source": "own",
+                    "catalog_card_id": catalog_item.internal_id if catalog_item is not None else str(
+                        (card.metadata or {}).get("catalog_card_id") or ""
+                    ),
+                    "catalog_match_method": match_method,
                 }
+            )
+            image_path = self.service.catalog_local_image(metadata)
+            metadata["image_state"] = "ready" if image_path is not None else "missing"
+            thumbnail_key = (
+                f"support_catalog_{metadata.get('u_tools_id')}"
+                if catalog_item is not None and metadata.get("u_tools_id") is not None
+                else card.card_id
             )
             view_items.append(
                 CardViewItem(
@@ -2602,9 +3257,10 @@ class FormationPage(BasePage):
                     title=title,
                     subtitle=subtitle,
                     badge=rarity,
-                    image_path=self.service.catalog_local_image(metadata),
+                    image_path=image_path,
                     raw=card,
                     metadata=metadata,
+                    thumbnail_key=thumbnail_key,
                 )
             )
         return view_items
@@ -2621,15 +3277,23 @@ class FormationPage(BasePage):
             rarity = str(metadata.get("rarity", "")).upper()
             card_type = support_type_label(metadata.get("command", ""))
             metadata.update({"rarity": rarity, "command_label": card_type, "library_source": "catalog"})
+            image_path = self.service.catalog_local_image(metadata)
+            metadata["image_state"] = "ready" if image_path is not None else "missing"
+            thumbnail_key = (
+                f"support_catalog_{metadata.get('u_tools_id')}"
+                if metadata.get("u_tools_id") is not None
+                else item.internal_id
+            )
             view_items.append(
                 CardViewItem(
                     key=item.internal_id,
                     title=item.canonical_name,
                     subtitle=f"{rarity or '—'} · {card_type or '—'}",
                     badge=rarity,
-                    image_path=self.service.catalog_local_image(metadata),
+                    image_path=image_path,
                     raw=item,
                     metadata=metadata,
+                    thumbnail_key=thumbnail_key,
                 )
             )
         self._support_catalog_items = view_items
@@ -2859,6 +3523,7 @@ class FormationPage(BasePage):
 
     def _refresh_data(self, race_schedule_id: str | None = None) -> None:
         account_id = self._account_id()
+        self._refresh_skill_scope_selectors(account_id)
         self._refresh_trainer_ability_presets(account_id)
         self._refresh_skill_factor_presets(account_id)
         if account_id != self._last_support_account_id:
@@ -2886,13 +3551,39 @@ class FormationPage(BasePage):
         self._apply_support_picker_filter()
         self._refresh_race_data(race_schedule_id)
         tasks = self.service.tasks.list()
-        self.preset_task_map = {f"任务 · {item.task_id[-6:]}": item.task_id for item in tasks}
-        current_label = self.preset_task_combo.get()
+        current_task_id = getattr(self, "preset_task_map", {}).get(
+            self.preset_task_combo.get(), ""
+        )
+        current_skill_task_id = self._skill_task_map.get(self.skill_task_combo.get(), "")
+        self.preset_task_map = {
+            f"{item.name or '任务'} · {item.task_id[-6:]}": item.task_id for item in tasks
+        }
+        self._skill_task_map = dict(self.preset_task_map)
         self.preset_task_combo.configure(values=list(self.preset_task_map))
-        if current_label not in self.preset_task_map:
-            self.preset_task_combo.set(next(iter(self.preset_task_map), ""))
+        preset_label = self._task_label_for_id(self.preset_task_map, current_task_id)
+        self.preset_task_combo.set(
+            preset_label or next(iter(self.preset_task_map), "")
+        )
+        self.skill_task_combo.configure(values=list(self._skill_task_map))
+        skill_label = self._task_label_for_id(self._skill_task_map, current_skill_task_id)
+        self.skill_task_combo.set(
+            skill_label
+            or self._task_label_for_id(self._skill_task_map, current_task_id)
+            or next(iter(self._skill_task_map), "")
+        )
         if self.preset_task_combo.get():
             self._load_advanced_preset()
+        self._update_skill_scope_status(account_id)
+        self._render_inherit_parent_avatars()
+
+    @staticmethod
+    def _task_label_for_id(mapping: dict[str, str], task_id: str) -> str:
+        if not task_id:
+            return ""
+        return next(
+            (label for label, mapped_id in mapping.items() if mapped_id == task_id),
+            "",
+        )
 
     def _form(self, title: str, fields: list[tuple[str, str, str]]) -> dict[str, str] | None:
         dialog = FormDialog(self, title, fields)
@@ -2989,6 +3680,147 @@ class FormationPage(BasePage):
             messagebox.showwarning("需要两匹父辈", "请在殿堂列表中准确选择两匹父辈。", parent=self)
             return
         self.inherit_parent_ids.set(",".join(item.entry_id for item in entries))
+        self._render_inherit_parent_avatars(entries)
+
+    def _render_inherit_parent_avatars(self, entries: list[HallOfFameEntry] | None = None) -> None:
+        all_hall_entries = self.rows.get("hall_of_fame", [])
+        all_hall_ids = {item.entry_id for item in all_hall_entries}
+        entries_by_id = {
+            item.entry_id: item for item in (entries or all_hall_entries)
+        }
+        parent_ids = [
+            item.strip() for item in self.inherit_parent_ids.get().split(",") if item.strip()
+        ]
+        scan = self._latest_configuration_scan
+        scanned_parents = scan.parents if scan is not None else []
+        self._inherit_avatar_photos: list[Any] = []
+        for index in range(2):
+            entry = entries_by_id.get(parent_ids[index]) if index < len(parent_ids) else None
+            scanned = scanned_parents[index] if index < len(scanned_parents) else None
+            if isinstance(scanned, dict):
+                scanned_entry_id = str((scanned.get("metadata") or {}).get("hall_entry_id") or "")
+                if scanned_entry_id and scanned_entry_id not in all_hall_ids:
+                    scanned = None
+            image_label = self.inherit_parent_avatar_images[index]
+            name_label = self.inherit_parent_name_labels[index]
+            meta_label = self.inherit_parent_meta_labels[index]
+            display_name = entry.display_name if entry is not None else (
+                str(scanned.get("display_name") or "") if isinstance(scanned, dict) else ""
+            )
+            variant = entry.variant if entry is not None else (
+                str(scanned.get("variant") or "") if isinstance(scanned, dict) else ""
+            )
+            if not display_name:
+                image_label.configure(image="", text="＋", fg=COLORS["muted"], bg="#F3E8DB")
+                name_label.configure(text=f"亲本 {index + 1} 未设置", fg=COLORS["muted"])
+                meta_label.configure(text="扫描加入后单击选中，双击查看详情")
+                continue
+            image_set = False
+            matched = self.service.match_character_card_catalog(display_name, variant)
+            image_path = self.service.character_card_local_image(matched) if matched else None
+            if image_path is None and isinstance(scanned, dict):
+                image_path = self.service.catalog_local_image(scanned.get("metadata") or {})
+            if image_path is not None and image_path.is_file():
+                try:
+                    from PIL import Image, ImageTk
+
+                    with Image.open(image_path) as image:
+                        preview = image.convert("RGBA")
+                        preview.thumbnail((82, 78), Image.Resampling.LANCZOS)
+                        photo = ImageTk.PhotoImage(preview, master=self)
+                    self._inherit_avatar_photos.append(photo)
+                    image_label.configure(image=photo, text="", bg="#F3E8DB")
+                    image_set = True
+                except Exception:
+                    image_set = False
+            if not image_set:
+                image_label.configure(image="", text="马", fg="white", bg=COLORS["accent"])
+            name_label.configure(text=f"{display_name}{variant}", fg=COLORS["text"])
+            parent_factors: list[str] = []
+            grandparent_groups: list[tuple[str, list[str]]] = []
+            if isinstance(scanned, dict):
+                parent_factors = [
+                    str(item.get("name") or "")
+                    for item in scanned.get("factors") or []
+                    if isinstance(item, dict) and item.get("factor_id")
+                ]
+                for grandparent_index, grandparent in enumerate(
+                    scanned.get("grandparents") or [], start=1
+                ):
+                    if not isinstance(grandparent, dict):
+                        continue
+                    grandparent_factors = [
+                        str(item.get("name") or "")
+                        for item in grandparent.get("factors") or []
+                        if isinstance(item, dict) and item.get("factor_id")
+                    ]
+                    grandparent_name = str(
+                        grandparent.get("display_name") or f"祖亲 {grandparent_index}"
+                    )
+                    grandparent_groups.append((grandparent_name, grandparent_factors))
+            total_factors = len(parent_factors) + sum(
+                len(factors) for _name, factors in grandparent_groups
+            )
+            meta_label.configure(
+                text=(
+                    f"亲本+{len(grandparent_groups)}祖亲 · 白色通用因子 {total_factors} 个"
+                    if grandparent_groups or parent_factors
+                    else "尚未扫描亲本与祖亲白色通用因子"
+                )
+            )
+
+    def _show_inherit_parent_detail(self, index: int) -> None:
+        scan = self._latest_configuration_scan
+        if scan is None or index >= len(scan.parents):
+            messagebox.showinfo(
+                "亲本详情",
+                "请先点击“扫描当前配置”，读取该亲本种马的继承页与白色通用因子。",
+                parent=self,
+            )
+            return
+        parent = scan.parents[index]
+        scanned_entry_id = str((parent.get("metadata") or {}).get("hall_entry_id") or "")
+        hall_ids = {item.entry_id for item in self.rows.get("hall_of_fame", [])}
+        if scanned_entry_id and scanned_entry_id not in hall_ids:
+            messagebox.showinfo(
+                "亲本详情",
+                "该扫描亲本条目已从殿堂列表中删除。",
+                parent=self,
+            )
+            return
+        parent_factors = [
+            item for item in parent.get("factors") or [] if isinstance(item, dict) and item.get("factor_id")
+        ]
+        lines = ["【当前亲本】"]
+        lines.extend(
+            f"{item.get('name', '')}（{item.get('stars', 0)}★）→ {item.get('related_skill_internal_id', '')}"
+            for item in parent_factors
+        )
+        if not parent_factors:
+            lines.append("无可对应技能的白色通用因子")
+        for grandparent_index, grandparent in enumerate(parent.get("grandparents") or [], start=1):
+            if not isinstance(grandparent, dict):
+                continue
+            lines.append("")
+            lines.append(
+                f"【祖亲 {grandparent_index}】{grandparent.get('display_name', '')}{grandparent.get('variant', '')}"
+            )
+            grandparent_factors = [
+                item
+                for item in grandparent.get("factors") or []
+                if isinstance(item, dict) and item.get("factor_id")
+            ]
+            lines.extend(
+                f"{item.get('name', '')}（{item.get('stars', 0)}★）→ {item.get('related_skill_internal_id', '')}"
+                for item in grandparent_factors
+            )
+            if not grandparent_factors:
+                lines.append("无可对应技能的白色通用因子")
+        messagebox.showinfo(
+            f"亲本 {index + 1} 详情",
+            f"{parent.get('display_name', '')}{parent.get('variant', '')}\n\n" + "\n".join(lines),
+            parent=self,
+        )
 
     def _save_support_formation(self) -> None:
         account_id = self._account_id()
@@ -3118,6 +3950,7 @@ class FormationPage(BasePage):
         self._apply_support_picker_filter()
         self.support_saved_status.configure(text=f"已载入：{preset.name}")
         self.support_picker_hint.configure(text=f"已载入方案：{preset.name}")
+        self._update_skill_scope_status(self._account_id())
 
     def _save_inheritance_formation(self) -> None:
         account_id = self._account_id()
@@ -3213,10 +4046,98 @@ class FormationPage(BasePage):
                 self.support_deck.clear_slot(index)
         self._refresh_data()
 
+    def _bind_selected_support_card(self) -> None:
+        account_id = self._account_id()
+        if not account_id:
+            messagebox.showwarning("没有账号", "请先选择当前账号。", parent=self)
+            return
+        if self.support_library_mode != "own":
+            messagebox.showinfo("自己的库", "手动绑定只用于自己的已扫描支援卡，请先切换到“自己的库”。", parent=self)
+            return
+        if self.support_view_mode == "grid":
+            selected = self.support_grid.selected_items()
+            item = selected[0] if selected else None
+        else:
+            selection = self.trees["support_cards"].selection()
+            try:
+                item = self.rows["support_cards"][int(selection[0])] if selection else None
+            except (KeyError, IndexError, ValueError):
+                item = None
+        if item is None or not isinstance(item.raw, OwnedSupportCard):
+            messagebox.showinfo("选择支援卡", "请先在自己的库中选择一条已扫描的支援卡库存记录。", parent=self)
+            return
+        card = item.raw
+
+        def apply_binding(catalog_card_id: str) -> None:
+            try:
+                updated = self.service.bind_support_card_to_catalog(
+                    account_id,
+                    card.card_id,
+                    catalog_card_id,
+                )
+            except Exception as exc:
+                messagebox.showerror("绑定失败", str(exc), parent=self)
+                return
+            self._refresh_data()
+            self.support_picker_hint.configure(text=f"已绑定卡面：{updated.display_name}")
+
+        SupportCardCatalogDialog(self, self.service, card.display_name, apply_binding)
+
+    def _select_scanned_parent(self, index: int) -> None:
+        scan = self._latest_configuration_scan
+        if scan is None or index >= len(scan.parents):
+            messagebox.showinfo(
+                "亲本条目",
+                "请先点击“扫描当前配置”加入亲本种马。",
+                parent=self,
+            )
+            return
+        parent = scan.parents[index]
+        entry_id = str((parent.get("metadata") or {}).get("hall_entry_id") or f"scan_parent_{index + 1}")
+        rows = self.rows.get("hall_of_fame", [])
+        row_index = next(
+            (row for row, item in enumerate(rows) if item.entry_id == entry_id),
+            None,
+        )
+        if row_index is None:
+            messagebox.showinfo(
+                "亲本条目",
+                "该扫描亲本条目已从殿堂列表中删除，可重新扫描当前配置再次加入。",
+                parent=self,
+            )
+            return
+        tree = self.trees["hall_of_fame"]
+        selection = tuple(tree.selection())
+        iid = str(row_index)
+        if iid not in selection:
+            tree.selection_set(iid)
+        tree.focus(iid)
+        tree.see(iid)
+
     def _delete_hall(self) -> None:
         account_id = self._account_id()
-        if account_id:
-            self._delete_selected("hall_of_fame", lambda item: self.service.account_library.delete_hall_of_fame(account_id, item.entry_id))
+        if not account_id:
+            return
+        selection = self.trees["hall_of_fame"].selection()
+        if not selection:
+            messagebox.showinfo("选择条目", "请先在殿堂列表中或点击亲本头像选择一个条目。", parent=self)
+            return
+        rows = self.rows.get("hall_of_fame", [])
+        deleted_ids: set[str] = set()
+        for iid in selection:
+            try:
+                item = rows[int(iid)]
+            except (IndexError, ValueError):
+                continue
+            self.service.account_library.delete_hall_of_fame(account_id, item.entry_id)
+            deleted_ids.add(item.entry_id)
+        remaining = [
+            item.strip()
+            for item in self.inherit_parent_ids.get().split(",")
+            if item.strip() and item.strip() not in deleted_ids
+        ]
+        self.inherit_parent_ids.set(",".join(remaining))
+        self._refresh_data()
 
     def _delete_character(self) -> None:
         account_id = self._account_id()
@@ -3282,6 +4203,186 @@ class FormationPage(BasePage):
         self._race_editor_initialized = False
         self._refresh_data()
 
+    def _update_skill_scope_status(
+        self,
+        account_id: str | None,
+        task: MultiRoundTask | None = None,
+    ) -> None:
+        if not hasattr(self, "skill_scope_status_label"):
+            return
+        scan = self.service.latest_configuration_scan(account_id) if account_id else None
+        self._latest_configuration_scan = scan
+        task = task or self._selected_skill_task() or self._selected_preset_task()
+        scenario_id = str(self._skill_scenario_id or "").strip()
+        character_id = str(self._skill_character_id or "").strip()
+        if hasattr(self, "skill_scenario_dropdown") and not self._skill_scope_user_selected:
+            scenario_id = scenario_id or str(task.scenario_id if task is not None else "").strip()
+            character_id = character_id or str(task.character_id if task is not None else "").strip()
+        scenario_id = scenario_id or str(scan.scenario_id if scan is not None else "").strip()
+        from uma_assistant.data.event_skills import SCENARIO_LABELS
+
+        scenario_label = SCENARIO_LABELS.get(scenario_id, scenario_id or "未选择")
+        character_item = self.service.resolve_task_character_catalog(
+            account_id or "",
+            character_id,
+        )
+        character_label = str(
+            (character_item or {}).get("canonical_name")
+            or self.service.event_skill_references.character_name(character_id)
+            or character_id
+            or "未选择"
+        )
+        support_preset_id = (
+            self._support_preset_id_for_scan(account_id, task)
+            if account_id
+            else ""
+        )
+        scope = (
+            self.service.configuration_learnable_scope(
+                account_id,
+                scenario_id=scenario_id,
+                character_id=character_id,
+                support_preset_id=support_preset_id,
+            )
+            if account_id
+            else None
+        )
+        support_count = int((scope or {}).get("support_card_count") or 0)
+        white_factor_count = 0
+        grandparent_total = 0
+        if scan is not None:
+            for parent in scan.parents:
+                factor_groups = [parent.get("factors") or []]
+                grandparent_total += sum(
+                    1
+                    for grandparent in parent.get("grandparents") or []
+                    if isinstance(grandparent, dict)
+                )
+                factor_groups.extend(
+                    grandparent.get("factors") or []
+                    for grandparent in parent.get("grandparents") or []
+                    if isinstance(grandparent, dict)
+                )
+                for factors in factor_groups:
+                    white_factor_count += sum(
+                        1
+                        for factor in factors
+                        if isinstance(factor, dict) and factor.get("factor_id")
+                    )
+            scanned_at = scan.scanned_at.astimezone().strftime("%H:%M:%S")
+            self.configuration_scan_status_label.configure(
+                text=(
+                    f"已扫描 {scanned_at} · 卡 {support_count}/6 · "
+                    f"亲本 {len(scan.parents)}/2 · 祖亲 {grandparent_total}/4"
+                )
+            )
+            factor_label = f"白色因子 {white_factor_count} 个"
+        else:
+            self.configuration_scan_status_label.configure(text="尚未扫描当前配置")
+            factor_label = "白色因子（待扫描）"
+        if support_count or support_preset_id or scan is not None:
+            support_label = f"支援卡 {support_count} 张"
+        else:
+            support_label = "支援卡（未编成）"
+        self.skill_scope_status_label.configure(
+            text=(
+                f"可学来源：马娘「{character_label}」 · {support_label} · {factor_label} · 剧本「{scenario_label}」"
+            )
+        )
+
+    def _support_preset_id_for_scan(self, account_id: str, task: MultiRoundTask | None) -> str:
+        if self._loaded_support_preset_id:
+            return self._loaded_support_preset_id
+        selected = self._support_formation_map.get(self.support_formation_combo.get(), "")
+        if selected:
+            return selected
+        presets = self.service.formations.list_support(account_id)
+        return presets[0].preset_id if presets else ""
+
+    def _scan_current_configuration(self) -> None:
+        account_id = self._account_id()
+        if not account_id:
+            messagebox.showwarning("没有账号", "请先选择要确认的当前账号。", parent=self)
+            return
+        if self.scan_in_progress or self.configuration_scan_in_progress:
+            messagebox.showinfo("扫描进行中", "当前已有扫描任务在运行，请等待完成。", parent=self)
+            return
+        settings = self.service.settings()
+        if not settings.llm_scan_enabled or not settings.llm_use_library_scan:
+            messagebox.showwarning(
+                "需要视觉模型",
+                "当前配置扫描需要先在“助手设置 → AI 模型”启用“资料库与库存扫描”。",
+                parent=self,
+            )
+            self.app.show_page("settings")
+            return
+        if not settings.llm_base_url or not settings.llm_model:
+            messagebox.showwarning("模型未配置", "请先在“助手设置 → AI 模型”填写兼容地址和视觉模型名称。", parent=self)
+            self.app.show_page("settings")
+            return
+        try:
+            self.service.begin_scan_control("current_configuration")
+        except Exception as exc:
+            messagebox.showwarning("无法开始扫描", str(exc), parent=self)
+            return
+        task = self._selected_skill_task() or self._selected_preset_task()
+        scenario_id = self._skill_scenario_id or (task.scenario_id if task is not None else "")
+        support_preset_id = self._support_preset_id_for_scan(account_id, task)
+        self.configuration_scan_in_progress = True
+        self.scan_configuration_button.configure(state="disabled", text="扫描中…")
+        self.configuration_scan_status_label.configure(text="扫描中… 返回主页并确认账号")
+        self.configuration_scan_queue = queue.Queue()
+
+        def worker() -> None:
+            try:
+                result = self.service.run_current_configuration_scan(
+                    scenario_id=scenario_id,
+                    expected_account_id=account_id,
+                    support_preset_id=support_preset_id,
+                )
+                self.configuration_scan_queue.put((result, None))
+            except Exception as exc:
+                self.configuration_scan_queue.put((None, exc))
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.after(250, self._poll_configuration_scan_result)
+
+    def _poll_configuration_scan_result(self) -> None:
+        queue_ref = self.configuration_scan_queue
+        if queue_ref is None:
+            self.configuration_scan_in_progress = False
+            self.scan_configuration_button.configure(state="normal", text="扫描当前配置")
+            return
+        try:
+            result, error = queue_ref.get_nowait()
+        except queue.Empty:
+            self.after(250, self._poll_configuration_scan_result)
+            return
+        self.configuration_scan_in_progress = False
+        self.scan_configuration_button.configure(state="normal", text="扫描当前配置")
+        if isinstance(error, RunStopped):
+            self.configuration_scan_status_label.configure(text="扫描已停止")
+            messagebox.showinfo("扫描已停止", "已停止当前配置扫描，当前游戏画面已保留。", parent=self)
+            return
+        if error is not None:
+            self.configuration_scan_status_label.configure(text="扫描失败")
+            messagebox.showerror("扫描失败", str(error), parent=self)
+            return
+        self._latest_configuration_scan = result
+        self.refresh()
+        self._render_inherit_parent_avatars()
+        warnings = list((result.metadata or {}).get("warnings") or [])
+        summary = (
+            f"当前账号已确认：{result.account_id}\n"
+            f"支援卡：{len(result.support_cards)} / 6\n"
+            f"亲本种马：{len(result.parents)} / 2\n"
+            f"祖亲继承因子：{sum(len(item.get('grandparents') or []) for item in result.parents)} / 4\n"
+            f"参考剧本：{result.scenario_id or '未选择'}"
+        )
+        if warnings:
+            summary += "\n\n警告：\n" + "\n".join(f"· {item}" for item in warnings[:5])
+        messagebox.showinfo("当前配置扫描完成", summary, parent=self)
+
     def _scan(self, scan_type: str) -> None:
         account_id = self._account_id()
         if scan_type == "race_schedule":
@@ -3316,7 +4417,11 @@ class FormationPage(BasePage):
         def worker() -> None:
             try:
                 if scan_type in {"support_cards", "characters"}:
-                    result = self.service.run_automatic_library_scan(scan_type, max_screens=600)
+                    result = self.service.run_automatic_library_scan(
+                        scan_type,
+                        max_screens=600,
+                        expected_account_id=account_id,
+                    )
                 else:
                     result = self.service.run_inventory_scan(scan_type, account_id, max_screens=30)
                 self.scan_queue.put((result, None))
@@ -3633,7 +4738,10 @@ class RuntimePage(BasePage):
         self.detected_display_mode = normalize_display_mode(self.service.settings().display_mode)
         self._preview_source_path: Path | None = None
         self._preview_fit_job: str | None = None
-        self.header("运行状态", "任务启动后在此显示当前任务、游戏画面、最近结果与账号识别绑定。")
+        self._runtime_poll_job: str | None = None
+        self._runtime_refresh_job: str | None = None
+        self._closing = False
+        self.header("运行状态", "任务启动后在此显示当前任务、游戏画面与最近结果；账号确认独立于任务。")
         self.current_card = tk.Frame(self, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
         self.current_card.pack(fill="x")
         self.current_title = tk.Label(self.current_card, text="当前无运行中的任务", bg=COLORS["surface"], fg=COLORS["text"], font=("Microsoft YaHei UI", 15, "bold"))
@@ -3674,21 +4782,22 @@ class RuntimePage(BasePage):
         self.task_summary.pack(fill="x", padx=16, pady=(0, 12))
         flow_card = tk.Frame(right, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
         flow_card.pack(fill="x", pady=(12, 0))
-        ttk.Label(flow_card, text="账号识别流程", style="Section.TLabel").pack(anchor="w", padx=16, pady=(14, 6))
+        ttk.Label(flow_card, text="账号识别流程（独立于任务）", style="Section.TLabel").pack(anchor="w", padx=16, pady=(14, 6))
         steps = "\n".join(f"{index + 1}. {step.description}" for index, step in enumerate(account_identification_steps()))
         ttk.Label(flow_card, text=steps, style="CardMuted.TLabel", justify="left", wraplength=420).pack(anchor="w", padx=16)
         form = tk.Frame(flow_card, bg=COLORS["surface"])
         form.pack(fill="x", padx=16, pady=12)
         self.trainer_id_var = tk.StringVar()
         self.trainer_name_var = tk.StringVar()
+        self._observed_profile_trainer_name = ""
         ttk.Label(form, text="训练员 ID", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=5)
-        ttk.Entry(form, textvariable=self.trainer_id_var, width=14).grid(row=0, column=1, padx=(8, 12), pady=5)
-        ttk.Label(form, text="昵称", style="Card.TLabel").grid(row=0, column=2, sticky="w", pady=5)
-        ttk.Entry(form, textvariable=self.trainer_name_var, width=18).grid(row=0, column=3, padx=(8, 0), pady=5)
+        ttk.Entry(form, textvariable=self.trainer_id_var, width=18).grid(row=0, column=1, padx=(8, 0), pady=5)
+        ttk.Label(form, text="昵称（可选，仅显示）", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=5)
+        ttk.Entry(form, textvariable=self.trainer_name_var, width=30).grid(row=1, column=1, padx=(8, 0), pady=5, sticky="w")
         buttons = tk.Frame(flow_card, bg=COLORS["surface"])
         buttons.pack(fill="x", padx=16, pady=(0, 14))
         ttk.Button(buttons, text="打开资料页并识别", command=self._open_profile_and_read).pack(side="left")
-        ttk.Button(buttons, text="匹配并绑定账号", style="Accent.TButton", command=self._bind_account).pack(side="left", padx=8)
+        ttk.Button(buttons, text="按训练员 ID 确认", style="Accent.TButton", command=self._bind_account).pack(side="left", padx=8)
         ttk.Button(buttons, text="查看诊断日志", command=lambda: self.app.show_page("logs")).pack(side="right")
         recent_card = tk.Frame(right, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
         recent_card.pack(fill="both", expand=True, pady=(12, 0))
@@ -3698,11 +4807,13 @@ class RuntimePage(BasePage):
         self.recent_text.configure(state="disabled")
         self._last_operation_state = ""
         self._refresh_operation_controls()
-        self.after(500, self._poll_runtime_control)
+        self.bind("<Destroy>", self._on_runtime_destroy, add="+")
+        self._schedule_runtime_control_poll()
 
     def refresh(self) -> None:
         task = self.service.active_task()
         snapshot = self.service.current_operation_snapshot()
+        startup = self.service.task_startup_snapshot()
         active_operation = snapshot if snapshot and snapshot.get("state") not in {"stopped", "completed", "failed"} else None
         current_account = self.service.current_account()
         if active_operation and active_operation.get("kind") == "scan":
@@ -3721,18 +4832,70 @@ class RuntimePage(BasePage):
                 self.current_subtitle.configure(text="可直接刷新画面或登记账号，不需要先启动育成任务。")
                 self.task_summary.configure(text="尚未登记账号，也尚未启动任务。")
         else:
-            account = next((item for item in self.service.accounts.list() if item["account_id"] == task.account_id), None)
-            title = f"任务 · {task.task_id[-6:]} · " + ("已绑定账号" if account else "等待识别账号")
-            self.current_title.configure(text=title)
-            if active_operation and active_operation.get("kind") == "task":
+            task_heading = str(task.name or f"任务 · {task.task_id[-6:]}").strip()
+            task_running = bool(active_operation and active_operation.get("kind") == "task")
+            startup_matches = startup.get("task_id") == task.task_id
+            startup_status = startup.get("status", "") if startup_matches else ""
+            startup_phase = str(startup.get("phase") or "") if startup_matches else ""
+            startup_reason = str(startup.get("reason") or "") if startup_matches else ""
+            if startup_status == "running":
+                if startup_phase in {"runtime_initialization", "return_home", "account_confirmation", "startup"}:
+                    self.current_title.configure(text=f"{task_heading} · 正在确认账号")
+                    self.current_subtitle.configure(
+                        text="正在返回主页、打开个人资料页确认当前账号，并在确认成功后进入多轮调度。"
+                    )
+                elif startup_phase == "attaching_training":
+                    self.current_title.configure(text=f"{task_heading} · 正在接续育成")
+                    self.current_subtitle.configure(
+                        text="正在定位游戏内 Auto／おまかせ入口；必要时安全推进页面并开启默认 Auto 方案。"
+                    )
+                else:
+                    self.current_title.configure(text=f"{task_heading} · 运行中")
+                    self.current_subtitle.configure(
+                        text="启动账号确认已完成，多轮任务正在后台调度页面观察与业务处理器。"
+                    )
+            elif startup_status == "ready":
+                self.current_title.configure(text=f"{task_heading} · 启动阶段完成")
+                self.current_subtitle.configure(
+                    text="当前账号已确认并返回主页；账号信息作为本次任务执行上下文，不写入任务绑定。"
+                )
+            elif startup_status == "paused":
+                if startup_phase in {"return_home", "account_confirmation", "startup"}:
+                    self.current_title.configure(text=f"{task_heading} · 账号确认暂停")
+                    self.current_subtitle.configure(
+                        text=f"账号确认未完成：{startup_reason or '需要人工处理'}"
+                    )
+                else:
+                    self.current_title.configure(text=f"{task_heading} · 任务暂停")
+                    self.current_subtitle.configure(
+                        text=f"多轮任务已在 {startup_phase or '运行阶段'} 暂停：{startup_reason or '需要人工处理'}"
+                    )
+            elif startup_status == "completed":
+                self.current_title.configure(text=f"{task_heading} · 已完成")
+                self.current_subtitle.configure(
+                    text=f"多轮任务已完成：{startup_reason or '流程正常结束'}"
+                )
+            elif startup_status == "failed":
+                self.current_title.configure(text=f"{task_heading} · 运行失败")
+                self.current_subtitle.configure(
+                    text=f"多轮任务后台运行失败：{startup_reason or '未知错误'}"
+                )
+            elif task_running:
+                self.current_title.configure(text=f"{task_heading} · 运行中")
                 state_text = {"running": "运行中", "paused": "已暂停", "stopping": "停止中"}.get(active_operation.get("state"), "")
                 self.current_subtitle.configure(text=f"育成任务状态：{state_text}。可在下方统一控制暂停、继续或停止。")
             else:
-                self.current_subtitle.configure(text="任务已进入运行准备阶段；可扫描当前账号并绑定到任务。")
-            shown = account or current_account
-            account_line = f"账号：{shown['display_name']} · ID {shown.get('trainer_id') or '—'}" if shown else "账号：待通过训练员 ID 与昵称识别"
-            if account is None and current_account:
-                account_line += "（已登记为当前账号）"
+                self.current_title.configure(text=f"{task_heading} · 已启动")
+                self.current_subtitle.configure(text="任务已启动，不要求绑定账号。")
+            if startup_matches and startup.get("account_id"):
+                startup_name = str(startup.get("display_name") or startup.get("trainer_name") or startup.get("account_id"))
+                account_line = (
+                    f"本次执行账号（不绑定任务）：{startup_name} · ID {startup.get('trainer_id') or '—'}"
+                )
+            elif current_account:
+                account_line = f"当前账号（独立于任务）：{current_account['display_name']} · ID {current_account.get('trainer_id') or '—'}"
+            else:
+                account_line = "当前账号：未登记（不影响任务启动）"
             mode = display_mode_label(task.execution_target.display_mode or self.service.settings().display_mode)
             self.task_summary.configure(
                 text=f"平台：{task.execution_target.backend_id or self.service.settings().startup_backend_id} · {mode}\n"
@@ -3776,12 +4939,32 @@ class RuntimePage(BasePage):
         self.operation_stop_button.configure(state="normal" if active and state in {"running", "paused"} else "disabled")
 
     def _poll_runtime_control(self) -> None:
+        self._runtime_poll_job = None
+        if self._closing:
+            return
         try:
             snapshot = self.service.current_operation_snapshot()
+            startup = self.service.task_startup_snapshot()
             state_key = (
-                (snapshot.get("name"), snapshot.get("state"), snapshot.get("reason"), snapshot.get("updated_at"))
+                (
+                    snapshot.get("name"),
+                    snapshot.get("state"),
+                    snapshot.get("reason"),
+                    snapshot.get("updated_at"),
+                    startup.get("task_id"),
+                    startup.get("status"),
+                    startup.get("phase"),
+                    startup.get("reason"),
+                    startup.get("updated_at"),
+                )
                 if snapshot
-                else None
+                else (
+                    startup.get("task_id"),
+                    startup.get("status"),
+                    startup.get("phase"),
+                    startup.get("reason"),
+                    startup.get("updated_at"),
+                )
             )
             if state_key != getattr(self, "_last_operation_payload", ""):
                 self._last_operation_payload = state_key
@@ -3790,7 +4973,52 @@ class RuntimePage(BasePage):
                 self._refresh_operation_controls(snapshot)
         except Exception:
             pass
-        self.after(500, self._poll_runtime_control)
+        self._schedule_runtime_control_poll()
+
+    def _schedule_runtime_control_poll(self, delay_ms: int = 500) -> None:
+        if self._closing:
+            return
+        if self._runtime_poll_job is not None:
+            try:
+                self.after_cancel(self._runtime_poll_job)
+            except tk.TclError:
+                pass
+        try:
+            self._runtime_poll_job = self.after(delay_ms, self._poll_runtime_control)
+        except tk.TclError:
+            self._runtime_poll_job = None
+
+    def _schedule_runtime_refresh(self, delay_ms: int = 300) -> None:
+        if self._closing:
+            return
+        if self._runtime_refresh_job is not None:
+            try:
+                self.after_cancel(self._runtime_refresh_job)
+            except tk.TclError:
+                pass
+        try:
+            self._runtime_refresh_job = self.after(delay_ms, self._run_runtime_refresh)
+        except tk.TclError:
+            self._runtime_refresh_job = None
+
+    def _run_runtime_refresh(self) -> None:
+        self._runtime_refresh_job = None
+        if not self._closing:
+            self.refresh()
+
+    def _on_runtime_destroy(self, event) -> None:
+        if event.widget is not self:
+            return
+        self._closing = True
+        for attribute in ("_runtime_poll_job", "_runtime_refresh_job", "_preview_fit_job"):
+            job = getattr(self, attribute, None)
+            if job is None:
+                continue
+            try:
+                self.after_cancel(job)
+            except tk.TclError:
+                pass
+            setattr(self, attribute, None)
 
     def _pause_operation(self) -> None:
         try:
@@ -3812,7 +5040,7 @@ class RuntimePage(BasePage):
         except Exception as exc:
             messagebox.showwarning("无法停止", str(exc), parent=self)
         self._refresh_operation_controls()
-        self.after(300, self.refresh)
+        self._schedule_runtime_refresh()
 
     def _refresh_screen(self) -> None:
         try:
@@ -3903,16 +5131,17 @@ class RuntimePage(BasePage):
         if read.page == "profile" and read.trainer_id:
             self.trainer_id_var.set(read.trainer_id)
             self.trainer_name_var.set(read.trainer_name)
+            self._observed_profile_trainer_name = read.trainer_name
             notes = []
             if read.trainer_name:
                 notes.append(f"识别昵称：{read.trainer_name}")
             else:
-                notes.append("昵称未可靠识别，请人工补充")
+                notes.append("昵称未识别；昵称仅用于显示，不影响账号确认")
             if captured.clicked_profile_button:
                 notes.append("已根据菜单页识别结果点击“プロフィール/トレーナー名刺”")
             messagebox.showinfo(
                 "资料页识别完成",
-                f"训练员 ID：{read.trainer_id}\n" + "\n".join(notes) + "\n\n请核对字段后点击“匹配并绑定账号”。",
+                f"训练员 ID：{read.trainer_id}\n" + "\n".join(notes) + "\n\n请核对训练员 ID 后点击“按训练员 ID 确认”。",
                 parent=self,
             )
             return
@@ -3924,27 +5153,25 @@ class RuntimePage(BasePage):
         messagebox.showwarning("尚未识别资料页", detail, parent=self)
 
     def _bind_account(self) -> None:
-        task = self.service.active_task()
         trainer_id = self.trainer_id_var.get().strip()
         trainer_name = self.trainer_name_var.get().strip()
+        observed_name = getattr(self, "_observed_profile_trainer_name", "")
+        confirmed_display_name = trainer_name if trainer_name and trainer_name != observed_name else ""
         try:
-            if task is not None:
-                result, _task = self.service.identify_and_bind_task(task.task_id, trainer_id, trainer_name)
-            else:
-                result = self.service.identify_and_register_account(trainer_id, trainer_name)
-            if result.requires_confirmation:
-                if not messagebox.askyesno("昵称不一致", f"{result.message}\n是否按新的昵称继续绑定？", parent=self):
-                    return
-                if task is not None:
-                    result, _task = self.service.identify_and_bind_task(task.task_id, trainer_id, trainer_name, confirm_mismatch=True)
-                else:
-                    result = self.service.identify_and_register_account(trainer_id, trainer_name, confirm_mismatch=True)
+            result = self.service.identify_and_register_account(
+                trainer_id,
+                trainer_name,
+                confirmed_display_name=confirmed_display_name,
+            )
         except Exception as exc:
-            messagebox.showerror("账号绑定失败", str(exc), parent=self)
+            messagebox.showerror("账号确认失败", str(exc), parent=self)
             return
         if result.status in {"matched", "created"}:
-            target = "已绑定当前任务" if task is not None else "已登记为当前账号，可在编成方案中扫描库存"
-            messagebox.showinfo("账号已确定", f"账号：{result.display_name}\n训练员 ID：{result.trainer_id}\n结果：{result.message}\n{target}", parent=self)
+            messagebox.showinfo(
+                "账号已确定",
+                f"账号：{result.display_name}\n训练员 ID：{result.trainer_id}\n结果：{result.message}\n昵称仅用于显示，不参与账号确认。\n已设为当前账号；不会修改任务绑定。",
+                parent=self,
+            )
             self.refresh()
         else:
             messagebox.showwarning("账号未确定", result.message, parent=self)
@@ -4136,18 +5363,274 @@ class StoragePage(BasePage):
         self.refresh()
 
 
+class DiagnosticExportDialog(tk.Toplevel):
+    """Profile selector for bounded, redacted diagnostic exports."""
+
+    PROFILE_ORDER = ("standard", "minimal", "full")
+
+    def __init__(self, parent, service: AppService, *, on_exported=None) -> None:
+        super().__init__(parent)
+        from uma_assistant.runtime.diagnostics import DIAGNOSTIC_PROFILES
+
+        self.service = service
+        self.on_exported = on_exported
+        self.profiles = DIAGNOSTIC_PROFILES
+        self.result_path: Path | None = None
+        self._closed = False
+        self._busy = False
+
+        self.title("导出诊断包")
+        self.configure(bg=COLORS["background"])
+        self.transient(parent.winfo_toplevel())
+        self.geometry("760x720")
+        self.minsize(720, 700)
+        self.protocol("WM_DELETE_WINDOW", self._close)
+        self.bind("<Escape>", lambda _event: self._close())
+
+        tk.Label(
+            self,
+            text="导出诊断包",
+            bg=COLORS["background"],
+            fg=COLORS["text"],
+            font=("Microsoft YaHei UI", 16, "bold"),
+        ).pack(anchor="w", padx=22, pady=(18, 2))
+        tk.Label(
+            self,
+            text="按时间窗口、事件数量和体积上限收集本机诊断信息，默认使用标准诊断包。",
+            bg=COLORS["background"],
+            fg=COLORS["muted"],
+            font=("Microsoft YaHei UI", 9),
+        ).pack(anchor="w", padx=22, pady=(0, 12))
+
+        profile_card = tk.Frame(
+            self,
+            bg=COLORS["surface"],
+            highlightbackground=COLORS["border"],
+            highlightthickness=1,
+        )
+        profile_card.pack(fill="x", padx=22)
+        ttk.Label(profile_card, text="诊断范围", style="Section.TLabel").pack(
+            anchor="w", padx=16, pady=(14, 6)
+        )
+        self.profile_var = tk.StringVar(value="standard")
+        for key in self.PROFILE_ORDER:
+            profile = self.profiles[key]
+            suffix = "（默认）" if key == "standard" else ""
+            tk.Radiobutton(
+                profile_card,
+                text=f"{profile.label}{suffix}",
+                variable=self.profile_var,
+                value=key,
+                bg=COLORS["surface"],
+                fg=COLORS["text"],
+                activebackground=COLORS["surface"],
+                selectcolor=COLORS["surface"],
+                highlightthickness=0,
+                anchor="w",
+                font=("Microsoft YaHei UI", 10, "bold"),
+            ).pack(fill="x", padx=14, pady=(4, 0))
+            tk.Label(
+                profile_card,
+                text=profile.description,
+                bg=COLORS["surface"],
+                fg=COLORS["muted"],
+                font=("Microsoft YaHei UI", 9),
+                justify="left",
+                wraplength=630,
+            ).pack(anchor="w", padx=(36, 14), pady=(0, 5))
+
+        options_card = tk.Frame(
+            self,
+            bg=COLORS["surface"],
+            highlightbackground=COLORS["border"],
+            highlightthickness=1,
+        )
+        options_card.pack(fill="x", padx=22, pady=(12, 0))
+        self.include_screenshots = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            options_card,
+            text="包含筛选后的关键截图（按最长边缩放为 PNG 副本）",
+            variable=self.include_screenshots,
+        ).pack(anchor="w", padx=16, pady=(12, 4))
+        ttk.Label(
+            options_card,
+            text=(
+                "优先收集失败、异常、重试、停止和暂停事件关联的截图，其次收集任务启动、扫描、"
+                "导航、点击和育成流程截图，不足时再补充最近截图。"
+            ),
+            style="CardMuted.TLabel",
+            wraplength=635,
+            justify="left",
+        ).pack(anchor="w", padx=16, pady=(0, 5))
+        ttk.Label(
+            options_card,
+            text=(
+                "API Key、Authorization、Cookie、密码、训练员 ID 和 Windows 用户路径会在打包前脱敏；"
+                "账号数据库、原始截图和 DPAPI 密钥文件不会包含在诊断包中。"
+            ),
+            style="CardMuted.TLabel",
+            wraplength=635,
+            justify="left",
+        ).pack(anchor="w", padx=16, pady=(0, 12))
+
+        result_card = tk.Frame(
+            self,
+            bg=COLORS["surface"],
+            highlightbackground=COLORS["border"],
+            highlightthickness=1,
+        )
+        result_card.pack(fill="both", expand=True, padx=22, pady=(12, 0))
+        self.status_label = ttk.Label(
+            result_card,
+            text="选择诊断范围后点击“生成诊断包”。",
+            style="Card.TLabel",
+            wraplength=635,
+            justify="left",
+        )
+        self.status_label.pack(anchor="w", padx=16, pady=(12, 6))
+        self.result_text = tk.Text(
+            result_card,
+            relief="flat",
+            bg=COLORS["surface"],
+            fg=COLORS["text"],
+            height=5,
+            wrap="word",
+            font=("Microsoft YaHei UI", 9),
+            state="disabled",
+        )
+        self.result_text.pack(fill="both", expand=True, padx=16, pady=(0, 12))
+
+        actions = tk.Frame(self, bg=COLORS["background"])
+        actions.pack(fill="x", padx=22, pady=14)
+        self.export_button = ttk.Button(
+            actions,
+            text="生成诊断包",
+            style="Accent.TButton",
+            command=self._export,
+        )
+        self.export_button.pack(side="right")
+        ttk.Button(actions, text="取消", command=self._close).pack(side="right", padx=8)
+        self.open_dir_button = ttk.Button(
+            actions,
+            text="打开导出目录",
+            command=self._open_export_dir,
+            state="disabled",
+        )
+        self.open_dir_button.pack(side="left")
+        self.grab_set()
+
+    @staticmethod
+    def _format_size(value: int) -> str:
+        size = float(value)
+        for unit in ("B", "KB", "MB", "GB"):
+            if size < 1024 or unit == "GB":
+                return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+            size /= 1024
+        return f"{size:.1f} GB"
+
+    def _set_result_text(self, text: str) -> None:
+        self.result_text.configure(state="normal")
+        self.result_text.delete("1.0", "end")
+        self.result_text.insert("1.0", text)
+        self.result_text.configure(state="disabled")
+
+    def _export(self) -> None:
+        if self._busy:
+            return
+        import zipfile
+
+        self._busy = True
+        self.export_button.configure(state="disabled", text="正在生成…")
+        self.status_label.configure(text="正在筛选事件与关键截图，请稍候…")
+        self.update_idletasks()
+        try:
+            path = self.service.export_diagnostic_bundle(
+                profile=self.profile_var.get(),
+                include_screenshots=bool(self.include_screenshots.get()),
+            )
+            manifest: dict[str, Any] = {}
+            try:
+                with zipfile.ZipFile(path) as archive:
+                    manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
+            except (OSError, KeyError, json.JSONDecodeError, zipfile.BadZipFile):
+                manifest = {}
+            event_window = manifest.get("event_window") or {}
+            profile = manifest.get("profile") or {}
+            events_count = int(event_window.get("events") or 0)
+            window_events = int(event_window.get("window_events") or events_count)
+            screenshots_count = len(manifest.get("screenshots") or [])
+            screenshot_candidates = int(manifest.get("screenshot_candidates") or 0)
+            truncation = []
+            if event_window.get("truncated"):
+                truncation.append("事件已截断")
+            if manifest.get("screenshots_truncated") or manifest.get("screenshots_budget_truncated"):
+                truncation.append("截图已截断")
+            result_lines = [
+                f"文件：{path}",
+                f"实际大小：{self._format_size(path.stat().st_size)}（目标上限 "
+                f"{float(manifest.get('size_limit_bytes') or 0) / 1048576:.1f} MB）",
+                f"方案：{profile.get('label') or self.profiles[self.profile_var.get()].label}",
+                f"事件：{events_count} 条（时间窗口内 {window_events} 条）",
+                f"截图：{screenshots_count} 张（候选 {screenshot_candidates} 张）",
+                "截断情况：" + ("、".join(truncation) if truncation else "未截断"),
+            ]
+            self._set_result_text("\n".join(result_lines))
+            self.status_label.configure(text="诊断包已生成并完成脱敏。")
+            self.result_path = path
+            self.open_dir_button.configure(state="normal")
+            if self.on_exported is not None:
+                self.on_exported()
+        except Exception as exc:
+            self.status_label.configure(text="导出失败，未生成诊断包。")
+            messagebox.showerror("导出诊断包失败", str(exc), parent=self)
+        finally:
+            self._busy = False
+            if not self._closed:
+                self.export_button.configure(state="normal", text="再次生成")
+
+    def _open_export_dir(self) -> None:
+        target = self.result_path.parent if self.result_path is not None else self.service.paths.exports_dir
+        try:
+            os.startfile(target)  # type: ignore[attr-defined]
+        except Exception as exc:
+            messagebox.showerror("打开失败", str(exc), parent=self)
+
+    def _close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.grab_release()
+        except tk.TclError:
+            pass
+        self.destroy()
+
+
 class LogPage(BasePage):
     def __init__(self, parent, app):
         super().__init__(parent, app)
-        self.header("运行与诊断", "查看后端状态、数据目录和最近事件；准备截图后可在这里接入识别回放。")
+        self.header("运行与诊断", "查看后端状态、数据目录和最近事件；离线重跑通用页面、多轮任务页面或支援卡详情识别。")
         buttons = tk.Frame(self, bg=COLORS["background"])
         buttons.pack(fill="x", pady=(0, 10))
-        ttk.Button(buttons, text="刷新", style="Accent.TButton", command=self.refresh).pack(side="left")
-        ttk.Button(buttons, text="打开数据目录", command=self._open_data_dir).pack(side="left", padx=8)
-        ttk.Button(buttons, text="恢复运行时升级", command=self._recover_runtime).pack(side="left")
-        ttk.Button(buttons, text="导出诊断包", command=self._export_diagnostics).pack(side="left", padx=8)
-        ttk.Button(buttons, text="离线页面回放", command=self._replay_pages).pack(side="left")
-        ttk.Button(buttons, text="离线详情识别", command=self._replay_support_details).pack(side="left", padx=8)
+        for column in range(4):
+            buttons.grid_columnconfigure(column, weight=1)
+        button_specs = (
+            (0, 0, "刷新", self.refresh, "Accent.TButton"),
+            (0, 1, "打开数据目录", self._open_data_dir, ""),
+            (0, 2, "恢复运行时升级", self._recover_runtime, ""),
+            (0, 3, "导出诊断包", self._export_diagnostics, ""),
+            (1, 0, "离线页面回放", self._replay_pages, ""),
+            (1, 1, "多轮页面回放", self._replay_task_pages, ""),
+            (1, 2, "离线详情识别", self._replay_support_details, ""),
+        )
+        for row, column, label, command, style in button_specs:
+            ttk.Button(buttons, text=label, command=command, style=style).grid(
+                row=row,
+                column=column,
+                sticky="ew",
+                padx=(0 if column == 0 else 6, 0),
+                pady=3,
+            )
         self.text = tk.Text(self, relief="flat", bg="white", font=("Consolas", 10), wrap="word")
         self.text.pack(fill="both", expand=True)
 
@@ -4177,13 +5660,7 @@ class LogPage(BasePage):
         self.refresh()
 
     def _export_diagnostics(self) -> None:
-        try:
-            path = self.service.export_diagnostic_bundle()
-        except Exception as exc:
-            messagebox.showerror("导出诊断包失败", str(exc), parent=self)
-            return
-        messagebox.showinfo("诊断包已导出", f"已生成脱敏诊断包：\n{path}", parent=self)
-        self.refresh()
+        DiagnosticExportDialog(self, self.service, on_exported=self.refresh)
 
     def _replay_pages(self) -> None:
         directory = filedialog.askdirectory(title="选择离线回放截图目录", parent=self)
@@ -4198,6 +5675,26 @@ class LogPage(BasePage):
         messagebox.showinfo(
             "离线页面回放完成",
             f"处理 {len(report.get('frames', []))} 张截图\n页面统计：{counts}\n报告：{output}",
+            parent=self,
+        )
+        self.refresh()
+
+    def _replay_task_pages(self) -> None:
+        directory = filedialog.askdirectory(title="选择多轮任务离线回放截图目录", parent=self)
+        if not directory:
+            return
+        try:
+            report, output = self.service.replay_task_page_directory(directory)
+        except Exception as exc:
+            messagebox.showerror("多轮页面回放失败", str(exc), parent=self)
+            return
+        summary = report.get("summary", {})
+        counts = "，".join(f"{key} {value}" for key, value in report.get("counts", {}).items()) or "无"
+        messagebox.showinfo(
+            "多轮页面回放完成",
+            f"处理 {summary.get('frames', 0)} 张截图\n"
+            f"清单命中 {summary.get('matched', 0)}，误判 {summary.get('mismatched', 0)}，"
+            f"未知 {summary.get('unknown', 0)}\n页面统计：{counts}\n报告：{output}",
             parent=self,
         )
         self.refresh()
@@ -4238,6 +5735,10 @@ class SettingsPage(BasePage):
         (display_mode_label("landscape"), "landscape"),
         (display_mode_label("portrait"), "portrait"),
     ]
+    GAME_WINDOW_SIZE_CHOICES = [
+        ("保持当前窗口尺寸（不调整）", KEEP_CURRENT_SIZE_KEY),
+        *((item.label, item.key) for item in SUPPORTED_CLIENT_SIZES),
+    ]
 
     def __init__(self, parent, app):
         super().__init__(parent, app)
@@ -4249,7 +5750,7 @@ class SettingsPage(BasePage):
                 "llm_base_url", "llm_model", "llm_api_key_env", "llm_timeout", "api_key_input",
                 "scan_parse_attempts", "scan_page_retries", "scan_consecutive_failures",
                 "scan_navigation_probes", "scan_navigation_retries", "scan_wait_seconds",
-                "scan_max_tokens", "display_mode",
+                "scan_max_tokens", "display_mode", "game_window_size",
             )
         }
         self.auto_reconnect = tk.BooleanVar(value=True)
@@ -4262,6 +5763,7 @@ class SettingsPage(BasePage):
         self.provider_buttons: dict[str, tk.Button] = {}
         self.backend_lookup: dict[str, dict] = {}
         self.backend_map: dict[str, str] = {}
+        self.game_window_size_choices: list[tuple[str, str]] = list(self.GAME_WINDOW_SIZE_CHOICES)
         self.notebook = ttk.Notebook(self)
         self.notebook.pack(fill="both", expand=True, pady=(0, 10))
         self.tab_general = tk.Frame(self.notebook, bg=COLORS["background"])
@@ -4381,18 +5883,50 @@ class SettingsPage(BasePage):
         self.display_mode_combo = ttk.Combobox(card, textvariable=self.vars["display_mode"], state="readonly", width=46)
         self.display_mode_combo.configure(values=[label for label, _value in self.DISPLAY_MODE_CHOICES])
         self.display_mode_combo.grid(row=3, column=1, sticky="w", padx=18, pady=7)
-        ttk.Checkbutton(card, text="断线后自动重连", variable=self.auto_reconnect).grid(row=4, column=1, sticky="w", padx=18, pady=8)
+        ttk.Label(card, text="目标游戏客户区", style="Card.TLabel").grid(row=4, column=0, sticky="w", padx=18, pady=7)
+        size_row = tk.Frame(card, bg=COLORS["surface"])
+        size_row.grid(row=4, column=1, sticky="w", padx=18, pady=7)
+        self.game_window_size_combo = ttk.Combobox(
+            size_row,
+            textvariable=self.vars["game_window_size"],
+            state="readonly",
+            width=46,
+        )
+        self.game_window_size_combo.configure(values=[label for label, _value in self.game_window_size_choices])
+        self.game_window_size_combo.pack(side="left")
+        ttk.Button(
+            size_row,
+            text="保存当前尺寸",
+            command=self._save_current_game_window_size,
+        ).pack(side="left", padx=(8, 0))
+        ttk.Checkbutton(card, text="断线后自动重连", variable=self.auto_reconnect).grid(row=5, column=1, sticky="w", padx=18, pady=8)
         ttk.Label(
             card,
-            text="横屏使用右侧常驻菜单布局（当前已标定）；竖屏使用标准竖屏布局，必须提供独立竖屏 UI 素材包，否则自动操作会安全暂停。",
+            text=(
+                "横屏使用右侧常驻菜单布局（当前已标定）；竖屏使用标准竖屏布局，必须提供独立竖屏 UI 素材包，否则自动操作会安全暂停。\n"
+                "窗口尺寸只调整客户端区；首版需手动应用到已连接的窗口化或无边框游戏，并且不会在保存偏好时自动改动窗口。"
+            ),
             style="CardMuted.TLabel",
-            wraplength=720,
-        ).grid(row=5, column=0, columnspan=2, sticky="w", padx=18, pady=(4, 10))
+            wraplength=680,
+            justify="left",
+        ).grid(row=6, column=0, columnspan=2, sticky="w", padx=18, pady=(4, 10))
+        self.game_window_state_label = ttk.Label(
+            card,
+            text="尚未通过助手调整当前游戏窗口。",
+            style="CardMuted.TLabel",
+            wraplength=680,
+            justify="left",
+        )
+        self.game_window_state_label.grid(row=7, column=0, columnspan=2, sticky="w", padx=18, pady=(0, 10))
         actions = tk.Frame(card, bg=COLORS["surface"])
-        actions.grid(row=6, column=1, sticky="w", padx=18, pady=(0, 16))
+        actions.grid(row=8, column=1, sticky="w", padx=18, pady=(0, 6))
         ttk.Button(actions, text="保存游戏设置", style="Accent.TButton", command=lambda: self._save_settings("game")).pack(side="left")
-        ttk.Button(actions, text="检测连接", command=self._test_game_connection).pack(side="left", padx=8)
-        ttk.Button(actions, text="打开设备连接页", command=lambda: self.app.show_page("devices")).pack(side="left")
+        ttk.Button(actions, text="应用到当前游戏窗口", command=self._apply_game_window_size).pack(side="left", padx=8)
+        ttk.Button(actions, text="恢复调整前尺寸", command=self._restore_game_window_size).pack(side="left")
+        secondary_actions = tk.Frame(card, bg=COLORS["surface"])
+        secondary_actions.grid(row=9, column=1, sticky="w", padx=18, pady=(0, 16))
+        ttk.Button(secondary_actions, text="检测连接", command=self._test_game_connection).pack(side="left")
+        ttk.Button(secondary_actions, text="打开设备连接页", command=lambda: self.app.show_page("devices")).pack(side="left", padx=8)
 
     def _build_runtime_tab(self) -> None:
         card = self._card(self.tab_runtime)
@@ -4425,6 +5959,7 @@ class SettingsPage(BasePage):
         self.vars["interval"].set(str(settings.reconnect_interval_seconds))
         self.vars["wait"].set(str(settings.max_wait_seconds))
         self.vars["display_mode"].set(display_mode_label(settings.display_mode))
+        self._refresh_game_window_size_choices(settings.target_game_client_size)
         self.vars["shots"].set(str(settings.screenshot_retention_days))
         self.vars["logs"].set(str(settings.log_retention_days))
         self.vars["llm_model"].set(settings.llm_model)
@@ -4448,6 +5983,7 @@ class SettingsPage(BasePage):
         self._select_provider(settings.llm_provider or "openai_compatible")
         self.key_state_label.configure(text="已保存本机 DPAPI 凭据；输入新值可覆盖" if self.service.llm_api_key() else "未保存")
         self._refresh_devices(selected_id=settings.startup_device_id)
+        self._refresh_game_window_status()
         self._refresh_runtime_info()
 
     def _refresh_devices(self, selected_id: str = "") -> None:
@@ -4457,6 +5993,26 @@ class SettingsPage(BasePage):
         self.device_combo.configure(values=list(self.profile_map) or ["（尚未添加设备）"])
         found = next((label for label, item in self.profile_map.items() if item.device_id == selected_id), "")
         self.vars["device"].set(found or next(iter(self.profile_map), "（尚未添加设备）"))
+
+    def _refresh_game_window_status(self) -> None:
+        status = self.service.game_window_status()
+        if status.get("can_restore"):
+            text = "当前会话已保存一份调整前的游戏窗口状态；可点击“恢复调整前尺寸”还原。"
+        else:
+            text = "当前会话尚未通过助手调整游戏窗口；保存下方偏好不会自动改变窗口。"
+        self.game_window_state_label.configure(text=text)
+
+    def _refresh_game_window_size_choices(self, selected_key: str | None = None) -> None:
+        options = self.service.game_window_size_choices()
+        self.game_window_size_choices = [(str(item["label"]), str(item["key"])) for item in options]
+        self.game_window_size_combo.configure(values=[label for label, _value in self.game_window_size_choices])
+        if selected_key is None:
+            selected_key = self.service.settings().target_game_client_size
+        selected_label = next(
+            (label for label, value in self.game_window_size_choices if value == selected_key),
+            self.game_window_size_choices[0][0] if self.game_window_size_choices else "",
+        )
+        self.vars["game_window_size"].set(selected_label)
 
     def _save_settings(self, section: str, show_message: bool = True) -> None:
         settings = self.service.settings()
@@ -4507,6 +6063,11 @@ class SettingsPage(BasePage):
                     settings.display_mode = normalize_display_mode(
                         mode_by_label.get(self.vars["display_mode"].get(), settings.display_mode)
                     )
+                    window_size_by_label = {label: value for label, value in self.game_window_size_choices}
+                    settings.target_game_client_size = window_size_by_label.get(
+                        self.vars["game_window_size"].get(),
+                        settings.target_game_client_size,
+                    )
             self.service.save_settings(settings)
             new_key = self.vars["api_key_input"].get().strip()
             if section in {"ai", "game"} and new_key:
@@ -4519,6 +6080,56 @@ class SettingsPage(BasePage):
         self.status.configure(text="设置已保存。")
         if show_message:
             messagebox.showinfo("设置已保存", "当前页签设置已保存。", parent=self)
+
+    def _apply_game_window_size(self) -> None:
+        try:
+            self._save_settings("game", show_message=False)
+            result = self.service.apply_game_window_size()
+        except Exception as exc:
+            messagebox.showerror("窗口调整失败", str(exc), parent=self)
+            return
+        self._refresh_game_window_status()
+        if not result.get("ok"):
+            messagebox.showerror("窗口调整失败", str(result.get("message") or "未知错误"), parent=self)
+            return
+        actual = result.get("actual")
+        actual_text = f"\n当前客户区：{actual}" if actual else ""
+        messagebox.showinfo(
+            "游戏窗口已就绪",
+            f"{result.get('message', '')}{actual_text}\n请在游戏内确认画面无黑边、裁切或缩放异常。",
+            parent=self,
+        )
+
+    def _restore_game_window_size(self) -> None:
+        try:
+            result = self.service.restore_game_window_size()
+        except Exception as exc:
+            messagebox.showerror("恢复窗口失败", str(exc), parent=self)
+            return
+        self._refresh_game_window_status()
+        if result.get("ok"):
+            messagebox.showinfo("窗口已恢复", str(result.get("message") or "已恢复"), parent=self)
+        else:
+            messagebox.showerror("恢复窗口失败", str(result.get("message") or "未知错误"), parent=self)
+
+    def _save_current_game_window_size(self) -> None:
+        try:
+            result = self.service.save_current_game_window_size()
+        except Exception as exc:
+            messagebox.showerror("保存当前尺寸失败", str(exc), parent=self)
+            return
+        self._refresh_game_window_size_choices(str(result.get("size_key") or ""))
+        self._refresh_game_window_status()
+        size_text = str(result.get("size") or "")
+        if result.get("added"):
+            detail = f"已将当前客户区 {size_text} 保存为新的尺寸选项。"
+        else:
+            detail = f"当前客户区 {size_text} 已存在于尺寸选项中，并已选中。"
+        messagebox.showinfo(
+            "当前尺寸已保存",
+            f"{detail}\n点击“应用到当前游戏窗口”后才会执行调整。",
+            parent=self,
+        )
 
     def _clear_api_key(self) -> None:
         self.service.save_llm_api_key("")
@@ -4590,6 +6201,24 @@ class SettingsPage(BasePage):
         self._refresh_runtime_info()
 
 
-def run_desktop(service: AppService | None = None) -> None:
-    app = DesktopApp(service)
-    app.mainloop()
+def run_desktop(service: AppService | None = None) -> bool:
+    paths = service.paths if service is not None else AppPaths.discover()
+    instance_lock = SingleInstanceLock(paths.database_file)
+    if not instance_lock.acquire():
+        notify_already_running(APP_NAME)
+        return False
+    active_service = service or AppService(paths)
+    app: DesktopApp | None = None
+    try:
+        active_service.reconcile_orphaned_task_runtime(reason="application_started")
+        app = DesktopApp(active_service)
+        app.mainloop()
+        return True
+    finally:
+        try:
+            if app is not None:
+                app.service.close()
+            else:
+                active_service.close()
+        finally:
+            instance_lock.release()

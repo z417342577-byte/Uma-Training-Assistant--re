@@ -84,6 +84,24 @@ CREATE TABLE IF NOT EXISTS runs (
 
 CREATE INDEX IF NOT EXISTS idx_runs_task_status ON runs(task_id, status);
 
+CREATE TABLE IF NOT EXISTS task_sessions (
+    session_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    account_id TEXT,
+    status TEXT NOT NULL CHECK (status IN ('running', 'paused', 'completed', 'stopped', 'failed')),
+    phase TEXT NOT NULL,
+    round_number INTEGER NOT NULL DEFAULT 0,
+    run_id TEXT,
+    payload TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    finished_at TEXT,
+    FOREIGN KEY (task_id) REFERENCES tasks(task_id) ON DELETE CASCADE,
+    FOREIGN KEY (account_id) REFERENCES accounts(account_id) ON DELETE SET NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_sessions_task_status ON task_sessions(task_id, status);
+
 CREATE TABLE IF NOT EXISTS stamina_usage (
     usage_id INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id TEXT NOT NULL,
@@ -246,6 +264,14 @@ CREATE TABLE IF NOT EXISTS inheritance_factor_presets (
     FOREIGN KEY (account_id) REFERENCES accounts(account_id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS current_configuration_scans (
+    account_id TEXT PRIMARY KEY,
+    scenario_id TEXT NOT NULL DEFAULT '',
+    payload TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (account_id) REFERENCES accounts(account_id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS audit_events (
     event_id INTEGER PRIMARY KEY AUTOINCREMENT,
     timestamp TEXT NOT NULL,
@@ -311,6 +337,7 @@ class Database:
             connection.executescript(SCHEMA_SQL)
             self._ensure_account_columns(connection)
             self._migrate_tasks_account_nullable(connection)
+            self._migrate_task_sessions_failed_status(connection)
             connection.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_trainer_id_unique ON accounts(trainer_id) WHERE trainer_id <> ''"
             )
@@ -366,6 +393,55 @@ class Database:
                 FROM tasks_legacy;
                 DROP TABLE tasks_legacy;
                 CREATE INDEX idx_tasks_account ON tasks(account_id);
+                COMMIT;
+                """
+            )
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.execute("PRAGMA legacy_alter_table = OFF")
+            connection.execute("PRAGMA foreign_keys = ON")
+
+    def _migrate_task_sessions_failed_status(self, connection: sqlite3.Connection) -> None:
+        row = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'task_sessions'"
+        ).fetchone()
+        table_sql = str(row["sql"] or "") if row is not None else ""
+        if not table_sql or "'failed'" in table_sql:
+            return
+        connection.execute("PRAGMA foreign_keys = OFF")
+        connection.execute("PRAGMA legacy_alter_table = ON")
+        try:
+            connection.executescript(
+                """
+                BEGIN;
+                DROP INDEX IF EXISTS idx_task_sessions_task_status;
+                ALTER TABLE task_sessions RENAME TO task_sessions_legacy;
+                CREATE TABLE task_sessions (
+                    session_id TEXT PRIMARY KEY,
+                    task_id TEXT NOT NULL,
+                    account_id TEXT,
+                    status TEXT NOT NULL CHECK (status IN ('running', 'paused', 'completed', 'stopped', 'failed')),
+                    phase TEXT NOT NULL,
+                    round_number INTEGER NOT NULL DEFAULT 0,
+                    run_id TEXT,
+                    payload TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    finished_at TEXT,
+                    FOREIGN KEY (task_id) REFERENCES tasks(task_id) ON DELETE CASCADE,
+                    FOREIGN KEY (account_id) REFERENCES accounts(account_id) ON DELETE SET NULL
+                );
+                INSERT INTO task_sessions(
+                    session_id, task_id, account_id, status, phase, round_number,
+                    run_id, payload, created_at, updated_at, finished_at
+                )
+                SELECT session_id, task_id, account_id, status, phase, round_number,
+                       run_id, payload, created_at, updated_at, finished_at
+                FROM task_sessions_legacy;
+                DROP TABLE task_sessions_legacy;
+                CREATE INDEX idx_task_sessions_task_status ON task_sessions(task_id, status);
                 COMMIT;
                 """
             )

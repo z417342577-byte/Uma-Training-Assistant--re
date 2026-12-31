@@ -5,10 +5,11 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Generic, TypeVar
 
-from uma_assistant.domain.enums import RunStatus
+from uma_assistant.domain.enums import RunStatus, TaskSessionStatus
 from uma_assistant.domain.models import (
     AlarmSkillPreset,
     AssistantSettings,
+    CurrentConfigurationScan,
     DeviceProfile,
     EndingSkillPreset,
     HallOfFameEntry,
@@ -209,6 +210,12 @@ class TaskRepository:
 
     def delete(self, task_id: str) -> None:
         with self.database.transaction() as connection:
+            # Older databases keep runs without ON DELETE CASCADE. Remove every
+            # task-owned row in dependency order so deleting a saved task also
+            # works after it has produced session/run history.
+            connection.execute("DELETE FROM stamina_usage WHERE task_id = ?", (task_id,))
+            connection.execute("DELETE FROM task_sessions WHERE task_id = ?", (task_id,))
+            connection.execute("DELETE FROM runs WHERE task_id = ?", (task_id,))
             connection.execute("DELETE FROM tasks WHERE task_id = ?", (task_id,))
 
     def bind_account(self, task_id: str, account_id: str) -> None:
@@ -274,7 +281,24 @@ class RunRepository:
     def __init__(self, database: Database) -> None:
         self.database = database
 
-    def create_pending(self, task: MultiRoundTask, round_number: int, payload: dict, run_id: str | None = None) -> str:
+    def create_pending(
+        self,
+        task: MultiRoundTask,
+        round_number: int,
+        payload: dict,
+        run_id: str | None = None,
+        *,
+        account_id: str | None = None,
+    ) -> str:
+        """Create one pending run using the account confirmed for this session.
+
+        The runtime ``account_id`` takes precedence over the task's optional
+        legacy binding and is never written back to ``tasks.account_id``.
+        """
+
+        runtime_account_id = str(account_id or task.account_id or "").strip()
+        if not runtime_account_id:
+            raise ValueError("创建本轮 pending run 前必须确认当前登录账号")
         identifier = run_id or f"run_{uuid.uuid4().hex}"
         with self.database.transaction() as connection:
             connection.execute(
@@ -282,21 +306,42 @@ class RunRepository:
                 INSERT INTO runs(run_id, task_id, account_id, round_number, status, payload, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (identifier, task.task_id, task.account_id, round_number, RunStatus.PENDING.value, _json(payload), _iso()),
+                (
+                    identifier,
+                    task.task_id,
+                    runtime_account_id,
+                    round_number,
+                    RunStatus.PENDING.value,
+                    _json(payload),
+                    _iso(),
+                ),
             )
         return identifier
 
-    def commit(self, run_id: str, result_payload: dict) -> None:
+    def commit(self, run_id: str, result_payload: dict) -> bool:
         with self.database.transaction() as connection:
             row = connection.execute("SELECT status FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             if row is None:
                 raise KeyError(run_id)
             if row["status"] == RunStatus.COMMITTED.value:
-                return
-            connection.execute(
-                "UPDATE runs SET status = ?, result_payload = ?, committed_at = ? WHERE run_id = ?",
-                (RunStatus.COMMITTED.value, _json(result_payload), _iso(), run_id),
+                return False
+            if row["status"] == RunStatus.ABORTED.value:
+                return False
+            cursor = connection.execute(
+                """
+                UPDATE runs
+                SET status = ?, result_payload = ?, committed_at = ?
+                WHERE run_id = ? AND status = ?
+                """,
+                (
+                    RunStatus.COMMITTED.value,
+                    _json(result_payload),
+                    _iso(),
+                    run_id,
+                    RunStatus.PENDING.value,
+                ),
             )
+            return cursor.rowcount > 0
 
     def abort(self, run_id: str, reason: str) -> None:
         with self.database.transaction() as connection:
@@ -315,15 +360,207 @@ class RunRepository:
         result["result_payload"] = json.loads(result["result_payload"]) if result["result_payload"] else None
         return result
 
-    def pending(self) -> list[dict]:
+    def pending(self, task_id: str | None = None) -> list[dict]:
+        sql = "SELECT run_id FROM runs WHERE status = ?"
+        parameters: list[Any] = [RunStatus.PENDING.value]
+        if task_id:
+            sql += " AND task_id = ?"
+            parameters.append(task_id)
+        sql += " ORDER BY created_at"
         with self.database.connection() as connection:
-            rows = connection.execute("SELECT run_id FROM runs WHERE status = ? ORDER BY created_at", (RunStatus.PENDING.value,)).fetchall()
+            rows = connection.execute(sql, parameters).fetchall()
         return [self.get(row["run_id"]) for row in rows if row]
+
+    def recoverable_count(self) -> int:
+        """Count pending runs that belong to a currently paused session."""
+
+        with self.database.connection() as connection:
+            row = connection.execute(
+                """
+                SELECT COUNT(DISTINCT r.run_id) AS count
+                FROM runs AS r
+                JOIN task_sessions AS s ON s.run_id = r.run_id
+                WHERE r.status = ? AND s.status = ?
+                """,
+                (RunStatus.PENDING.value, TaskSessionStatus.PAUSED.value),
+            ).fetchone()
+        return int(row["count"] if row is not None else 0)
 
     def latest(self) -> dict | None:
         with self.database.connection() as connection:
             row = connection.execute("SELECT run_id FROM runs ORDER BY created_at DESC LIMIT 1").fetchone()
         return self.get(row["run_id"]) if row else None
+
+
+_UNSET = object()
+
+
+class TaskSessionRepository:
+    """Persist coarse task phases and round pointers across process restarts."""
+
+    VALID_STATUSES = {item.value for item in TaskSessionStatus}
+
+    def __init__(self, database: Database) -> None:
+        self.database = database
+
+    @classmethod
+    def _status_value(cls, status: TaskSessionStatus | str) -> str:
+        value = status.value if isinstance(status, TaskSessionStatus) else str(status or "")
+        if value not in cls.VALID_STATUSES:
+            raise ValueError(f"不支持的任务会话状态：{value}")
+        return value
+
+    def create(
+        self,
+        task_id: str,
+        *,
+        account_id: str | None = None,
+        status: TaskSessionStatus | str = TaskSessionStatus.RUNNING,
+        phase: str = "startup",
+        round_number: int = 0,
+        run_id: str | None = None,
+        payload: dict[str, Any] | None = None,
+        session_id: str | None = None,
+    ) -> str:
+        identifier = session_id or f"session_{uuid.uuid4().hex}"
+        status_value = self._status_value(status)
+        now = _iso()
+        with self.database.transaction() as connection:
+            connection.execute(
+                """
+                INSERT INTO task_sessions(
+                    session_id, task_id, account_id, status, phase, round_number,
+                    run_id, payload, created_at, updated_at, finished_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    identifier,
+                    task_id,
+                    account_id or None,
+                    status_value,
+                    str(phase or "startup"),
+                    max(0, int(round_number)),
+                    run_id or None,
+                    _json(payload or {}),
+                    now,
+                    now,
+                    now if status_value in {"completed", "stopped", "failed"} else None,
+                ),
+            )
+        return identifier
+
+    def save(
+        self,
+        session_id: str,
+        *,
+        account_id: Any = _UNSET,
+        status: TaskSessionStatus | str = _UNSET,
+        phase: str = _UNSET,
+        round_number: int = _UNSET,
+        run_id: Any = _UNSET,
+        payload: dict[str, Any] = _UNSET,
+    ) -> None:
+        assignments: list[str] = []
+        values: list[Any] = []
+        if account_id is not _UNSET:
+            assignments.append("account_id = ?")
+            values.append(account_id or None)
+        status_value: str | None = None
+        if status is not _UNSET:
+            status_value = self._status_value(status)
+            assignments.append("status = ?")
+            values.append(status_value)
+            assignments.append("finished_at = ?")
+            values.append(_iso() if status_value in {"completed", "stopped", "failed"} else None)
+        if phase is not _UNSET:
+            assignments.append("phase = ?")
+            values.append(str(phase))
+        if round_number is not _UNSET:
+            assignments.append("round_number = ?")
+            values.append(max(0, int(round_number)))
+        if run_id is not _UNSET:
+            assignments.append("run_id = ?")
+            values.append(run_id or None)
+        if payload is not _UNSET:
+            assignments.append("payload = ?")
+            values.append(_json(payload))
+        if not assignments:
+            return
+        assignments.append("updated_at = ?")
+        values.append(_iso())
+        values.append(session_id)
+        with self.database.transaction() as connection:
+            if status_value in {
+                TaskSessionStatus.RUNNING.value,
+                TaskSessionStatus.PAUSED.value,
+            }:
+                current = connection.execute(
+                    "SELECT status FROM task_sessions WHERE session_id = ?",
+                    (session_id,),
+                ).fetchone()
+                if current is not None and current["status"] in {
+                    TaskSessionStatus.COMPLETED.value,
+                    TaskSessionStatus.STOPPED.value,
+                    TaskSessionStatus.FAILED.value,
+                }:
+                    return
+            cursor = connection.execute(
+                f"UPDATE task_sessions SET {', '.join(assignments)} WHERE session_id = ?",
+                values,
+            )
+            if cursor.rowcount == 0:
+                raise KeyError(session_id)
+
+    def _decode(self, row: Any) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        result = dict(row)
+        result["payload"] = json.loads(result["payload"] or "{}")
+        return result
+
+    def get(self, session_id: str) -> dict[str, Any] | None:
+        with self.database.connection() as connection:
+            row = connection.execute(
+                "SELECT * FROM task_sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+        return self._decode(row)
+
+    def list(
+        self,
+        task_id: str | None = None,
+        *,
+        status: TaskSessionStatus | str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        parameters: list[Any] = []
+        if task_id:
+            clauses.append("task_id = ?")
+            parameters.append(task_id)
+        if status is not None:
+            clauses.append("status = ?")
+            parameters.append(self._status_value(status))
+        sql = "SELECT * FROM task_sessions"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY updated_at DESC, created_at DESC"
+        with self.database.connection() as connection:
+            rows = connection.execute(sql, parameters).fetchall()
+        return [self._decode(row) for row in rows if row is not None]
+
+    def latest_open(self, task_id: str) -> dict[str, Any] | None:
+        with self.database.connection() as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM task_sessions
+                WHERE task_id = ? AND status IN ('running', 'paused')
+                ORDER BY updated_at DESC, created_at DESC
+                LIMIT 1
+                """,
+                (task_id,),
+            ).fetchone()
+        return self._decode(row)
 
 
 class StaminaUsageRepository:
@@ -658,6 +895,40 @@ class FormationRepository:
     def delete_inheritance(self, preset_id: str) -> None:
         with self.database.transaction() as connection:
             connection.execute("DELETE FROM inheritance_formations WHERE preset_id = ?", (preset_id,))
+
+
+class ConfigurationScanRepository:
+    """Persist the most recent support/inheritance snapshot for each account."""
+
+    def __init__(self, database: Database) -> None:
+        self.database = database
+
+    def save(self, scan: CurrentConfigurationScan) -> None:
+        if not scan.account_id:
+            raise ValueError("当前配置扫描缺少 account_id")
+        scan.scanned_at = utc_now()
+        with self.database.transaction() as connection:
+            connection.execute(
+                """
+                INSERT INTO current_configuration_scans(account_id, scenario_id, payload, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(account_id) DO UPDATE SET
+                    scenario_id=excluded.scenario_id,
+                    payload=excluded.payload,
+                    updated_at=excluded.updated_at
+                """,
+                (scan.account_id, scan.scenario_id, _json(scan), _iso(scan.scanned_at)),
+            )
+
+    def get(self, account_id: str) -> CurrentConfigurationScan | None:
+        with self.database.connection() as connection:
+            row = connection.execute(
+                "SELECT payload FROM current_configuration_scans WHERE account_id = ?",
+                (account_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return dataclass_from_dict(CurrentConfigurationScan, json.loads(row["payload"]))
 
 
 class TrainerAbilityPresetRepository:

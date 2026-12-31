@@ -210,3 +210,108 @@ class GameClickExecutor:
     def click_named(self, ui_pack, name: str, fallback: tuple[float, float], *, label: str = "") -> ClickExecutionResult:
         x, y = ui_pack.point(name, fallback)
         return self.click(NormalizedPoint(x, y), action_id=name, label=label or name)
+
+    def long_press(
+        self,
+        point: NormalizedPoint,
+        *,
+        duration_ms: int = 900,
+        action_id: str,
+        label: str = "",
+        expected_page: str = "",
+        metadata: dict[str, str] | None = None,
+    ) -> ClickExecutionResult:
+        if not (0.0 <= point.x <= 1.0 and 0.0 <= point.y <= 1.0):
+            raise ValueError("长按坐标必须位于 0～1 的归一化客户区范围内")
+        if not self.backend.capabilities.input_long_press:
+            raise UnsupportedCapabilityError("当前设备后端不支持长按")
+
+        normalized = point.clamped()
+        hold_ms = max(100, int(duration_ms))
+        action_name = self._safe_action_id(action_id)
+        if self.control is not None:
+            self.control.checkpoint(f"long_press:{action_name}")
+        started = time.perf_counter()
+        started_at = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            self._wait_for_interval()
+            try:
+                if not self.backend.health_check():
+                    raise DeviceBackendError("游戏窗口不可用，已取消长按")
+                _, before_path = self._capture(f"{action_name}-hold", "before")
+                geometry = self.backend.get_viewport_geometry()
+                pixel_x, pixel_y = self.backend.normalize_point(normalized)
+                screen = (geometry.offset_x + pixel_x, geometry.offset_y + pixel_y)
+                self._write_event(
+                    "game_long_press.started",
+                    label or "准备自动长按游戏窗口",
+                    action_id=action_name,
+                    task_id=self.task_id,
+                    point=normalized,
+                    pixel=[pixel_x, pixel_y],
+                    screen=list(screen),
+                    viewport=[geometry.width, geometry.height],
+                    expected_page=expected_page,
+                    before_screenshot=before_path,
+                    hold_duration_ms=hold_ms,
+                    click_mode=getattr(self.backend, "click_mode", ""),
+                    metadata=metadata or {},
+                )
+                self.backend.long_press(normalized, hold_ms)
+                self._last_click_at = time.monotonic()
+                if self.settle_seconds > 0:
+                    time.sleep(self.settle_seconds)
+                after_path = ""
+                try:
+                    _, after_path = self._capture(f"{action_name}-hold", "after")
+                except Exception as exc:
+                    self._write_event(
+                        "game_long_press.capture_after_failed",
+                        "长按已执行，但长按后截图失败",
+                        action_id=action_name,
+                        task_id=self.task_id,
+                        error=str(exc),
+                    )
+                result = ClickExecutionResult(
+                    action_id=action_name,
+                    label=label,
+                    point=normalized,
+                    pixel=(pixel_x, pixel_y),
+                    screen=screen,
+                    viewport=(geometry.width, geometry.height),
+                    before_screenshot=before_path,
+                    after_screenshot=after_path,
+                    duration_ms=round((time.perf_counter() - started) * 1000),
+                    started_at=started_at,
+                    finished_at=datetime.now(timezone.utc).isoformat(),
+                )
+                self.last_result = result
+                self._write_event(
+                    "game_long_press.completed",
+                    label or "自动长按已完成",
+                    action_id=action_name,
+                    task_id=self.task_id,
+                    point=normalized,
+                    pixel=[pixel_x, pixel_y],
+                    screen=list(screen),
+                    duration_ms=result.duration_ms,
+                    hold_duration_ms=hold_ms,
+                    before_screenshot=before_path,
+                    after_screenshot=after_path,
+                    click_mode=getattr(self.backend, "click_mode", ""),
+                )
+                return result
+            except Exception as exc:
+                self._last_click_at = time.monotonic()
+                self._write_event(
+                    "game_long_press.failed",
+                    "自动长按失败",
+                    action_id=action_name,
+                    task_id=self.task_id,
+                    point=normalized,
+                    error=str(exc),
+                    duration_ms=round((time.perf_counter() - started) * 1000),
+                )
+                if isinstance(exc, ClickActionError):
+                    raise
+                raise ClickActionError(f"自动长按失败：{exc}") from exc

@@ -8,9 +8,9 @@ class SelectionMode(str, Enum):
     FIXED = "fixed"
 
 
-class InheritanceSetupMode(str, Enum):
-    LAST_USED = "last_used"
-    FORMATION_SLOT = "formation_slot"
+class TaskEntryMode(str, Enum):
+    NEW_TRAINING = "new_training"
+    ATTACH_ONGOING_TRAINING = "attach_ongoing_training"
 
 
 class BackendStatus(str, Enum):
@@ -65,6 +65,25 @@ class RunStatus(str, Enum):
     PENDING = "pending"
     COMMITTED = "committed"
     ABORTED = "aborted"
+
+
+class TaskSessionStatus(str, Enum):
+    RUNNING = "running"
+    PAUSED = "paused"
+    COMPLETED = "completed"
+    STOPPED = "stopped"
+    FAILED = "failed"
+
+
+class TaskExecutionPhase(str, Enum):
+    STARTUP = "startup"
+    TRAINING_PREPARATION = "training_preparation"
+    ATTACHING_TRAINING = "attaching_training"
+    TRAINING_ACTIVE = "training_active"
+    SETTLEMENT = "settlement"
+    ROUND_TRANSITION = "round_transition"
+    COMPLETED = "completed"
+    STOPPED = "stopped"
 
 
 class CatalogSource(str, Enum):

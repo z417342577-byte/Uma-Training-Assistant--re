@@ -11,6 +11,7 @@ from uma_assistant.engines.factors import (
     FactorValue,
     StarRequirement,
     evaluate_factor_candidates,
+    select_specified_factor,
     select_best_factor_candidate,
 )
 from uma_assistant.engines.schedule import RaceEntry, ScheduleSlot, build_schedule_plan
@@ -31,6 +32,30 @@ class SkillEngineTests(unittest.TestCase):
         self.assertEqual(plan.remaining_points, 0)
         self.assertEqual(plan.skipped_reason["owned"], "already_owned")
         self.assertEqual(plan.skipped_reason["lv4_high"], "insufficient_points")
+
+    def test_retry_uses_four_priority_groups_without_order_inside_group(self) -> None:
+        offers = [
+            SkillOffer("tier1_b", "Tier 1 B", hint_level=5, price=80),
+            SkillOffer("tier1_a", "Tier 1 A", hint_level=5, price=70),
+            SkillOffer("tier1_lv4", "Tier 1 Lv4", hint_level=4, price=60),
+            SkillOffer("tier2_lv5", "Tier 2 Lv5", hint_level=5, price=50),
+        ]
+        first = plan_retry_purchases(
+            offers,
+            {"tier2_lv5": 2, "tier1_b": 1, "tier1_lv4": 1, "tier1_a": 1},
+            400,
+        )
+        reversed_mapping = plan_retry_purchases(
+            offers,
+            {"tier1_a": 1, "tier1_lv4": 1, "tier1_b": 1, "tier2_lv5": 2},
+            400,
+        )
+        expected = ["tier1_a", "tier1_b", "tier1_lv4", "tier2_lv5"]
+        self.assertEqual([item.skill_id for item in first.selected], expected)
+        self.assertEqual(
+            [item.skill_id for item in reversed_mapping.selected],
+            expected,
+        )
 
     def test_ending_stage_reserves_points_for_priority_targets_before_upgrade(self) -> None:
         offers = [
@@ -57,6 +82,47 @@ class SkillEngineTests(unittest.TestCase):
         self.assertEqual([item.skill_id for item in plan.selected], ["upgrade"])
         self.assertEqual(plan.remaining_points, 40)
         self.assertEqual(plan.reserved_points, 30)
+
+    def test_specified_factor_falls_back_when_primary_aptitude_is_below_a(self) -> None:
+        fallback = select_specified_factor(
+            "pink_turf",
+            "blue_speed",
+            primary_factor_type="pink",
+            secondary_factor_type="blue",
+            aptitude_grades={"芝": "B"},
+        )
+        self.assertTrue(fallback.fallback_used)
+        self.assertEqual(fallback.selected_priority, 2)
+        self.assertEqual(fallback.selected_factor_id, "blue_speed")
+        self.assertEqual(fallback.selected_name, "スピード")
+        self.assertIn("aptitude_below_a", fallback.skipped_reasons[0])
+
+        primary_ok = select_specified_factor(
+            "pink_turf",
+            "blue_speed",
+            primary_factor_type="pink",
+            secondary_factor_type="blue",
+            aptitude_grades={"pink_turf": "A"},
+        )
+        self.assertFalse(primary_ok.fallback_used)
+        self.assertEqual(primary_ok.selected_factor_id, "pink_turf")
+        self.assertEqual(primary_ok.selected_priority, 1)
+
+        blue_primary = select_specified_factor(
+            "blue_stamina",
+            "pink_long",
+            aptitude_grades={},
+        )
+        self.assertEqual(blue_primary.selected_factor_id, "blue_stamina")
+        self.assertFalse(blue_primary.fallback_used)
+
+        no_fallback = select_specified_factor(
+            "pink_long",
+            "pink_sashi",
+            aptitude_grades={"長距離": "B", "差し": "C"},
+        )
+        self.assertFalse(no_fallback.has_selection)
+        self.assertEqual(no_fallback.selected_priority, 0)
 
 
 class FactorEngineTests(unittest.TestCase):
@@ -105,6 +171,49 @@ class FactorEngineTests(unittest.TestCase):
         )
         self.assertIsNone(best)
         self.assertFalse(meets)
+
+    def test_star_requirement_can_match_specific_factor_id(self) -> None:
+        candidate = FactorCandidate(
+            "candidate",
+            factors=[
+                FactorValue("pink_turf", "芝", FactorType.PINK, stars=3),
+            ],
+        )
+        matched = evaluate_factor_candidates(
+            [candidate],
+            [],
+            star_requirements=[
+                StarRequirement(FactorType.PINK, 2, factor_id="pink_turf")
+            ],
+        )[0]
+        self.assertTrue(matched.eligible)
+        self.assertTrue(matched.meets_target)
+
+        mismatched = evaluate_factor_candidates(
+            [candidate],
+            [],
+            star_requirements=[
+                StarRequirement(FactorType.PINK, 2, factor_id="pink_dirt")
+            ],
+        )[0]
+        self.assertFalse(mismatched.eligible)
+        self.assertIn("factor:pink:pink_dirt", mismatched.misses)
+
+    def test_duplicate_current_color_factor_invalidates_candidate(self) -> None:
+        candidate = FactorCandidate(
+            "candidate",
+            factors=[
+                FactorValue("pink_turf", "芝", FactorType.PINK, stars=3),
+                FactorValue("pink_dirt", "ダート", FactorType.PINK, stars=2),
+            ],
+        )
+        evaluation = evaluate_factor_candidates(
+            [candidate],
+            [],
+            star_requirements=[StarRequirement(FactorType.PINK, 2)],
+        )[0]
+        self.assertFalse(evaluation.eligible)
+        self.assertIn("duplicate_color:pink", evaluation.misses)
 
 
 class ScheduleEngineTests(unittest.TestCase):

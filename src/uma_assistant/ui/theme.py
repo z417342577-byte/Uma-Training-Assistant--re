@@ -136,7 +136,7 @@ def configure_styles(root: tk.Tk) -> None:
     style.configure("SupportCard.Treeview", background="white", fieldbackground="white", rowheight=52, bordercolor=COLORS["border"])
     style.configure("Treeview.Heading", background="#F0E9E1", foreground=COLORS["text"], font=("Microsoft YaHei UI", 9, "bold"))
     style.configure("SupportCard.Treeview.Heading", background="#F0E9E1", foreground=COLORS["text"], font=("Microsoft YaHei UI", 9, "bold"))
-    style.configure("Selection.Treeview", background="white", fieldbackground="white", rowheight=56, bordercolor=COLORS["border"])
+    style.configure("Selection.Treeview", background="white", fieldbackground="white", rowheight=80, bordercolor=COLORS["border"])
     style.configure("Selection.Treeview.Heading", background="#F0E9E1", foreground=COLORS["text"], font=("Microsoft YaHei UI", 9, "bold"))
     style.configure("TNotebook", background=COLORS["background"], borderwidth=0)
     style.configure("TNotebook.Tab", padding=(14, 7))

@@ -19,7 +19,8 @@ from typing import Any
 
 UTOOLS_BASE_URL = "https://xn--gck1f423k.xn--1bvt37a.tools"
 UTOOLS_SKILLS_URL = f"{UTOOLS_BASE_URL}/skills"
-UTOOLS_SUPPORTS_URL = f"{UTOOLS_BASE_URL}/supports/rankings/friendship"
+UTOOLS_SUPPORTS_URL = f"{UTOOLS_BASE_URL}/supports"
+UTOOLS_SUPPORTS_RANKINGS_URL = f"{UTOOLS_BASE_URL}/supports/rankings/friendship"
 UTOOLS_RACE_URLS = {
     1: f"{UTOOLS_BASE_URL}/race/programs/junior",
     2: f"{UTOOLS_BASE_URL}/race/programs/classic",
@@ -282,6 +283,23 @@ def parse_utools_support_cards(page_html: str) -> list[dict[str, Any]]:
     return valid
 
 
+def merge_utools_support_cards(
+    complete_cards: list[dict[str, Any]],
+    ranking_cards: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Keep the complete R/SR/SSR list and enrich it with ranking-only fields."""
+    ranking_by_id = {str(row.get("id")): row for row in ranking_cards if row.get("id") is not None}
+    merged: list[dict[str, Any]] = []
+    for row in complete_cards:
+        combined = dict(row)
+        extra = ranking_by_id.get(str(row.get("id")), {})
+        for key, value in extra.items():
+            if key not in combined or combined[key] in (None, "", [], {}):
+                combined[key] = value
+        merged.append(combined)
+    return merged
+
+
 def parse_utools_races(page_html: str) -> list[dict[str, Any]]:
     rows = extract_embedded_array(page_html, "races")
     valid: list[dict[str, Any]] = []
@@ -448,6 +466,7 @@ def build_catalog_package(
             "command": SUPPORT_COMMANDS.get(command_id, ""),
             "published_at": published_at,
             "is_event": bool(row.get("ev")),
+            "link_scenario_ids": row.get("linkScenarioIds") or [],
             "image_url": SUPPORT_IMAGE_URL.format(card_id=card_id),
             "local_image": f"catalog-assets/support-cards/{card_id}.png",
             "tables": row.get("tables") or [],

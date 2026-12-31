@@ -4,6 +4,10 @@ import shutil
 import unittest
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import numpy as np
 
 from uma_assistant.devices.base import CapturedViewport, NormalizedPoint
 from uma_assistant.recognition.llm import LlmError
@@ -766,6 +770,473 @@ class InventoryScannerTests(unittest.TestCase):
         self.assertEqual(len(result.records), 1)
         self.assertEqual(llm.calls[0]["max_tokens"], 1600)
         self.assertEqual(llm.calls[1]["max_tokens"], 3200)
+
+    def test_support_formation_uses_offline_catalog_without_opening_card_details(self) -> None:
+        class FormationOcr:
+            def recognize(self, image_path, *, language="ja", crop=None, scale=1.0):
+                return OcrResult(
+                    language,
+                    1881,
+                    1058,
+                    [OcrLine(f"支援卡 {index}") for index in range(1, 7)],
+                )
+
+        items = {
+            f"支援卡 {index}": SimpleNamespace(
+                internal_id=f"support_card_3000{index}",
+                canonical_name=f"支援卡 {index}",
+                metadata={"rarity": "SSR", "command": "speed"},
+            )
+            for index in range(1, 7)
+        }
+        backend = FakeBackend()
+        result = VisionInventoryScanner(
+            object(),
+            settle_seconds=0,
+            ocr_engine=FormationOcr(),
+            support_card_matcher=lambda name: items.get(name),
+        ).scan_support_formation(
+            "acc_1",
+            backend,
+            self.root / "screens",
+            open_page=False,
+        )
+        self.assertEqual(len(result.records), 6)
+        self.assertEqual(result.records[0]["catalog_card_id"], "support_card_30001")
+        self.assertEqual(backend.taps, [])
+        self.assertEqual(result.screens, 1)
+
+    def test_inheritance_formation_drags_factor_panel_then_switches_to_second_tab(self) -> None:
+        class RecordingExecutor:
+            def __init__(self) -> None:
+                self.actions: list[str] = []
+                self.backend = None
+
+            def click(self, point, *, action_id, label, expected_page=""):
+                self.actions.append(action_id)
+                if action_id == "inheritance_factor_list.tab2" and self.backend is not None:
+                    self.backend.reset_view()
+
+        class DragBackend:
+            def __init__(self) -> None:
+                self.drags: list[tuple[float, float, float, float, int]] = []
+                self.capture_count = 0
+
+            def capture_game_viewport(self):
+                self.capture_count += 1
+                blue = min(self.capture_count, 4) * 40
+                return CapturedViewport(
+                    640,
+                    360,
+                    640 * 4,
+                    "BGRA",
+                    bytes([blue, 150, 220, 255]) * (640 * 360),
+                )
+
+            def drag(self, start, end, duration_ms=300):
+                self.drags.append((start.x, start.y, end.x, end.y, duration_ms))
+
+            def reset_view(self) -> None:
+                self.capture_count = 0
+
+        backend = DragBackend()
+        executor = RecordingExecutor()
+        executor.backend = backend
+        llm = FakeSequenceLlm(
+            [
+                {
+                    "page_type": "inheritance_factor_list",
+                    "horses": [
+                        {
+                            "starts_new_group": True,
+                            "avatar_hint": "一号亲本",
+                            "factors": [{"name": "亲一因子", "stars": 3, "kind": "white"}],
+                        }
+                    ],
+                },
+                {
+                    "page_type": "inheritance_factor_list",
+                    "horses": [
+                        {
+                            "starts_new_group": False,
+                            "factors": [{"name": "亲一续行", "stars": 1, "kind": "white"}],
+                        },
+                        {
+                            "starts_new_group": True,
+                            "avatar_hint": "一号祖一",
+                            "factors": [{"name": "祖一因子", "stars": 2, "kind": "white"}],
+                        },
+                    ],
+                },
+                {
+                    "page_type": "inheritance_factor_list",
+                    "horses": [
+                        {
+                            "starts_new_group": False,
+                            "factors": [{"name": "祖一续行", "stars": 2, "kind": "white"}],
+                        },
+                        {
+                            "starts_new_group": True,
+                            "avatar_hint": "一号祖二",
+                            "factors": [{"name": "祖二因子", "stars": 1, "kind": "white"}],
+                        },
+                    ],
+                },
+                {
+                    "page_type": "inheritance_factor_list",
+                    "horses": [
+                        {
+                            "starts_new_group": False,
+                            "factors": [{"name": "祖二续行", "stars": 3, "kind": "white"}],
+                        }
+                    ],
+                },
+                {
+                    "page_type": "inheritance_factor_list",
+                    "horses": [
+                        {
+                            "starts_new_group": False,
+                            "factors": [{"name": "祖二续行", "stars": 3, "kind": "white"}],
+                        }
+                    ],
+                },
+                {
+                    "page_type": "inheritance_factor_list",
+                    "horses": [
+                        {
+                            "starts_new_group": False,
+                            "factors": [{"name": "祖二续行", "stars": 3, "kind": "white"}],
+                        }
+                    ],
+                },
+                {
+                    "page_type": "inheritance_factor_list",
+                    "horses": [
+                        {
+                            "starts_new_group": True,
+                            "avatar_hint": "二号亲本",
+                            "factors": [{"name": "亲二因子", "stars": 3, "kind": "white"}],
+                        }
+                    ],
+                },
+                {
+                    "page_type": "inheritance_factor_list",
+                    "horses": [
+                        {
+                            "starts_new_group": False,
+                            "factors": [{"name": "亲二续行", "stars": 1, "kind": "white"}],
+                        },
+                        {
+                            "starts_new_group": True,
+                            "avatar_hint": "二号祖一",
+                            "factors": [{"name": "祖三因子", "stars": 2, "kind": "white"}],
+                        },
+                    ],
+                },
+                {
+                    "page_type": "inheritance_factor_list",
+                    "horses": [
+                        {
+                            "starts_new_group": False,
+                            "factors": [{"name": "祖三续行", "stars": 2, "kind": "white"}],
+                        },
+                        {
+                            "starts_new_group": True,
+                            "avatar_hint": "二号祖二",
+                            "factors": [{"name": "祖四因子", "stars": 1, "kind": "white"}],
+                        },
+                    ],
+                },
+                {
+                    "page_type": "inheritance_factor_list",
+                    "horses": [
+                        {
+                            "starts_new_group": False,
+                            "factors": [{"name": "祖四续行", "stars": 3, "kind": "white"}],
+                        }
+                    ],
+                },
+                {
+                    "page_type": "inheritance_factor_list",
+                    "horses": [
+                        {
+                            "starts_new_group": False,
+                            "factors": [{"name": "祖四续行", "stars": 3, "kind": "white"}],
+                        }
+                    ],
+                },
+                {
+                    "page_type": "inheritance_factor_list",
+                    "horses": [
+                        {
+                            "starts_new_group": False,
+                            "factors": [{"name": "祖四续行", "stars": 3, "kind": "white"}],
+                        }
+                    ],
+                },
+            ]
+        )
+        scanner = VisionInventoryScanner(
+            llm,
+            settle_seconds=0,
+            click_executor=executor,
+        )
+        result = scanner.scan_inheritance_formation(
+            "acc_1",
+            backend,
+            self.root / "screens",
+            open_page=False,
+        )
+        self.assertEqual([item["parent_index"] for item in result.records], [1, 2])
+        self.assertEqual(
+            sum(len(item.get("grandparents") or []) for item in result.records),
+            4,
+        )
+        self.assertEqual(
+            executor.actions,
+            [
+                "inheritance_factor_list.tab1",
+                "inheritance_factor_list.tab2",
+            ],
+        )
+        self.assertEqual(
+            backend.drags,
+            [(0.72, 0.79, 0.72, 0.24, 450)] * 10,
+        )
+        self.assertEqual(
+            [factor["name"] for factor in result.records[0]["factors"]],
+            ["亲一因子", "亲一续行"],
+        )
+        self.assertEqual(
+            len(result.records[0]["grandparents"][0]["factors"]),
+            2,
+        )
+        self.assertEqual(
+            len(result.records[0]["grandparents"][1]["factors"]),
+            2,
+        )
+
+    def test_inheritance_factor_bottom_ignores_alternating_capture_noise(self) -> None:
+        class NoisyBottomBackend:
+            def __init__(self) -> None:
+                self.capture_count = 0
+                self.drags: list[tuple[float, float, float, float, int]] = []
+
+            def capture_game_viewport(self):
+                self.capture_count += 1
+                width, height = 640, 360
+                frame = np.full((height, width, 4), (80, 150, 220, 255), dtype=np.uint8)
+                phase = self.capture_count - 1 if self.capture_count <= 3 else 4
+                for index, top in enumerate(range(0, height, 42)):
+                    y = (top + phase * 22) % (height - 20)
+                    frame[y : y + 18, 40:600] = (
+                        40 + index * 19,
+                        80 + index * 13,
+                        220 - index * 7,
+                        255,
+                    )
+                if self.capture_count >= 4 and self.capture_count % 2 == 1:
+                    rgb = np.clip(frame[..., :3].astype(np.int16) + 1, 0, 255).astype(np.uint8)
+                    frame[..., :3] = rgb
+                return CapturedViewport(width, height, width * 4, "BGRA", frame.tobytes())
+
+            def drag(self, start, end, duration_ms=300):
+                self.drags.append((start.x, start.y, end.x, end.y, duration_ms))
+
+        backend = NoisyBottomBackend()
+        response = {
+            "page_type": "inheritance_factor_list",
+            "horses": [
+                {
+                    "starts_new_group": True,
+                    "avatar_hint": "亲本",
+                    "factors": [{"name": "白色因子", "stars": 3, "kind": "white"}],
+                }
+            ],
+        }
+        llm = FakeSequenceLlm([response] * 6)
+        scanner = VisionInventoryScanner(llm, settle_seconds=0)
+        system_prompt, user_prompt = scanner._inheritance_factor_list_prompt()
+
+        _groups, screenshots, _warnings, reached_bottom = scanner._scan_inheritance_factor_tab(
+            backend,
+            self.root / "screens",
+            1,
+            system_prompt,
+            user_prompt,
+        )
+
+        self.assertTrue(reached_bottom)
+        self.assertEqual(len(screenshots), 6)
+        self.assertEqual(len(backend.drags), 5)
+        self.assertEqual(len(llm.calls), 6)
+
+    def test_inheritance_parent_avatar_match_only_writes_top_parent_identity(self) -> None:
+        matched = SimpleNamespace(
+            character_name="メジロラモーヌ",
+            title="[Untouchable Eden]",
+            card_id="108602",
+            dress_id="108602",
+            local_image="catalog-assets/character-cards/108602.png",
+            score=46.74,
+        )
+        scanner = VisionInventoryScanner(
+            object(),
+            settle_seconds=0,
+            character_avatar_matcher=SimpleNamespace(
+                available_count=278,
+                match=lambda _tile: matched,
+            ),
+        )
+        parent = {
+            "avatar_hint": "深色长发亲本",
+            "factors": [],
+            "grandparents": [{"avatar_hint": "祖亲一"}, {"avatar_hint": "祖亲二"}],
+        }
+        with (
+            patch(
+                "uma_assistant.recognition.inventory_scanner.crop_rgb_png",
+                return_value=self.root / "parent-avatar.png",
+            ),
+            patch(
+                "uma_assistant.recognition.inventory_scanner.load_bgr",
+                return_value=object(),
+            ),
+        ):
+            scanner._match_inheritance_parent_avatar(
+                self.root / "screens",
+                1,
+                parent,
+                self.root / "screenshot.png",
+            )
+        self.assertEqual(parent["display_name"], "メジロラモーヌ")
+        self.assertEqual(parent["variant"], "[Untouchable Eden]")
+        self.assertEqual(parent["catalog_card_id"], "108602")
+        self.assertEqual(parent["grandparents"][0]["avatar_hint"], "祖亲一")
+        self.assertEqual(parent["grandparents"][1]["avatar_hint"], "祖亲二")
+
+    def test_inheritance_parent_detail_preserves_both_grandparent_factor_groups(self) -> None:
+        scanner = VisionInventoryScanner(
+            FakeSequenceLlm(
+                [
+                    {
+                        "page_type": "uma_detail",
+                        "hall_of_fame": {
+                            "display_name": "父本一",
+                            "variant": "[测试]",
+                            "factors": [{"name": "父因子", "stars": 3, "kind": "white"}],
+                            "grandparents": [
+                                {
+                                    "slot": 1,
+                                    "relation": "父方",
+                                    "display_name": "祖亲一",
+                                    "factors": [{"name": "祖因子一", "stars": 2, "kind": "white"}],
+                                },
+                                {
+                                    "slot": 2,
+                                    "relation": "母方",
+                                    "display_name": "祖亲二",
+                                    "factors": [{"name": "祖因子二", "stars": 1, "kind": "white"}],
+                                },
+                            ],
+                        },
+                    }
+                ]
+            ),
+            settle_seconds=0,
+            ocr_engine=FakeMetaFactorOcr(),
+            parse_attempts=1,
+        )
+        system_prompt, user_prompt = scanner._inheritance_formation_detail_prompt()
+        entry, is_detail, error, _screenshot = scanner._analyze_hall_detail(
+            FakeCurrentScreenBackend("detail_inheritance"),
+            self.root / "screens",
+            0,
+            system_prompt,
+            user_prompt,
+        )
+        self.assertTrue(is_detail)
+        self.assertEqual(error, "")
+        self.assertEqual(entry["display_name"], "父本一")
+        self.assertEqual(len(entry["grandparents"]), 2)
+        self.assertEqual(entry["grandparents"][0]["display_name"], "祖亲一")
+        self.assertEqual(entry["grandparents"][1]["factors"][0]["name"], "祖因子二")
+        self.assertEqual(entry["grandparents"][1]["factors"][0]["stars"], 1)
+
+    def test_inheritance_parent_detail_scrolls_and_merges_two_ancestor_groups(self) -> None:
+        backend = FakeCurrentScreenBackend("detail_inheritance")
+        scrolls: list[tuple[str, int]] = []
+        backend.scroll = lambda _point, direction, amount=1: scrolls.append((direction, amount))
+        llm = FakeSequenceLlm(
+            [
+                {
+                    "page_type": "uma_detail",
+                    "hall_of_fame": {
+                        "display_name": "当前亲本",
+                        "variant": "[测试]",
+                        "factors": [{"name": "亲本白因子", "stars": 2, "kind": "white"}],
+                        "grandparents": [],
+                    },
+                },
+                {
+                    "page_type": "uma_detail",
+                    "hall_of_fame": {
+                        "display_name": "当前亲本",
+                        "variant": "[测试]",
+                        "factors": [],
+                        "grandparents": [
+                            {
+                                "avatar_hint": "棕色短发",
+                                "factors": [{"name": "祖一白因子", "stars": 3, "kind": "white"}],
+                            }
+                        ],
+                    },
+                },
+                {
+                    "page_type": "uma_detail",
+                    "hall_of_fame": {
+                        "display_name": "当前亲本",
+                        "variant": "[测试]",
+                        "factors": [],
+                        "grandparents": [
+                            {
+                                "avatar_hint": "棕色短发",
+                                "factors": [
+                                    {"name": "祖一白因子", "stars": 3, "kind": "white"},
+                                    {"name": "祖一补充因子", "stars": 1, "kind": "white"},
+                                ],
+                            },
+                            {
+                                "avatar_hint": "黑色长发",
+                                "factors": [{"name": "祖二白因子", "stars": 2, "kind": "white"}],
+                            },
+                        ],
+                    },
+                },
+            ]
+        )
+        scanner = VisionInventoryScanner(
+            llm,
+            settle_seconds=0,
+            ocr_engine=FakeMetaFactorOcr(),
+            parse_attempts=1,
+        )
+        system_prompt, user_prompt = scanner._inheritance_formation_detail_prompt()
+        entry, is_detail, error, screenshots = scanner._scan_inheritance_parent_detail(
+            backend,
+            self.root / "screens",
+            0,
+            system_prompt,
+            user_prompt,
+        )
+        self.assertTrue(is_detail)
+        self.assertEqual(error, "")
+        self.assertEqual(len(screenshots), 3)
+        self.assertEqual([name for name, _stars, _kind in map(scanner._factor_identity, entry["factors"])], ["亲本白因子"])
+        self.assertEqual(len(entry["grandparents"]), 2)
+        self.assertEqual(len(entry["grandparents"][0]["factors"]), 2)
+        self.assertEqual(entry["grandparents"][1]["factors"][0]["name"], "祖二白因子")
+        self.assertEqual(scrolls, [("down", 3), ("down", 3), ("up", 20)])
 
     def test_confirmed_scan_result_imports_into_account_library(self) -> None:
         service = AppService(AppPaths(self.root / "app"), bundled_catalog_path=self.root / "missing.json")

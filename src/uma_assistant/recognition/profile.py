@@ -11,6 +11,28 @@ from .windows_ocr import OcrResult, WindowsOcrEngine
 
 
 TRAINER_ID_PATTERN = re.compile(r"(?<!\d)(\d{3})\s+(\d{3})\s+(\d{3})(?!\d)")
+TRAINER_ID_FORMAT = re.compile(r"[0-9]{9}")
+_TRAINER_ID_SEPARATORS = frozenset("-‐‑‒–—―−_")
+
+
+def normalize_trainer_id(value: object) -> str:
+    """Return the canonical nine-digit trainer ID, or an empty string if invalid."""
+
+    normalized = unicodedata.normalize("NFKC", str(value or "")).strip()
+    digits: list[str] = []
+    for char in normalized:
+        if char.isdecimal():
+            digits.append(str(unicodedata.digit(char)))
+        elif char.isspace() or char in _TRAINER_ID_SEPARATORS:
+            continue
+        else:
+            return ""
+    compact = "".join(digits)
+    return compact if TRAINER_ID_FORMAT.fullmatch(compact) else ""
+
+
+def is_valid_trainer_id(value: object) -> bool:
+    return bool(normalize_trainer_id(value))
 
 
 @dataclass(slots=True)
@@ -59,8 +81,8 @@ class VisionProfileInterpreter:
         except (TypeError, ValueError):
             confidence = 0.0
         errors: list[str] = []
-        if page == "profile" and (not trainer_id or not trainer_name):
-            errors.append("视觉模型未能同时读取训练员 ID 与昵称")
+        if page == "profile" and not trainer_id:
+            errors.append("视觉模型未能读取训练员 ID")
         if page == "unknown":
             errors.append("视觉模型未能确认当前页面")
         return ProfileReadResult(
@@ -147,8 +169,7 @@ class ProfileOcrReader:
                 except (LlmError, OSError, ValueError) as exc:
                     return ProfileReadResult("profile", trainer_id, nickname, 0.90, str(path), [f"昵称 OCR 缺失，视觉模型回退失败：{exc}"], raw_text)
             confidence = 0.99 if nickname else 0.90
-            errors = [] if nickname else ["昵称区域未识别到可靠文字"]
-            return ProfileReadResult("profile", trainer_id, nickname, confidence, str(path), errors, raw_text)
+            return ProfileReadResult("profile", trainer_id, nickname, confidence, str(path), [], raw_text)
         if "トレーナー名刺" in compact or ("プロフィール" in compact and "トレーナー" in compact):
             return ProfileReadResult("menu", confidence=0.92, image_path=str(path), raw_text=raw_text)
         if self.llm_interpreter is not None:

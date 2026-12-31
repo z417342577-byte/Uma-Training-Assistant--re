@@ -5,12 +5,15 @@ import math
 import re
 import textwrap
 import uuid
+from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
 import tkinter as tk
 from tkinter import messagebox, simpledialog, ttk
 
 from uma_assistant.data.preset_catalog import PresetCatalogCandidate
+from uma_assistant.data.event_skills import SCENARIO_LABELS
+from uma_assistant.data.factor_options import SPECIFIED_FACTOR_OPTIONS, specified_factor_option
 from uma_assistant.domain.enums import FactorType
 from uma_assistant.domain.models import (
     AlarmSkillPreset,
@@ -26,6 +29,7 @@ from uma_assistant.ui.card_grid import (
     PagedThumbnailService,
     TreeThumbnailLoader,
 )
+from uma_assistant.ui.scroll_utils import CoalescedCanvasScroll
 from uma_assistant.ui.theme import COLORS
 
 if TYPE_CHECKING:
@@ -37,6 +41,14 @@ SKILL_KIND_LABELS = {
     "从白色技能进阶": "upgrade",
 }
 SKILL_KIND_NAMES = {value: label for label, value in SKILL_KIND_LABELS.items()}
+SKILL_PRIORITY_LABELS = (
+    (1, "第一级（最高）"),
+    (2, "第二级"),
+    (3, "第三级"),
+    (4, "第四级（最低）"),
+)
+SKILL_PRIORITY_BY_LABEL = {label: level for level, label in SKILL_PRIORITY_LABELS}
+SKILL_PRIORITY_LABEL_BY_LEVEL = {level: label for level, label in SKILL_PRIORITY_LABELS}
 FACTOR_TYPE_LABELS = {
     "蓝色因子": FactorType.BLUE.value,
     "粉色因子": FactorType.PINK.value,
@@ -44,12 +56,113 @@ FACTOR_TYPE_LABELS = {
 }
 
 
+def _normalize_skill_priority(value: object) -> int:
+    try:
+        level = int(value or 1)
+    except (TypeError, ValueError):
+        level = 1
+    return max(1, min(4, level))
+
+
+def _skill_priority_label(value: object) -> str:
+    return SKILL_PRIORITY_LABEL_BY_LEVEL[_normalize_skill_priority(value)]
+
+
+def _normalized_skill_rules(
+    rules: list[SkillPresetRule],
+    *,
+    ending: bool = False,
+) -> list[SkillPresetRule]:
+    """Normalize four priority groups while keeping same-level skills unordered."""
+
+    normalized = list(rules)
+    for rule in normalized:
+        rule.priority = _normalize_skill_priority(rule.priority)
+        if ending:
+            # The ending planner uses stage_level as the priority group boundary.
+            rule.stage_level = rule.priority
+    normalized.sort(key=lambda rule: (rule.priority, str(rule.skill_id or "")))
+    return normalized
+
+
 def _center_dialog(window: tk.Toplevel, parent: tk.Misc, width: int, height: int) -> None:
     window.update_idletasks()
+    screen_width = max(1, int(window.winfo_screenwidth()))
+    screen_height = max(1, int(window.winfo_screenheight()))
+    width = min(max(320, int(width)), max(320, screen_width - 32))
+    height = min(max(240, int(height)), max(240, screen_height - 96))
+    min_width, min_height = window.minsize()
+    window.minsize(min(int(min_width), width), min(int(min_height), height))
     owner = parent.winfo_toplevel()
     x = owner.winfo_rootx() + max(0, (owner.winfo_width() - width) // 2)
     y = owner.winfo_rooty() + max(0, (owner.winfo_height() - height) // 2)
+    max_x = max(8, screen_width - width - 16)
+    max_y = max(24, screen_height - height - 72)
+    x = min(max(8, x), max_x)
+    y = min(max(24, y), max_y)
     window.geometry(f"{width}x{height}+{x}+{y}")
+
+
+class _ScrollableDialogBody(tk.Frame):
+    """Vertically scrollable dialog content that never pushes footer actions out."""
+
+    def __init__(self, parent: tk.Misc, *, background: str) -> None:
+        super().__init__(parent, bg=background)
+        self.grid_rowconfigure(0, weight=1)
+        self.grid_columnconfigure(0, weight=1)
+        self.canvas = tk.Canvas(
+            self,
+            bg=background,
+            highlightthickness=0,
+            width=1,
+            height=1,
+            yscrollincrement=24,
+        )
+        self.scrollbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.canvas.grid(row=0, column=0, sticky="nsew")
+        self.scrollbar.grid(row=0, column=1, sticky="ns")
+        self.content = tk.Frame(self.canvas, bg=background)
+        self._window = self.canvas.create_window((0, 0), window=self.content, anchor="nw")
+        self.canvas.configure(yscrollcommand=self.scrollbar.set)
+        self.content.bind("<Configure>", self._sync_scroll_region, add="+")
+        self.canvas.bind("<Configure>", self._sync_canvas_width, add="+")
+
+    def _sync_canvas_width(self, event) -> None:
+        self.canvas.itemconfigure(self._window, width=max(1, int(event.width)))
+        self._sync_scrollbar()
+
+    def _sync_scroll_region(self, _event=None) -> None:
+        bbox = self.canvas.bbox("all")
+        self.canvas.configure(scrollregion=bbox or (0, 0, 1, 1))
+        self._sync_scrollbar()
+
+    def _sync_scrollbar(self) -> None:
+        try:
+            content_height = self.content.winfo_reqheight()
+            viewport_height = self.canvas.winfo_height()
+            if content_height > viewport_height + 1:
+                self.scrollbar.grid()
+            else:
+                self.scrollbar.grid_remove()
+                self.canvas.yview_moveto(0.0)
+        except tk.TclError:
+            return
+
+    def bind_mousewheel(self) -> None:
+        self._bind_mousewheel_tree(self.content)
+
+    def _bind_mousewheel_tree(self, widget: tk.Misc) -> None:
+        if not isinstance(widget, ttk.Treeview):
+            widget.bind("<MouseWheel>", self._on_mousewheel, add="+")
+        for child in widget.winfo_children():
+            self._bind_mousewheel_tree(child)
+
+    def _on_mousewheel(self, event) -> str:
+        delta = int(getattr(event, "delta", 0) or 0)
+        if delta:
+            self.canvas.yview_scroll(-1 if delta > 0 else 1, "units")
+            return "break"
+        return ""
 
 
 def _catalog_asset_maps(service: "AppService", preset_kind: str):
@@ -78,6 +191,7 @@ class _SkillCardCell:
         self.slot_index = slot_index
         self.candidate: PresetCatalogCandidate | None = None
         self._photo: tk.PhotoImage | None = None
+        self._disabled = False
         self._price_base = "—Pt"
         background = "#F0EDF8"
         self.frame = tk.Canvas(
@@ -139,55 +253,78 @@ class _SkillCardCell:
         self.frame.coords(self.price_item, max(220, int(event.width) - 10), 9)
 
     def _clicked(self, _event=None) -> None:
-        if self.candidate is not None:
+        if self.candidate is not None and not self._disabled:
             self.owner._toggle_selection(self.candidate.internal_id)
 
-    def update(self, candidate: PresetCatalogCandidate, selected: bool) -> None:
+    def update(
+        self,
+        candidate: PresetCatalogCandidate,
+        selected: bool,
+        *,
+        disabled: bool = False,
+    ) -> None:
         self.candidate = candidate
         self._photo = None
-        background, border = self.owner._skill_card_colors(candidate)
+        self._disabled = bool(disabled)
+        if self._disabled:
+            background, border = "#E9E6E3", "#C8C2BD"
+            name_color = "#8E8884"
+            detail_color = "#9A9490"
+            accent_color = "#AAA39E"
+            placeholder_text = "已"
+            cursor = "arrow"
+        else:
+            background, border = self.owner._skill_card_colors(candidate)
+            name_color = COLORS["text"]
+            detail_color = COLORS["text"]
+            accent_color = COLORS["accent_dark"]
+            placeholder_text = "技"
+            cursor = "hand2"
         self.frame.configure(
             bg=background,
             highlightbackground=COLORS["accent"] if selected else border,
             highlightthickness=3 if selected else 2,
+            cursor=cursor,
         )
         self.frame.itemconfigure(self.image_item, state="hidden")
         self.frame.itemconfigure(
             self.placeholder_item,
             state="normal",
-            text="技",
-            fill=COLORS["accent_dark"],
+            text=placeholder_text,
+            fill=accent_color,
         )
         display_name = candidate.display_name
         if len(display_name) > 24:
             display_name = display_name[:23] + "…"
-        self.frame.itemconfigure(self.name_item, text=display_name, fill=COLORS["text"])
+        self.frame.itemconfigure(self.name_item, text=display_name, fill=name_color)
         point_value = (candidate.metadata or {}).get("need_skill_point")
         self._price_base = f"{int(point_value)}Pt" if point_value is not None else "—Pt"
         self.frame.itemconfigure(
             self.price_item,
-            text=f"{self._price_base}  ✓" if selected else self._price_base,
-            fill="#5B4B45",
+            text="已添加" if self._disabled else (f"{self._price_base}  ✓" if selected else self._price_base),
+            fill=detail_color if self._disabled else "#5B4B45",
         )
         effect, restrictions = self.owner._skill_effect_and_restrictions(candidate.metadata)
         self.frame.itemconfigure(
             self.effect_item,
             text=self._fixed_lines(f"效果：{effect}", width=31, max_lines=3),
-            fill=COLORS["text"],
+            fill=detail_color,
         )
         self.frame.itemconfigure(
             self.restriction_item,
             text=self._fixed_lines(restrictions, width=31, max_lines=2),
-            fill=COLORS["accent_dark"],
+            fill=accent_color,
         )
 
     def set_image(self, photo: tk.PhotoImage) -> None:
         self._photo = photo
+        if self._disabled:
+            return
         self.frame.itemconfigure(self.image_item, image=photo, state="normal")
         self.frame.itemconfigure(self.placeholder_item, state="hidden")
 
     def set_selected(self, selected: bool) -> None:
-        if self.candidate is None:
+        if self.candidate is None or self._disabled:
             return
         _background, border = self.owner._skill_card_colors(self.candidate)
         self.frame.configure(
@@ -202,6 +339,7 @@ class _SkillCardCell:
     def clear(self) -> None:
         self.candidate = None
         self._photo = None
+        self._disabled = False
 
 
 class PresetCatalogPickerDialog(tk.Toplevel):
@@ -217,14 +355,34 @@ class PresetCatalogPickerDialog(tk.Toplevel):
         title: str,
         *,
         multiple: bool = True,
+        scenario_id: str = "",
+        learnable_scope: dict | None = None,
+        existing_skill_ids: Iterable[str] | None = None,
     ) -> None:
         super().__init__(parent)
         self.service = service
         self.preset_kind = preset_kind
+        self.existing_skill_ids = frozenset(
+            str(skill_id or "").strip()
+            for skill_id in (existing_skill_ids or ())
+            if str(skill_id or "").strip()
+        )
         self._show_images = preset_kind in {"alarm_skill", "ending_skill"}
         self.multiple = bool(multiple)
+        self.scenario_id = str(scenario_id or "").strip()
+        self.learnable_scope = (
+            dict(learnable_scope)
+            if learnable_scope is not None and self._show_images
+            else None
+        )
         self.result: list[PresetCatalogCandidate] = []
-        self._all_candidates = service.preset_catalog.list_candidates(preset_kind)
+        self.only_learnable_var = tk.BooleanVar(value=self.learnable_scope is not None)
+        self.character_owned_source_var = tk.BooleanVar(value=True)
+        self.character_event_source_var = tk.BooleanVar(value=True)
+        self.support_source_var = tk.BooleanVar(value=True)
+        self.white_factor_source_var = tk.BooleanVar(value=True)
+        self.scenario_source_var = tk.BooleanVar(value=True)
+        self._all_candidates = self._fetch_candidates()
         self._filtered: list[PresetCatalogCandidate] = []
         self._selected_ids: set[str] = set()
         self._page = 0
@@ -266,18 +424,12 @@ class PresetCatalogPickerDialog(tk.Toplevel):
         self.count_label.pack(side="right", padx=(8, 0))
         self.search_var.trace_add("write", lambda *_args: self._schedule_populate())
 
-        body = tk.Frame(self, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
-        body.pack(fill="both", expand=True, padx=16)
-        self.tree: ttk.Treeview | None = None
-        self._canvas: tk.Canvas | None = None
-        self._cards_frame: tk.Frame | None = None
         if self._show_images:
-            self._build_card_view(body)
-        else:
-            self._build_tree_view(body)
+            self._build_scope_filters()
 
         actions = tk.Frame(self, bg=COLORS["background"])
-        actions.pack(fill="x", padx=16, pady=12)
+        self.actions_frame = actions
+        actions.pack(side="bottom", fill="x", padx=16, pady=12)
         if self._show_images:
             self._prev_button = ttk.Button(actions, text="上一页", command=lambda: self._change_page(-1))
             self._prev_button.pack(side="left")
@@ -288,10 +440,112 @@ class PresetCatalogPickerDialog(tk.Toplevel):
         self._confirm_button = ttk.Button(actions, text="添加所选", style="Accent.TButton", command=self._confirm)
         self._confirm_button.pack(side="right")
         ttk.Button(actions, text="取消", command=self._cancel).pack(side="right", padx=8)
+
+        body = tk.Frame(self, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
+        body.pack(fill="both", expand=True, padx=16)
+        self.tree: ttk.Treeview | None = None
+        self._canvas: tk.Canvas | None = None
+        self._cards_frame: tk.Frame | None = None
+        self._canvas_scroll: CoalescedCanvasScroll | None = None
+        if self._show_images:
+            self._build_card_view(body)
+        else:
+            self._build_tree_view(body)
+
         self._populate()
         _center_dialog(self, parent, 940, 700)
         entry.focus_set()
         self.grab_set()
+
+    def _build_scope_filters(self) -> None:
+        bar = tk.Frame(
+            self,
+            bg=COLORS["surface"],
+            highlightbackground=COLORS["border"],
+            highlightthickness=1,
+        )
+        bar.pack(fill="x", padx=16, pady=(0, 8))
+        scope = self.learnable_scope
+        if self.existing_skill_ids:
+            ttk.Label(
+                bar,
+                text="当前方案已添加的技能以灰色显示，不能再次选择。",
+                style="CardMuted.TLabel",
+            ).pack(anchor="w", padx=10, pady=(6, 0))
+        if scope is None:
+            ttk.Label(
+                bar,
+                text="尚未扫描当前配置：当前显示全部技能。扫描后可参考育成马娘、支援卡、继承白色因子与剧本事件筛选。",
+                style="CardMuted.TLabel",
+            ).pack(side="left", padx=10, pady=8)
+            return
+        support_count = len(scope.get("support_card_ids") or [])
+        factor_count = len(scope.get("white_factor_ids") or [])
+        character_label = str(scope.get("character_name") or "未选择").strip()
+        scenario_id = str(scope.get("scenario_id") or self.scenario_id or "").strip()
+        scenario_label = SCENARIO_LABELS.get(scenario_id, scenario_id or "未选择")
+        summary = tk.Frame(bar, bg=COLORS["surface"])
+        summary.pack(fill="x", padx=10, pady=(6, 2))
+        ttk.Label(
+            summary,
+            text=(
+                f"当前配置参考：马娘 {character_label} · 支援卡 {support_count} 张 · "
+                f"白色通用因子 {factor_count} 个 · 剧本事件 {scenario_label}"
+            ),
+            style="Card.TLabel",
+        ).pack(side="left")
+        ttk.Checkbutton(
+            summary,
+            text="仅显示当前配置可学技能",
+            variable=self.only_learnable_var,
+            command=self._reload_candidates,
+        ).pack(side="right")
+        sources = tk.Frame(bar, bg=COLORS["surface"])
+        sources.pack(fill="x", padx=10, pady=(0, 6))
+        ttk.Label(sources, text="参考来源", style="CardMuted.TLabel").pack(side="left", padx=(0, 10))
+        for label, variable in (
+            ("育成马娘自带", self.character_owned_source_var),
+            ("育成马娘事件", self.character_event_source_var),
+            (f"支援卡携带（{support_count}）", self.support_source_var),
+            (f"继承白色因子（{factor_count}）", self.white_factor_source_var),
+            (f"剧本事件（{scenario_label}）", self.scenario_source_var),
+        ):
+            ttk.Checkbutton(
+                sources,
+                text=label,
+                variable=variable,
+                command=self._reload_candidates,
+            ).pack(side="left", padx=(0, 12))
+
+    def _fetch_candidates(self) -> list[PresetCatalogCandidate]:
+        if self.learnable_scope is None or not self.only_learnable_var.get():
+            return self.service.preset_catalog.list_candidates(self.preset_kind)
+        selected_sources: list[str] = []
+        if self.character_owned_source_var.get():
+            selected_sources.append("character_owned")
+        if self.character_event_source_var.get():
+            selected_sources.append("character_event")
+        if self.support_source_var.get():
+            selected_sources.append("support_card")
+        if self.white_factor_source_var.get():
+            selected_sources.append("white_factor")
+        if self.scenario_source_var.get():
+            selected_sources.append("scenario_event")
+        scope = dict(self.learnable_scope)
+        scope["sources"] = selected_sources
+        if self.scenario_id:
+            scope["scenario_id"] = self.scenario_id
+        return self.service.preset_catalog.list_candidates(
+            self.preset_kind,
+            filters={"learnable_scope": scope},
+        )
+
+    def _reload_candidates(self) -> None:
+        self._all_candidates = self._fetch_candidates()
+        available_ids = {candidate.internal_id for candidate in self._all_candidates}
+        self._selected_ids.intersection_update(available_ids)
+        self._page = 0
+        self._populate()
 
     def _build_tree_view(self, body: tk.Frame) -> None:
         self.tree = ttk.Treeview(
@@ -314,7 +568,8 @@ class PresetCatalogPickerDialog(tk.Toplevel):
 
     def _build_card_view(self, body: tk.Frame) -> None:
         self._canvas = tk.Canvas(body, bg=COLORS["surface"], highlightthickness=0)
-        scrollbar = ttk.Scrollbar(body, orient="vertical", command=self._canvas.yview)
+        self._canvas_scroll = CoalescedCanvasScroll(self, self._canvas)
+        scrollbar = ttk.Scrollbar(body, orient="vertical", command=self._canvas_scroll.yview)
         self._canvas.configure(yscrollcommand=scrollbar.set)
         scrollbar.pack(side="right", fill="y")
         self._canvas.pack(side="left", fill="both", expand=True)
@@ -367,11 +622,10 @@ class PresetCatalogPickerDialog(tk.Toplevel):
         self._filter_job = None
         self._populate()
 
-    def _on_mousewheel(self, event) -> None:
-        if self._canvas is None:
-            return
-        steps = -1 if event.delta > 0 else 1
-        self._canvas.yview_scroll(steps * 3, "units")
+    def _on_mousewheel(self, event) -> str:
+        if self._canvas is None or self._canvas_scroll is None:
+            return "break"
+        return self._canvas_scroll.mousewheel(event)
 
     @staticmethod
     def _skill_effect_and_restrictions(metadata: dict | None) -> tuple[str, str]:
@@ -449,8 +703,9 @@ class PresetCatalogPickerDialog(tk.Toplevel):
         candidate: PresetCatalogCandidate,
         _slot: int,
     ) -> None:
-        selected = candidate.internal_id in self._selected_ids
-        cell.update(candidate, selected)
+        disabled = candidate.internal_id in self.existing_skill_ids
+        selected = candidate.internal_id in self._selected_ids and not disabled
+        cell.update(candidate, selected, disabled=disabled)
         if _slot < len(self._page_thumbnail_items) and self._thumbnails is not None:
             photo = self._thumbnails.cached_photo(self._page_thumbnail_items[_slot])
             if photo is not None:
@@ -465,6 +720,8 @@ class PresetCatalogPickerDialog(tk.Toplevel):
         cell.set_image(photo)
 
     def _toggle_selection(self, candidate_id: str) -> None:
+        if candidate_id in self.existing_skill_ids:
+            return
         if candidate_id in self._selected_ids:
             self._selected_ids.remove(candidate_id)
         elif self.multiple:
@@ -627,6 +884,9 @@ class PresetCatalogPickerDialog(tk.Toplevel):
         if self._thumbnails is not None:
             self._thumbnails.destroy()
             self._thumbnails = None
+        if self._canvas_scroll is not None:
+            self._canvas_scroll.destroy()
+            self._canvas_scroll = None
         super().destroy()
 
 
@@ -659,21 +919,19 @@ class SkillRuleEditDialog(tk.Toplevel):
         ).grid(row=1, column=0, columnspan=2, sticky="w", padx=14, pady=(0, 10))
 
         row = 2
-        self.priority_var = tk.StringVar(value=str(max(1, int(rule.priority or 1))))
-        ttk.Label(body, text="优先级", style="Card.TLabel").grid(row=row, column=0, sticky="w", padx=14, pady=6)
-        tk.Spinbox(body, from_=1, to=999, textvariable=self.priority_var, width=10, relief="flat", bg="white").grid(
-            row=row, column=1, sticky="w", pady=6
+        self.priority_var = tk.StringVar(value=_skill_priority_label(rule.priority))
+        ttk.Label(body, text="优先级别（1 最高）", style="Card.TLabel").grid(
+            row=row, column=0, sticky="w", padx=14, pady=6
         )
+        ttk.Combobox(
+            body,
+            textvariable=self.priority_var,
+            values=[label for _level, label in SKILL_PRIORITY_LABELS],
+            state="readonly",
+            width=18,
+        ).grid(row=row, column=1, sticky="w", pady=6)
         row += 1
         if ending:
-            stage_labels = {f"第 {level} 阶段": level for level in range(1, 5)}
-            self._stage_labels = stage_labels
-            self.stage_var = tk.StringVar(value=f"第 {max(1, min(4, int(rule.stage_level or 1)))} 阶段")
-            ttk.Label(body, text="结局阶段", style="Card.TLabel").grid(row=row, column=0, sticky="w", padx=14, pady=6)
-            ttk.Combobox(body, textvariable=self.stage_var, values=list(stage_labels), state="readonly", width=16).grid(
-                row=row, column=1, sticky="w", pady=6
-            )
-            row += 1
             self.kind_var = tk.StringVar(value=SKILL_KIND_NAMES.get(rule.kind, "学习新技能"))
             ttk.Label(body, text="处理方式", style="Card.TLabel").grid(row=row, column=0, sticky="w", padx=14, pady=6)
             ttk.Combobox(body, textvariable=self.kind_var, values=list(SKILL_KIND_LABELS), state="readonly", width=16).grid(
@@ -690,8 +948,6 @@ class SkillRuleEditDialog(tk.Toplevel):
             )
             row += 1
         else:
-            self._stage_labels = {}
-            self.stage_var = None
             self.kind_var = None
             self.upgrade_from_var = None
             self.reserve_var = None
@@ -703,20 +959,19 @@ class SkillRuleEditDialog(tk.Toplevel):
         actions.pack(fill="x", padx=16, pady=(0, 14))
         ttk.Button(actions, text="确定", style="Accent.TButton", command=self._confirm).pack(side="right")
         ttk.Button(actions, text="取消", command=self._cancel).pack(side="right", padx=8)
-        _center_dialog(self, parent, 520, 360 if ending else 250)
+        _center_dialog(self, parent, 520, 330 if ending else 230)
         self.grab_set()
 
     def _confirm(self) -> None:
-        try:
-            priority = max(1, int(self.priority_var.get() or "1"))
-        except ValueError:
-            messagebox.showerror("优先级无效", "优先级必须是正整数。", parent=self)
+        priority = SKILL_PRIORITY_BY_LABEL.get(self.priority_var.get())
+        if priority not in range(1, 5):
+            messagebox.showerror("优先级别无效", "优先级别必须在第一级至第四级之间。", parent=self)
             return
         rule = copy.deepcopy(self.rule)
         rule.priority = priority
+        rule.stage_level = priority
         rule.enabled = bool(self.enabled_var.get())
         if self.ending:
-            rule.stage_level = self._stage_labels.get(self.stage_var.get(), 1) if self.stage_var else 1
             rule.kind = SKILL_KIND_LABELS.get(self.kind_var.get(), "purchase") if self.kind_var else "purchase"
             rule.upgrade_from_id = str(self.upgrade_from_var.get() or "").strip() if self.upgrade_from_var else ""
             rule.reserve_first = bool(self.reserve_var.get()) if self.reserve_var else False
@@ -732,13 +987,24 @@ class SkillRuleEditDialog(tk.Toplevel):
 
 
 class AlarmSkillPresetDialog(tk.Toplevel):
-    POLICY_LABELS = {"没有可学习技能时暂停": "pause", "没有可学习技能时继续重试": "continue_retry"}
+    POLICY_LABELS = {"没有可学习技能时跳过并继续重赛": "continue_retry"}
 
-    def __init__(self, parent, service: "AppService", account_id: str, on_changed=None) -> None:
+    def __init__(
+        self,
+        parent,
+        service: "AppService",
+        account_id: str,
+        on_changed=None,
+        *,
+        scenario_id: str = "",
+        learnable_scope: dict | None = None,
+    ) -> None:
         super().__init__(parent)
         self.service = service
         self.account_id = account_id
         self.on_changed = on_changed
+        self.scenario_id = str(scenario_id or "").strip()
+        self.learnable_scope = dict(learnable_scope) if learnable_scope is not None else None
         self._preset_map: dict[str, str] = {}
         self._loaded_id: str | None = None
         self._rules: list[SkillPresetRule] = []
@@ -752,7 +1018,7 @@ class AlarmSkillPresetDialog(tk.Toplevel):
         tk.Label(self, text="闹钟技能方案", bg=COLORS["background"], fg=COLORS["text"], font=("Microsoft YaHei UI", 15, "bold")).pack(anchor="w", padx=20, pady=(16, 2))
         tk.Label(
             self,
-            text="比赛失败后按提示等级 Lv5、Lv4 与方案顺序学习技能；候选数据通过预留接口读取。",
+            text="比赛失败后按第一级至第四级优先度选择技能，同级内优先提示等级 Lv5、Lv4；同一级内的技能不分先后。",
             bg=COLORS["background"],
             fg=COLORS["muted"],
             font=("Microsoft YaHei UI", 9),
@@ -767,8 +1033,15 @@ class AlarmSkillPresetDialog(tk.Toplevel):
         ttk.Button(bar, text="新建", style="Compact.TButton", command=self._new_preset).pack(side="left", padx=(8, 2))
         ttk.Button(bar, text="删除", style="Compact.Danger.TButton", command=self._delete_selected).pack(side="left", padx=2)
 
-        detail = tk.Frame(self, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
-        detail.pack(fill="both", expand=True, padx=20)
+        self.detail_scroll = _ScrollableDialogBody(self, background=COLORS["background"])
+        self.detail_scroll.pack(fill="both", expand=True, padx=20)
+        detail = tk.Frame(
+            self.detail_scroll.content,
+            bg=COLORS["surface"],
+            highlightbackground=COLORS["border"],
+            highlightthickness=1,
+        )
+        detail.pack(fill="x")
         identity = tk.Frame(detail, bg=COLORS["surface"])
         identity.pack(fill="x", padx=12, pady=(12, 8))
         ttk.Label(identity, text="方案名称", style="Card.TLabel").pack(side="left")
@@ -780,27 +1053,45 @@ class AlarmSkillPresetDialog(tk.Toplevel):
         self.policy_var = tk.StringVar(value="没有可学习技能时暂停")
         ttk.Combobox(identity, textvariable=self.policy_var, values=list(self.POLICY_LABELS), state="readonly", width=26).pack(side="left")
 
+        priority_bar = tk.Frame(detail, bg=COLORS["surface"])
+        priority_bar.pack(fill="x", padx=12, pady=(0, 5))
+        ttk.Label(priority_bar, text="新技能加入级别", style="Card.TLabel").pack(side="left")
+        self.add_priority_var = tk.StringVar(value=SKILL_PRIORITY_LABELS[0][1])
+        ttk.Combobox(
+            priority_bar,
+            textvariable=self.add_priority_var,
+            values=[label for _level, label in SKILL_PRIORITY_LABELS],
+            state="readonly",
+            width=16,
+        ).pack(side="left", padx=(6, 12))
+        ttk.Label(
+            priority_bar,
+            text="1 级最高、4 级最低；同一级内技能不分先后",
+            style="CardMuted.TLabel",
+        ).pack(side="left")
+
         toolbar = tk.Frame(detail, bg=COLORS["surface"])
         toolbar.pack(fill="x", padx=12, pady=(0, 5))
         ttk.Button(toolbar, text="从技能库添加", style="Compact.Accent.TButton", command=self._add_from_catalog).pack(side="left")
         ttk.Button(toolbar, text="手动添加 ID", style="Compact.TButton", command=self._manual_add).pack(side="left", padx=(6, 0))
         ttk.Button(toolbar, text="编辑", style="Compact.TButton", command=self._edit_selected).pack(side="left", padx=(6, 0))
         ttk.Button(toolbar, text="移除", style="Compact.Danger.TButton", command=self._remove_selected).pack(side="left", padx=(6, 0))
-        ttk.Button(toolbar, text="上移", style="Compact.TButton", command=lambda: self._move_selected(-1)).pack(side="left", padx=(6, 0))
-        ttk.Button(toolbar, text="下移", style="Compact.TButton", command=lambda: self._move_selected(1)).pack(side="left", padx=(6, 0))
+        ttk.Button(toolbar, text="提高一级", style="Compact.TButton", command=lambda: self._change_selected_priority(-1)).pack(side="left", padx=(6, 0))
+        ttk.Button(toolbar, text="降低一级", style="Compact.TButton", command=lambda: self._change_selected_priority(1)).pack(side="left", padx=(6, 0))
         self.rules_tree = ttk.Treeview(
             detail,
-            columns=("priority", "name", "state"),
+            columns=("level", "name", "state"),
             show=("tree", "headings"),
             height=10,
             selectmode="browse",
         )
         self.rules_tree.heading("#0", text="技能图像")
         self.rules_tree.column("#0", width=52, minwidth=48, stretch=False, anchor="center")
-        for key, label, width in (("priority", "顺序", 55), ("name", "技能名称", 380), ("state", "状态", 70)):
+        for key, label, width in (("level", "优先级别", 125), ("name", "技能名称", 330), ("state", "状态", 70)):
             self.rules_tree.heading(key, text=label)
-            self.rules_tree.column(key, width=width, anchor="center" if key in {"priority", "state"} else "w")
+            self.rules_tree.column(key, width=width, anchor="center" if key in {"level", "state"} else "w")
         self.rules_tree.pack(fill="both", expand=True, padx=12, pady=(0, 8))
+        self.rules_tree.bind("<<TreeviewSelect>>", self._on_rule_selected)
         self._rule_loader = TreeThumbnailLoader(
             self.rules_tree,
             service.paths.cache_dir,
@@ -809,13 +1100,16 @@ class AlarmSkillPresetDialog(tk.Toplevel):
         )
         ttk.Label(
             detail,
-            text="当前先保存技能顺序与策略；SkillCatalog 的复杂筛选规则将在后续需求明确后接入同一数据接口。",
+            text="方案保存四级优先度与无可学技能策略；同一优先级别组中的技能没有先后顺序。",
             style="CardMuted.TLabel",
         ).pack(anchor="w", padx=12, pady=(0, 8))
 
+        self.detail_scroll.bind_mousewheel()
         actions = tk.Frame(self, bg=COLORS["background"])
+        self.actions_frame = actions
         actions.pack(fill="x", padx=20, pady=12)
-        ttk.Button(actions, text="保存方案", style="Accent.TButton", command=self._save).pack(side="left")
+        self.save_button = ttk.Button(actions, text="保存方案", style="Accent.TButton", command=self._save)
+        self.save_button.pack(side="left")
         self.status_label = ttk.Label(actions, text="", style="Muted.TLabel")
         self.status_label.pack(side="left", padx=10)
         ttk.Button(actions, text="关闭", command=self._close).pack(side="right")
@@ -848,16 +1142,18 @@ class AlarmSkillPresetDialog(tk.Toplevel):
         self._loaded_id = preset.preset_id
         self.name_var.set(preset.name)
         self.enabled_var.set(bool(preset.enabled))
-        self.policy_var.set(next((label for label, value in self.POLICY_LABELS.items() if value == preset.no_match_policy), "没有可学习技能时暂停"))
-        self._rules = copy.deepcopy(preset.rules)
+        self.policy_var.set(next((label for label, value in self.POLICY_LABELS.items() if value == preset.no_match_policy), "没有可学习技能时跳过并继续重赛"))
+        self._rules = _normalized_skill_rules(copy.deepcopy(preset.rules))
+        self.add_priority_var.set(SKILL_PRIORITY_LABELS[0][1])
         self._refresh_tree()
 
     def _new_preset(self) -> None:
         self._loaded_id = None
         self.name_var.set("闹钟技能方案")
         self.enabled_var.set(False)
-        self.policy_var.set("没有可学习技能时暂停")
+        self.policy_var.set("没有可学习技能时跳过并继续重赛")
         self._rules = []
+        self.add_priority_var.set(SKILL_PRIORITY_LABELS[0][1])
         self._refresh_tree()
         self.status_label.configure(text="正在新建方案")
 
@@ -873,7 +1169,7 @@ class AlarmSkillPresetDialog(tk.Toplevel):
                 "end",
                 iid=str(index),
                 text="",
-                values=(index + 1, rule.display_name_snapshot or rule.skill_id, "启用" if rule.enabled else "停用"),
+                values=(_skill_priority_label(rule.priority), rule.display_name_snapshot or rule.skill_id, "启用" if rule.enabled else "停用"),
             )
         self._rule_loader.set_items(
             [
@@ -889,6 +1185,7 @@ class AlarmSkillPresetDialog(tk.Toplevel):
 
     def _add_candidates(self, candidates: list[PresetCatalogCandidate]) -> None:
         existing = {rule.skill_id for rule in self._rules}
+        priority = SKILL_PRIORITY_BY_LABEL.get(self.add_priority_var.get(), 1)
         for candidate in candidates:
             if candidate.internal_id in existing:
                 continue
@@ -896,15 +1193,24 @@ class AlarmSkillPresetDialog(tk.Toplevel):
                 SkillPresetRule(
                     skill_id=candidate.internal_id,
                     display_name_snapshot=candidate.display_name,
-                    priority=len(self._rules) + 1,
+                    priority=priority,
                     metadata={"source_category": candidate.category},
                 )
             )
             existing.add(candidate.internal_id)
+        self._rules = _normalized_skill_rules(self._rules)
         self._refresh_tree()
 
     def _add_from_catalog(self) -> None:
-        dialog = PresetCatalogPickerDialog(self, self.service, "alarm_skill", "从技能库添加闹钟技能")
+        dialog = PresetCatalogPickerDialog(
+            self,
+            self.service,
+            "alarm_skill",
+            "从技能库添加闹钟技能",
+            scenario_id=self.scenario_id,
+            learnable_scope=self.learnable_scope,
+            existing_skill_ids=(rule.skill_id for rule in self._rules),
+        )
         self.wait_window(dialog)
         self._add_candidates(dialog.result)
 
@@ -929,6 +1235,7 @@ class AlarmSkillPresetDialog(tk.Toplevel):
         self.wait_window(dialog)
         if dialog.result is not None:
             self._rules[index] = dialog.result
+            self._rules = _normalized_skill_rules(self._rules)
             self._refresh_tree()
 
     def _remove_selected(self) -> None:
@@ -937,21 +1244,31 @@ class AlarmSkillPresetDialog(tk.Toplevel):
             self._rules.pop(index)
             self._refresh_tree()
 
-    def _move_selected(self, delta: int) -> None:
+    def _on_rule_selected(self, _event=None) -> None:
+        index = self._selected_index()
+        if index is not None:
+            self.add_priority_var.set(_skill_priority_label(self._rules[index].priority))
+
+    def _change_selected_priority(self, delta: int) -> None:
         index = self._selected_index()
         if index is None:
             return
-        target = index + int(delta)
-        if target not in range(len(self._rules)):
+        rule = self._rules[index]
+        priority = _normalize_skill_priority(int(rule.priority or 1) + int(delta))
+        if priority == rule.priority:
             return
-        self._rules[index], self._rules[target] = self._rules[target], self._rules[index]
+        skill_id = rule.skill_id
+        rule.priority = priority
+        self._rules = _normalized_skill_rules(self._rules)
         self._refresh_tree()
-        self.rules_tree.selection_set(str(target))
+        target = next((i for i, item in enumerate(self._rules) if item.skill_id == skill_id), None)
+        if target is not None:
+            self.rules_tree.selection_set(str(target))
+            self.add_priority_var.set(_skill_priority_label(priority))
 
     def _save(self) -> None:
         preset_id = self._loaded_id or f"alarm_skill_{uuid.uuid4().hex[:12]}"
-        for index, rule in enumerate(self._rules, start=1):
-            rule.priority = index
+        self._rules = _normalized_skill_rules(self._rules)
         existing = self.service.alarm_skill_presets.get(preset_id) if self._loaded_id else None
         preset = AlarmSkillPreset(
             preset_id=preset_id,
@@ -960,7 +1277,7 @@ class AlarmSkillPresetDialog(tk.Toplevel):
             enabled=bool(self.enabled_var.get()),
             rules=copy.deepcopy(self._rules),
             preferred_hint_levels=list(existing.preferred_hint_levels) if existing else [5, 4],
-            no_match_policy=self.POLICY_LABELS.get(self.policy_var.get(), "pause"),
+            no_match_policy=self.POLICY_LABELS.get(self.policy_var.get(), "continue_retry"),
             metadata=dict(existing.metadata) if existing else {},
         )
         errors = self.service.validate_alarm_skill_preset(preset)
@@ -993,11 +1310,22 @@ class AlarmSkillPresetDialog(tk.Toplevel):
 
 
 class EndingSkillPresetDialog(tk.Toplevel):
-    def __init__(self, parent, service: "AppService", account_id: str, on_changed=None) -> None:
+    def __init__(
+        self,
+        parent,
+        service: "AppService",
+        account_id: str,
+        on_changed=None,
+        *,
+        scenario_id: str = "",
+        learnable_scope: dict | None = None,
+    ) -> None:
         super().__init__(parent)
         self.service = service
         self.account_id = account_id
         self.on_changed = on_changed
+        self.scenario_id = str(scenario_id or "").strip()
+        self.learnable_scope = dict(learnable_scope) if learnable_scope is not None else None
         self._preset_map: dict[str, str] = {}
         self._loaded_id: str | None = None
         self._rules: list[SkillPresetRule] = []
@@ -1011,7 +1339,7 @@ class EndingSkillPresetDialog(tk.Toplevel):
         tk.Label(self, text="结局技能方案", bg=COLORS["background"], fg=COLORS["text"], font=("Microsoft YaHei UI", 15, "bold")).pack(anchor="w", padx=20, pady=(16, 2))
         tk.Label(
             self,
-            text="按一级至四级处理学习与白色技能进阶，并为尚未购买的高优先级技能预留点数。",
+            text="按第一级至第四级优先度处理学习与白色技能进阶，并为尚未购买的高优先级技能预留点数；同一级内技能不分先后。",
             bg=COLORS["background"],
             fg=COLORS["muted"],
             font=("Microsoft YaHei UI", 9),
@@ -1026,8 +1354,15 @@ class EndingSkillPresetDialog(tk.Toplevel):
         ttk.Button(bar, text="新建", style="Compact.TButton", command=self._new_preset).pack(side="left", padx=(8, 2))
         ttk.Button(bar, text="删除", style="Compact.Danger.TButton", command=self._delete_selected).pack(side="left", padx=2)
 
-        detail = tk.Frame(self, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
-        detail.pack(fill="both", expand=True, padx=20)
+        self.detail_scroll = _ScrollableDialogBody(self, background=COLORS["background"])
+        self.detail_scroll.pack(fill="both", expand=True, padx=20)
+        detail = tk.Frame(
+            self.detail_scroll.content,
+            bg=COLORS["surface"],
+            highlightbackground=COLORS["border"],
+            highlightthickness=1,
+        )
+        detail.pack(fill="x")
         identity = tk.Frame(detail, bg=COLORS["surface"])
         identity.pack(fill="x", padx=12, pady=(12, 8))
         ttk.Label(identity, text="方案名称", style="Card.TLabel").pack(side="left")
@@ -1036,17 +1371,34 @@ class EndingSkillPresetDialog(tk.Toplevel):
         self.enabled_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(identity, text="启用此方案", variable=self.enabled_var).pack(side="left")
 
+        priority_bar = tk.Frame(detail, bg=COLORS["surface"])
+        priority_bar.pack(fill="x", padx=12, pady=(0, 5))
+        ttk.Label(priority_bar, text="新技能加入级别", style="Card.TLabel").pack(side="left")
+        self.add_priority_var = tk.StringVar(value=SKILL_PRIORITY_LABELS[0][1])
+        ttk.Combobox(
+            priority_bar,
+            textvariable=self.add_priority_var,
+            values=[label for _level, label in SKILL_PRIORITY_LABELS],
+            state="readonly",
+            width=16,
+        ).pack(side="left", padx=(6, 12))
+        ttk.Label(
+            priority_bar,
+            text="1 级最高、4 级最低；同一级内技能不分先后",
+            style="CardMuted.TLabel",
+        ).pack(side="left")
+
         toolbar = tk.Frame(detail, bg=COLORS["surface"])
         toolbar.pack(fill="x", padx=12, pady=(0, 5))
         ttk.Button(toolbar, text="从技能库添加", style="Compact.Accent.TButton", command=self._add_from_catalog).pack(side="left")
         ttk.Button(toolbar, text="手动添加 ID", style="Compact.TButton", command=self._manual_add).pack(side="left", padx=(6, 0))
         ttk.Button(toolbar, text="编辑规则", style="Compact.TButton", command=self._edit_selected).pack(side="left", padx=(6, 0))
         ttk.Button(toolbar, text="移除", style="Compact.Danger.TButton", command=self._remove_selected).pack(side="left", padx=(6, 0))
-        ttk.Button(toolbar, text="上移", style="Compact.TButton", command=lambda: self._move_selected(-1)).pack(side="left", padx=(6, 0))
-        ttk.Button(toolbar, text="下移", style="Compact.TButton", command=lambda: self._move_selected(1)).pack(side="left", padx=(6, 0))
+        ttk.Button(toolbar, text="提高一级", style="Compact.TButton", command=lambda: self._change_selected_priority(-1)).pack(side="left", padx=(6, 0))
+        ttk.Button(toolbar, text="降低一级", style="Compact.TButton", command=lambda: self._change_selected_priority(1)).pack(side="left", padx=(6, 0))
         self.rules_tree = ttk.Treeview(
             detail,
-            columns=("stage", "kind", "priority", "name", "upgrade", "reserve"),
+            columns=("level", "kind", "name", "upgrade", "reserve"),
             show=("tree", "headings"),
             height=10,
             selectmode="browse",
@@ -1054,17 +1406,17 @@ class EndingSkillPresetDialog(tk.Toplevel):
         self.rules_tree.heading("#0", text="技能图像")
         self.rules_tree.column("#0", width=52, minwidth=48, stretch=False, anchor="center")
         columns = (
-            ("stage", "阶段", 62),
-            ("kind", "处理", 110),
-            ("priority", "顺序", 52),
-            ("name", "技能名称", 270),
-            ("upgrade", "进阶来源", 170),
+            ("level", "优先级别", 125),
+            ("kind", "处理", 100),
+            ("name", "技能名称", 250),
+            ("upgrade", "进阶来源", 150),
             ("reserve", "预留", 52),
         )
         for key, label, width in columns:
             self.rules_tree.heading(key, text=label)
-            self.rules_tree.column(key, width=width, anchor="center" if key in {"stage", "priority", "reserve"} else "w")
+            self.rules_tree.column(key, width=width, anchor="center" if key in {"level", "reserve"} else "w")
         self.rules_tree.pack(fill="both", expand=True, padx=12, pady=(0, 8))
+        self.rules_tree.bind("<<TreeviewSelect>>", self._on_rule_selected)
         self._rule_loader = TreeThumbnailLoader(
             self.rules_tree,
             service.paths.cache_dir,
@@ -1073,13 +1425,16 @@ class EndingSkillPresetDialog(tk.Toplevel):
         )
         ttk.Label(
             detail,
-            text="技能价格、提示等级、獲得済和可购买状态在育成运行时重新读取；编辑器只保存方案与顺序。",
+            text="方案保存四级优先度、处理方式与预留标记；技能价格、提示等级和可购买状态在育成运行时读取。",
             style="CardMuted.TLabel",
         ).pack(anchor="w", padx=12, pady=(0, 8))
 
+        self.detail_scroll.bind_mousewheel()
         actions = tk.Frame(self, bg=COLORS["background"])
+        self.actions_frame = actions
         actions.pack(fill="x", padx=20, pady=12)
-        ttk.Button(actions, text="保存方案", style="Accent.TButton", command=self._save).pack(side="left")
+        self.save_button = ttk.Button(actions, text="保存方案", style="Accent.TButton", command=self._save)
+        self.save_button.pack(side="left")
         self.status_label = ttk.Label(actions, text="", style="Muted.TLabel")
         self.status_label.pack(side="left", padx=10)
         ttk.Button(actions, text="关闭", command=self._close).pack(side="right")
@@ -1112,7 +1467,8 @@ class EndingSkillPresetDialog(tk.Toplevel):
         self._loaded_id = preset.preset_id
         self.name_var.set(preset.name)
         self.enabled_var.set(bool(preset.enabled))
-        self._rules = copy.deepcopy(preset.rules)
+        self._rules = _normalized_skill_rules(copy.deepcopy(preset.rules), ending=True)
+        self.add_priority_var.set(SKILL_PRIORITY_LABELS[0][1])
         self._refresh_tree()
 
     def _new_preset(self) -> None:
@@ -1120,13 +1476,14 @@ class EndingSkillPresetDialog(tk.Toplevel):
         self.name_var.set("结局技能方案")
         self.enabled_var.set(False)
         self._rules = []
+        self.add_priority_var.set(SKILL_PRIORITY_LABELS[0][1])
         self._refresh_tree()
         self.status_label.configure(text="正在新建方案")
 
     def _refresh_tree(self) -> None:
         self.rules_tree.delete(*self.rules_tree.get_children())
         if not self._rules:
-            self.rules_tree.insert("", "end", iid="empty", text="", values=("—", "尚未添加技能", "—", "—", "—", "—"))
+            self.rules_tree.insert("", "end", iid="empty", text="", values=("—", "尚未添加技能", "—", "—", "—"))
             self._rule_loader.set_items([])
             return
         for index, rule in enumerate(self._rules):
@@ -1136,9 +1493,8 @@ class EndingSkillPresetDialog(tk.Toplevel):
                 iid=str(index),
                 text="",
                 values=(
-                    f"第 {rule.stage_level} 阶段",
+                    _skill_priority_label(rule.priority),
                     SKILL_KIND_NAMES.get(rule.kind, rule.kind),
-                    rule.priority,
                     rule.display_name_snapshot or "—",
                     self._skill_names.get(rule.upgrade_from_id, rule.upgrade_from_id or "—"),
                     "是" if rule.reserve_first else "否",
@@ -1158,6 +1514,7 @@ class EndingSkillPresetDialog(tk.Toplevel):
 
     def _add_candidates(self, candidates: list[PresetCatalogCandidate]) -> None:
         existing = {rule.skill_id for rule in self._rules}
+        priority = SKILL_PRIORITY_BY_LABEL.get(self.add_priority_var.get(), 1)
         for candidate in candidates:
             if candidate.internal_id in existing:
                 continue
@@ -1165,17 +1522,26 @@ class EndingSkillPresetDialog(tk.Toplevel):
                 SkillPresetRule(
                     skill_id=candidate.internal_id,
                     display_name_snapshot=candidate.display_name,
-                    priority=len(self._rules) + 1,
-                    stage_level=1,
+                    priority=priority,
+                    stage_level=priority,
                     kind="purchase",
                     metadata={"source_category": candidate.category},
                 )
             )
             existing.add(candidate.internal_id)
+        self._rules = _normalized_skill_rules(self._rules, ending=True)
         self._refresh_tree()
 
     def _add_from_catalog(self) -> None:
-        dialog = PresetCatalogPickerDialog(self, self.service, "ending_skill", "从技能库添加结局技能")
+        dialog = PresetCatalogPickerDialog(
+            self,
+            self.service,
+            "ending_skill",
+            "从技能库添加结局技能",
+            scenario_id=self.scenario_id,
+            learnable_scope=self.learnable_scope,
+            existing_skill_ids=(rule.skill_id for rule in self._rules),
+        )
         self.wait_window(dialog)
         self._add_candidates(dialog.result)
 
@@ -1200,6 +1566,7 @@ class EndingSkillPresetDialog(tk.Toplevel):
         self.wait_window(dialog)
         if dialog.result is not None:
             self._rules[index] = dialog.result
+            self._rules = _normalized_skill_rules(self._rules, ending=True)
             self._refresh_tree()
 
     def _remove_selected(self) -> None:
@@ -1208,21 +1575,32 @@ class EndingSkillPresetDialog(tk.Toplevel):
             self._rules.pop(index)
             self._refresh_tree()
 
-    def _move_selected(self, delta: int) -> None:
+    def _on_rule_selected(self, _event=None) -> None:
+        index = self._selected_index()
+        if index is not None:
+            self.add_priority_var.set(_skill_priority_label(self._rules[index].priority))
+
+    def _change_selected_priority(self, delta: int) -> None:
         index = self._selected_index()
         if index is None:
             return
-        target = index + int(delta)
-        if target not in range(len(self._rules)):
+        rule = self._rules[index]
+        priority = _normalize_skill_priority(int(rule.priority or 1) + int(delta))
+        if priority == rule.priority:
             return
-        self._rules[index], self._rules[target] = self._rules[target], self._rules[index]
+        skill_id = rule.skill_id
+        rule.priority = priority
+        rule.stage_level = priority
+        self._rules = _normalized_skill_rules(self._rules, ending=True)
         self._refresh_tree()
-        self.rules_tree.selection_set(str(target))
+        target = next((i for i, item in enumerate(self._rules) if item.skill_id == skill_id), None)
+        if target is not None:
+            self.rules_tree.selection_set(str(target))
+            self.add_priority_var.set(_skill_priority_label(priority))
 
     def _save(self) -> None:
         preset_id = self._loaded_id or f"ending_skill_{uuid.uuid4().hex[:12]}"
-        for index, rule in enumerate(self._rules, start=1):
-            rule.priority = index
+        self._rules = _normalized_skill_rules(self._rules, ending=True)
         existing = self.service.ending_skill_presets.get(preset_id) if self._loaded_id else None
         preset = EndingSkillPreset(
             preset_id=preset_id,
@@ -1376,7 +1754,7 @@ class StarRequirementEditDialog(tk.Toplevel):
 
 class InheritanceFactorPresetDialog(tk.Toplevel):
     COMPLETION_LABELS = {"最接近目标的一组": "closest", "必须完全满足目标": "exact"}
-    SPECIFIED_LABELS = {"不指定": "", "蓝色因子": "blue", "粉色因子": "pink"}
+    SPECIFIED_NONE_LABEL = "不指定"
 
     def __init__(self, parent, service: "AppService", account_id: str, on_changed=None) -> None:
         super().__init__(parent)
@@ -1387,16 +1765,24 @@ class InheritanceFactorPresetDialog(tk.Toplevel):
         self._loaded_id: str | None = None
         self._targets: list[InheritanceFactorTarget] = []
         self._star_requirements: list[InheritanceStarRequirement] = []
+        self._specified_choice_map: dict[str, tuple[str, str]] = {
+            self.SPECIFIED_NONE_LABEL: ("", "")
+        }
+        for option in SPECIFIED_FACTOR_OPTIONS:
+            self._specified_choice_map[option.display_label] = (
+                option.factor_id,
+                option.factor_type.value,
+            )
         self.title("继承因子预设")
         self.configure(bg=COLORS["background"])
         self.transient(parent.winfo_toplevel())
-        self.minsize(880, 650)
+        self.minsize(900, 690)
         self.protocol("WM_DELETE_WINDOW", self._close)
 
         tk.Label(self, text="继承因子预设", bg=COLORS["background"], fg=COLORS["text"], font=("Microsoft YaHei UI", 15, "bold")).pack(anchor="w", padx=20, pady=(14, 2))
         tk.Label(
             self,
-            text="维护白色因子优先级、最低数量／等级、粉绿蓝星级要求与可选指定因子；复杂过滤接口已预留。",
+            text="维护白色因子优先级、最低数量／等级、粉绿蓝星级要求与两顺位指定因子。",
             bg=COLORS["background"],
             fg=COLORS["muted"],
             font=("Microsoft YaHei UI", 9),
@@ -1411,8 +1797,15 @@ class InheritanceFactorPresetDialog(tk.Toplevel):
         ttk.Button(bar, text="新建", style="Compact.TButton", command=self._new_preset).pack(side="left", padx=(8, 2))
         ttk.Button(bar, text="删除", style="Compact.Danger.TButton", command=self._delete_selected).pack(side="left", padx=2)
 
-        detail = tk.Frame(self, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
-        detail.pack(fill="both", expand=True, padx=20)
+        self.detail_scroll = _ScrollableDialogBody(self, background=COLORS["background"])
+        self.detail_scroll.pack(fill="both", expand=True, padx=20)
+        detail = tk.Frame(
+            self.detail_scroll.content,
+            bg=COLORS["surface"],
+            highlightbackground=COLORS["border"],
+            highlightthickness=1,
+        )
+        detail.pack(fill="x")
         identity = tk.Frame(detail, bg=COLORS["surface"])
         identity.pack(fill="x", padx=12, pady=(10, 4))
         ttk.Label(identity, text="预设名称", style="Card.TLabel").pack(side="left")
@@ -1426,12 +1819,40 @@ class InheritanceFactorPresetDialog(tk.Toplevel):
 
         specified = tk.Frame(detail, bg=COLORS["surface"])
         specified.pack(fill="x", padx=12, pady=(2, 5))
-        ttk.Label(specified, text="指定因子", style="Card.TLabel").pack(side="left")
-        self.specified_type_var = tk.StringVar(value="不指定")
-        ttk.Combobox(specified, textvariable=self.specified_type_var, values=list(self.SPECIFIED_LABELS), state="readonly", width=14).pack(side="left", padx=(6, 10))
-        ttk.Label(specified, text="因子 ID", style="Card.TLabel").pack(side="left")
-        self.specified_id_var = tk.StringVar()
-        ttk.Entry(specified, textvariable=self.specified_id_var, width=32).pack(side="left", padx=(6, 0))
+        specified.grid_columnconfigure(1, weight=1)
+        ttk.Label(specified, text="第一顺位指定因子", style="Card.TLabel").grid(
+            row=0, column=0, sticky="w", padx=(0, 8), pady=3
+        )
+        self.specified_id_var = tk.StringVar(value=self.SPECIFIED_NONE_LABEL)
+        self.specified_combo = ttk.Combobox(
+            specified,
+            textvariable=self.specified_id_var,
+            values=list(self._specified_choice_map),
+            state="readonly",
+            width=30,
+        )
+        self.specified_combo.grid(row=0, column=1, sticky="w", pady=3)
+        ttk.Label(specified, text="第二顺位指定因子", style="Card.TLabel").grid(
+            row=1, column=0, sticky="w", padx=(0, 8), pady=3
+        )
+        self.specified_id_secondary_var = tk.StringVar(value=self.SPECIFIED_NONE_LABEL)
+        self.specified_secondary_combo = ttk.Combobox(
+            specified,
+            textvariable=self.specified_id_secondary_var,
+            values=list(self._specified_choice_map),
+            state="readonly",
+            width=30,
+        )
+        self.specified_secondary_combo.grid(row=1, column=1, sticky="w", pady=3)
+        tk.Label(
+            specified,
+            text="下拉菜单包含全部蓝色基础能力因子与粉色适性因子；第一顺位粉色因子的适应性未达到 A 时，结算选择会自动改用第二顺位。",
+            bg=COLORS["surface"],
+            fg=COLORS["muted"],
+            font=("Microsoft YaHei UI", 9),
+            wraplength=760,
+            justify="left",
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(2, 0))
 
         ttk.Label(detail, text="目标白色因子", style="Section.TLabel").pack(anchor="w", padx=12, pady=(6, 2))
         target_bar = tk.Frame(detail, bg=COLORS["surface"])
@@ -1460,14 +1881,17 @@ class InheritanceFactorPresetDialog(tk.Toplevel):
             self.star_tree.column(key, width=width, anchor="center" if key in {"type", "stars"} else "w")
         self.star_tree.pack(fill="x", padx=12, pady=(0, 7))
 
+        self.detail_scroll.bind_mousewheel()
         actions = tk.Frame(self, bg=COLORS["background"])
+        self.actions_frame = actions
         actions.pack(fill="x", padx=20, pady=10)
-        ttk.Button(actions, text="保存预设", style="Accent.TButton", command=self._save).pack(side="left")
+        self.save_button = ttk.Button(actions, text="保存预设", style="Accent.TButton", command=self._save)
+        self.save_button.pack(side="left")
         self.status_label = ttk.Label(actions, text="", style="Muted.TLabel")
         self.status_label.pack(side="left", padx=10)
         ttk.Button(actions, text="关闭", command=self._close).pack(side="right")
         self._reload_presets()
-        _center_dialog(self, parent, 960, 720)
+        _center_dialog(self, parent, 980, 760)
         self.grab_set()
 
     def _reload_presets(self, select_id: str | None = None) -> None:
@@ -1487,6 +1911,34 @@ class InheritanceFactorPresetDialog(tk.Toplevel):
             self.preset_combo.set("")
             self._new_preset()
 
+    def _specified_factor_label(self, factor_id: object, factor_type: object) -> str:
+        raw_id = str(factor_id or "").strip()
+        if not raw_id:
+            return self.SPECIFIED_NONE_LABEL
+        option = specified_factor_option(raw_id)
+        if option is not None:
+            return option.display_label
+        raw_type = str(factor_type or "").strip()
+        type_label = {"blue": "蓝色因子", "pink": "粉色因子"}.get(raw_type, "未知类型")
+        label = f"原值（{type_label}）：{raw_id}"
+        self._specified_choice_map[label] = (raw_id, raw_type)
+        return label
+
+    def _set_specified_factor(
+        self,
+        variable: tk.StringVar,
+        factor_id: object,
+        factor_type: object,
+    ) -> None:
+        label = self._specified_factor_label(factor_id, factor_type)
+        values = list(self._specified_choice_map)
+        self.specified_combo.configure(values=values)
+        self.specified_secondary_combo.configure(values=values)
+        variable.set(label)
+
+    def _selected_specified_factor(self, variable: tk.StringVar) -> tuple[str, str]:
+        return self._specified_choice_map.get(variable.get(), ("", ""))
+
     def _load_selected(self) -> None:
         preset_id = self._preset_map.get(self.preset_combo.get())
         preset = self.service.inheritance_factor_presets.get(preset_id) if preset_id else None
@@ -1496,8 +1948,16 @@ class InheritanceFactorPresetDialog(tk.Toplevel):
         self.name_var.set(preset.name)
         self.enabled_var.set(bool(preset.enabled))
         self.completion_var.set(next((label for label, value in self.COMPLETION_LABELS.items() if value == preset.completion_mode), "最接近目标的一组"))
-        self.specified_type_var.set(next((label for label, value in self.SPECIFIED_LABELS.items() if value == preset.specified_factor_type), "不指定"))
-        self.specified_id_var.set(preset.specified_factor_id)
+        self._set_specified_factor(
+            self.specified_id_var,
+            preset.specified_factor_id,
+            preset.specified_factor_type,
+        )
+        self._set_specified_factor(
+            self.specified_id_secondary_var,
+            preset.specified_factor_id_secondary,
+            preset.specified_factor_type_secondary,
+        )
         self._targets = copy.deepcopy(preset.targets)
         self._star_requirements = copy.deepcopy(preset.star_requirements)
         self._refresh_trees()
@@ -1507,8 +1967,8 @@ class InheritanceFactorPresetDialog(tk.Toplevel):
         self.name_var.set("继承因子预设")
         self.enabled_var.set(False)
         self.completion_var.set("最接近目标的一组")
-        self.specified_type_var.set("不指定")
-        self.specified_id_var.set("")
+        self._set_specified_factor(self.specified_id_var, "", "")
+        self._set_specified_factor(self.specified_id_secondary_var, "", "")
         self._targets = []
         self._star_requirements = []
         self._refresh_trees()
@@ -1626,6 +2086,12 @@ class InheritanceFactorPresetDialog(tk.Toplevel):
     def _save(self) -> None:
         preset_id = self._loaded_id or f"inheritance_factor_{uuid.uuid4().hex[:12]}"
         existing = self.service.inheritance_factor_presets.get(preset_id) if self._loaded_id else None
+        specified_factor_id, specified_factor_type = self._selected_specified_factor(
+            self.specified_id_var
+        )
+        specified_secondary_id, specified_secondary_type = self._selected_specified_factor(
+            self.specified_id_secondary_var
+        )
         preset = InheritanceFactorPreset(
             preset_id=preset_id,
             account_id=self.account_id,
@@ -1634,8 +2100,10 @@ class InheritanceFactorPresetDialog(tk.Toplevel):
             targets=copy.deepcopy(self._targets),
             star_requirements=copy.deepcopy(self._star_requirements),
             completion_mode=self.COMPLETION_LABELS.get(self.completion_var.get(), "closest"),
-            specified_factor_type=self.SPECIFIED_LABELS.get(self.specified_type_var.get(), ""),
-            specified_factor_id=self.specified_id_var.get().strip(),
+            specified_factor_type=specified_factor_type,
+            specified_factor_id=specified_factor_id,
+            specified_factor_type_secondary=specified_secondary_type,
+            specified_factor_id_secondary=specified_secondary_id,
             metadata=dict(existing.metadata) if existing else {},
         )
         errors = self.service.validate_inheritance_factor_preset(preset)

@@ -14,6 +14,7 @@ from uma_assistant.catalog_bot import (
     build_race_definition_package,
     download_skill_icon_assets,
     download_support_card_assets,
+    merge_utools_support_cards,
     parse_pure_db_factors,
     parse_utools_skills,
     parse_utools_races,
@@ -76,6 +77,13 @@ class CatalogBotTests(unittest.TestCase):
         self.assertEqual(SUPPORT_COMMANDS[4], "wisdom")
         self.assertEqual(SUPPORT_COMMANDS[5], "friend")
         self.assertEqual(SUPPORT_COMMANDS[6], "group")
+
+        merged = merge_utools_support_cards(
+            [{"id": 10149, "name": "吾妻", "title": "[巫女]", "rarity": 1, "command": 5}],
+            [{"id": 10149, "tables": [{"level": 1}], "characters": [], "uniqueEffect": {}}],
+        )
+        self.assertEqual(merged[0]["rarity"], 1)
+        self.assertEqual(merged[0]["tables"], [{"level": 1}])
 
     def test_parses_pure_db_hidden_factor_groups(self) -> None:
         groups = parse_pure_db_factors(

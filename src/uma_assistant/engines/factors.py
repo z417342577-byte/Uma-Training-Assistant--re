@@ -1,7 +1,13 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 
+from uma_assistant.data.factor_options import (
+    aptitude_grade_for_factor,
+    aptitude_meets_a,
+    specified_factor_option,
+)
 from uma_assistant.domain.enums import FactorType
 
 
@@ -52,6 +58,107 @@ class FactorEvaluation:
     green_stars: int
 
 
+@dataclass(slots=True)
+class SpecifiedFactorDecision:
+    primary_factor_id: str
+    secondary_factor_id: str = ""
+    selected_factor_id: str = ""
+    selected_name: str = ""
+    selected_factor_type: str = ""
+    selected_priority: int = 0
+    fallback_used: bool = False
+    skipped_reasons: list[str] = field(default_factory=list)
+
+    @property
+    def has_selection(self) -> bool:
+        return bool(self.selected_factor_id)
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "primary_factor_id": self.primary_factor_id,
+            "secondary_factor_id": self.secondary_factor_id,
+            "selected_factor_id": self.selected_factor_id,
+            "selected_name": self.selected_name,
+            "selected_factor_type": self.selected_factor_type,
+            "selected_priority": self.selected_priority,
+            "fallback_used": self.fallback_used,
+            "skipped_reasons": list(self.skipped_reasons),
+        }
+
+
+def _declared_factor_type(value: object) -> FactorType | None:
+    try:
+        return FactorType(str(value or "").strip().casefold())
+    except ValueError:
+        return None
+
+
+def select_specified_factor(
+    primary_factor_id: object,
+    secondary_factor_id: object = "",
+    *,
+    primary_factor_type: object = "",
+    secondary_factor_type: object = "",
+    aptitude_grades: Mapping[str, object] | None = None,
+) -> SpecifiedFactorDecision:
+    """Choose the first selectable completion factor with second-choice fallback.
+
+    Blue factors are always selectable. Pink factors are selectable only when
+    the matching aptitude is A or S; otherwise the second choice is attempted.
+    """
+
+    primary_raw = str(primary_factor_id or "").strip()
+    secondary_raw = str(secondary_factor_id or "").strip()
+    decision = SpecifiedFactorDecision(
+        primary_factor_id=primary_raw,
+        secondary_factor_id=secondary_raw,
+    )
+    if not primary_raw:
+        if secondary_raw:
+            decision.skipped_reasons.append("primary_missing")
+        return decision
+
+    candidates = (
+        (1, primary_raw, primary_factor_type),
+        (2, secondary_raw, secondary_factor_type),
+    )
+    grades = aptitude_grades or {}
+    for priority, raw_id, declared_type in candidates:
+        if not raw_id:
+            continue
+        option = specified_factor_option(raw_id)
+        factor_type = option.factor_type if option is not None else _declared_factor_type(declared_type)
+        if factor_type is None:
+            decision.skipped_reasons.append(
+                f"priority_{priority}:unknown_factor:{raw_id}"
+            )
+            continue
+        if factor_type is FactorType.BLUE:
+            decision.selected_factor_id = option.factor_id if option is not None else raw_id
+            decision.selected_name = option.name if option is not None else raw_id
+            decision.selected_factor_type = factor_type.value
+            decision.selected_priority = priority
+            decision.fallback_used = priority == 2
+            return decision
+        if factor_type is FactorType.PINK:
+            grade = aptitude_grade_for_factor(raw_id, grades)
+            if aptitude_meets_a(grade):
+                decision.selected_factor_id = option.factor_id if option is not None else raw_id
+                decision.selected_name = option.name if option is not None else raw_id
+                decision.selected_factor_type = factor_type.value
+                decision.selected_priority = priority
+                decision.fallback_used = priority == 2
+                return decision
+            decision.skipped_reasons.append(
+                f"priority_{priority}:aptitude_below_a:{option.name if option is not None else raw_id}:{grade or 'unknown'}"
+            )
+            continue
+        decision.skipped_reasons.append(
+            f"priority_{priority}:not_specifiable_type:{factor_type.value}"
+        )
+    return decision
+
+
 def _current_only(factors: list[FactorValue]) -> list[FactorValue]:
     return [factor for factor in factors if factor.source == "current"]
 
@@ -81,22 +188,46 @@ def evaluate_factor_candidates(
             else:
                 matched_count += 1
                 priority_score += 1000 // max(target.priority, 1)
-        pink_stars = sum(item.stars for item in factors if item.factor_type is FactorType.PINK)
-        green_stars = sum(item.stars for item in factors if item.factor_type is FactorType.GREEN)
-        blue_stars = sum(item.stars for item in factors if item.factor_type is FactorType.BLUE)
-        eligible = True
-        for requirement in star_requirements:
-            if requirement.factor_type is FactorType.PINK:
-                stars = pink_stars
-            elif requirement.factor_type is FactorType.GREEN:
-                stars = green_stars
-            elif requirement.factor_type is FactorType.BLUE:
-                stars = blue_stars
+
+        # The current-run factor screen contains at most one blue, one pink and
+        # one green factor. Multiple entries of the same color indicate a scan
+        # inconsistency and invalidate the candidate instead of summing stars.
+        colored_by_type: dict[FactorType, FactorValue] = {}
+        duplicate_colors: set[FactorType] = set()
+        for item in factors:
+            if item.factor_type not in {FactorType.BLUE, FactorType.PINK, FactorType.GREEN}:
+                continue
+            if item.factor_type in colored_by_type:
+                duplicate_colors.add(item.factor_type)
             else:
-                stars = 0
-            if stars < requirement.min_stars:
+                colored_by_type[item.factor_type] = item
+
+        pink_factor = colored_by_type.get(FactorType.PINK)
+        green_factor = colored_by_type.get(FactorType.GREEN)
+        pink_stars = int(pink_factor.stars) if pink_factor is not None else 0
+        green_stars = int(green_factor.stars) if green_factor is not None else 0
+        eligible = True
+        for factor_type in sorted(duplicate_colors, key=lambda value: value.value):
+            eligible = False
+            misses.append(f"duplicate_color:{factor_type.value}")
+
+        for requirement in star_requirements:
+            factor = colored_by_type.get(requirement.factor_type)
+            required_id = str(requirement.factor_id or "").strip()
+            if factor is None:
+                if requirement.min_stars > 0:
+                    eligible = False
+                    misses.append(f"stars:{requirement.factor_type.value}")
+                elif required_id:
+                    eligible = False
+                    misses.append(f"factor:{requirement.factor_type.value}:{required_id}")
+                continue
+            if factor.stars < requirement.min_stars:
                 eligible = False
                 misses.append(f"stars:{requirement.factor_type.value}")
+            if required_id and factor.factor_id != required_id:
+                eligible = False
+                misses.append(f"factor:{requirement.factor_type.value}:{required_id}")
         white_quality = sum(min(item.level, 5) for item in white)
         score = (
             1 if eligible else 0,

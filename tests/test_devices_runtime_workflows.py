@@ -105,6 +105,14 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(action, NextAction.GO_HOME_STOP)
         self.assertEqual(reason, "max_rounds_reached")
 
+    def test_using_the_alarm_limit_does_not_stop_later_rounds(self) -> None:
+        action, reason = decide_next_action(
+            self._task(max_rounds=3, max_alarm=2),
+            RoundOutcome(1, False, True, alarms_used=2),
+        )
+        self.assertEqual(action, NextAction.RUN_AGAIN)
+        self.assertEqual(reason, "continue_next_round")
+
     def test_unsaved_result_pauses(self) -> None:
         action, _ = decide_next_action(self._task(), RoundOutcome(1, True, False))
         self.assertEqual(action, NextAction.PAUSE)

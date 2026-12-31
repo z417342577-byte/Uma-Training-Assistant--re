@@ -1,4 +1,13 @@
-from .factors import FactorCandidate, FactorEvaluation, FactorTarget, StarRequirement, evaluate_factor_candidates
+from .factors import (
+    FactorCandidate,
+    FactorEvaluation,
+    FactorTarget,
+    SpecifiedFactorDecision,
+    StarRequirement,
+    evaluate_factor_candidates,
+    select_best_factor_candidate,
+    select_specified_factor,
+)
 from .schedule import RaceEntry, ScheduleSlot, build_schedule_plan
 from .skills import SkillOffer, SkillRule, plan_ending_stage, plan_retry_purchases
 from .stamina import StaminaDecision, decide_stamina_recovery, verify_stamina_use
@@ -7,8 +16,11 @@ __all__ = [
     "FactorCandidate",
     "FactorEvaluation",
     "FactorTarget",
+    "SpecifiedFactorDecision",
     "StarRequirement",
     "evaluate_factor_candidates",
+    "select_best_factor_candidate",
+    "select_specified_factor",
     "RaceEntry",
     "ScheduleSlot",
     "build_schedule_plan",

@@ -28,6 +28,42 @@ PACK_PAGE_NAMES = {
     "profile": "profile",
     "items": "items",
     "display_settings": "display_settings",
+    "training_preparation": "training_preparation",
+    "scenario_select": "scenario_select",
+    "training_character_select": "training_character_select",
+    "support_confirmation": "support_confirmation",
+    "inheritance_formation": "inheritance_formation",
+    "training_opening_skip": "training_opening_skip",
+    "race_schedule_recall_confirm": "race_schedule_recall_confirm",
+    "final_confirm": "final_confirm",
+    "trainer_ability_settings": "trainer_ability_settings",
+    "auto_plan_dialog": "auto_plan_dialog",
+    "training_start": "training_start",
+    "training_active": "training_active",
+    "training_main": "training_main",
+    "training_observing": "training_observing",
+    "tp_shortage_prompt": "tp_shortage_prompt",
+    "tp_recovery_list": "tp_recovery_list",
+    "tp_quantity_confirm": "tp_quantity_confirm",
+    "completion_confirm": "completion_confirm",
+    "completion_popup": "completion_popup",
+    "hot_spring_event": "hot_spring_event",
+    "awakening_selection": "awakening_selection",
+    "awakening_confirm": "awakening_confirm",
+    "evolution_result_animation": "evolution_result_animation",
+    "factor_confirm": "factor_confirm",
+    "factor_selection": "factor_selection",
+    "alarm_failure": "alarm_failure",
+    "alarm_dialog": "alarm_dialog",
+    "alarm_rematch_first": "alarm_rematch_first",
+    "skill_selection": "skill_selection",
+    "skill_acquire_confirm": "skill_acquire_confirm",
+    "skill_acquire_complete": "skill_acquire_complete",
+    "uma_detail": "uma_detail",
+    "title_popup": "title_popup",
+    "result_reward": "result_reward",
+    "event_reward": "event_reward",
+    "regained_factor_selection": "regained_factor_selection",
 }
 
 
@@ -154,6 +190,44 @@ def hamming_distance_hex(first: str, second: str) -> int:
     if len(first) != len(second):
         raise ValueError("指纹长度不一致")
     return sum((int(a, 16) ^ int(b, 16)).bit_count() for a, b in zip(first, second))
+
+
+def frames_are_visually_unchanged(
+    first: ImageSource | Any,
+    second: ImageSource | Any,
+    *,
+    max_dhash_distance: int = 2,
+    max_mean_abs_diff: float = 1.0,
+    max_changed_fraction: float = 0.005,
+    changed_pixel_threshold: int = 8,
+) -> bool:
+    """判断两帧是否只是同一画面的捕获噪声，而不是真实滚动或内容变化。"""
+
+    first_bgr = as_bgr(first)
+    second_bgr = as_bgr(second)
+    if first_bgr.size == 0 or first_bgr.shape != second_bgr.shape:
+        return False
+    if (
+        hamming_distance_hex(
+            difference_hash(first_bgr),
+            difference_hash(second_bgr),
+        )
+        > max_dhash_distance
+    ):
+        return False
+    comparison_size = (64, 96)
+    first_small = cv2.cvtColor(
+        cv2.resize(first_bgr, comparison_size, interpolation=cv2.INTER_AREA),
+        cv2.COLOR_BGR2GRAY,
+    )
+    second_small = cv2.cvtColor(
+        cv2.resize(second_bgr, comparison_size, interpolation=cv2.INTER_AREA),
+        cv2.COLOR_BGR2GRAY,
+    )
+    difference = cv2.absdiff(first_small, second_small)
+    if float(difference.mean()) > max_mean_abs_diff:
+        return False
+    return float((difference >= changed_pixel_threshold).mean()) <= max_changed_fraction
 
 
 @dataclass(frozen=True, slots=True)

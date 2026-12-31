@@ -260,13 +260,14 @@ class DesktopSmokeTests(unittest.TestCase):
                 self.assertEqual(len(page.support_deck.own_choices()), 5)
 
                 page._set_support_library_mode("friend")
-                self.assertEqual(len(page.support_grid._items), 427)
+                self.assertEqual(len(page.support_grid._items), 575)
                 rarity_counts: dict[str, int] = {}
                 for rarity in ("SSR", "SR", "R"):
                     page._set_support_rarity_filter(rarity)
                     rarity_counts[rarity] = len(page.support_grid._items)
                     self.assertTrue(all(item.badge == rarity for item in page.support_grid._items))
-                self.assertEqual(sum(rarity_counts.values()), 427)
+                self.assertEqual(sum(rarity_counts.values()), 575)
+                self.assertEqual(rarity_counts, {"SSR": 325, "SR": 102, "R": 148})
                 page._set_support_rarity_filter("全部")
                 own_names = {choice.display_name for choice in page.support_deck.own_choices()}
                 friend_item = next(item for item in page.support_grid._items if item.title not in own_names)
@@ -284,6 +285,36 @@ class DesktopSmokeTests(unittest.TestCase):
                 page._load_selected_support_formation()
                 self.assertEqual(len(page.support_deck.own_choices()), 5)
                 self.assertIsNotNone(page.support_deck.friend_choice())
+            finally:
+                app.destroy()
+        finally:
+            shutil.rmtree(temp_path, ignore_errors=True)
+
+    def test_support_binding_dialog_uses_complete_catalog(self) -> None:
+        from uma_assistant.ui import DesktopApp
+        from uma_assistant.ui.app import SupportCardCatalogDialog
+
+        temp_path = Path.cwd() / ".tmp_tests" / uuid.uuid4().hex
+        temp_path.mkdir(parents=True)
+        try:
+            service = AppService(AppPaths(temp_path))
+            app = DesktopApp(service)
+            app.attributes("-alpha", 0.0)
+            app.geometry("920x620+0+0")
+            try:
+                chosen: list[str] = []
+                dialog = SupportCardCatalogDialog(
+                    app,
+                    service,
+                    "[巫女]西野花",
+                    lambda catalog_id: chosen.append(catalog_id),
+                )
+                try:
+                    self.assertEqual(len(dialog.grid._items), 575)
+                    dialog.grid._toggle("support_card_10149")
+                    self.assertEqual(chosen, ["support_card_10149"])
+                finally:
+                    dialog._close()
             finally:
                 app.destroy()
         finally:
@@ -412,16 +443,20 @@ class DesktopSmokeTests(unittest.TestCase):
                     time.sleep(0.05)
                 self.assertEqual(len(page.character_dropdown._popup_filtered), 2)
                 self.assertEqual(len(page.character_dropdown._popup_loader._images), 2)
+                self.assertEqual(page.character_dropdown._popup_loader.size, (64, 64))
                 index = next(
                     index
                     for index, option in enumerate(page.character_dropdown._popup_filtered)
                     if option.value == "char_special"
                 )
+                selected_option = page.character_dropdown._popup_filtered[index]
                 tree.selection_set(str(index))
                 app.update()
                 self.assertEqual(page.vars["character_id"].get(), "char_special")
-                self.assertIn("スペシャルウィーク", page.character_dropdown.button.cget("text"))
-                self.assertIn("スペシャルドリーマー", page.character_dropdown.button.cget("text"))
+                self.assertIn("スペシャルウィーク", selected_option.title)
+                self.assertIn("スペシャルドリーマー", selected_option.subtitle)
+                self.assertEqual(page.character_dropdown.button.cget("text"), "")
+                self.assertTrue(page.character_dropdown.button.cget("image"))
 
                 page.scenario_dropdown.open_popup()
                 app.update()
@@ -540,7 +575,7 @@ class DesktopSmokeTests(unittest.TestCase):
         finally:
             shutil.rmtree(temp_path, ignore_errors=True)
 
-    def test_task_page_inheritance_mode_and_manual_support_persist(self) -> None:
+    def test_task_page_removes_legacy_formation_fields_and_persists_limits(self) -> None:
         from tkinter import ttk
 
         from uma_assistant.ui import DesktopApp
@@ -557,6 +592,13 @@ class DesktopSmokeTests(unittest.TestCase):
                 app.update()
                 page = app.pages["tasks"]
                 self.assertIn("game_support", page.vars)
+                self.assertNotIn("support_loadout_id", page.vars)
+                self.assertNotIn("inheritance_mode", page.vars)
+                self.assertNotIn("inheritance_set_index", page.vars)
+                self.assertNotIn("inheritance_slot_index", page.vars)
+                self.assertNotIn("support_loadout_id", page.entries)
+                self.assertNotIn("inheritance_set_index", page.number_entries)
+                self.assertNotIn("inheritance_slot_index", page.number_entries)
                 self.assertEqual(page.vars["max_rounds"].get(), "1")
                 self.assertEqual(page.vars["max_alarm_per_run"].get(), "5")
                 self.assertIsInstance(page.number_entries["max_rounds"], ttk.Spinbox)
@@ -570,41 +612,246 @@ class DesktopSmokeTests(unittest.TestCase):
                 app.update()
                 self.assertEqual(page.vars["max_rounds"].get(), "3")
                 self.assertEqual(page.vars["max_alarm_per_run"].get(), "2")
-                self.assertEqual(str(page.inheritance_set_spin.cget("state")), "disabled")
-                self.assertEqual(str(page.inheritance_slot_spin.cget("state")), "disabled")
-                page.vars["inheritance_mode"].set("从编成一览呼出")
-                page._update_inheritance_mode_controls()
-                self.assertEqual(str(page.inheritance_set_spin.cget("state")), "normal")
-                self.assertEqual(str(page.inheritance_slot_spin.cget("state")), "normal")
-                page.vars["inheritance_set_index"].set("3")
-                page.vars["inheritance_slot_index"].set("4")
                 page.vars["game_support"].set(True)
                 task = page._task_from_form()
                 service.save_task(task)
                 loaded = service.tasks.get(task.task_id)
-                self.assertEqual(loaded.inheritance_setup_mode, "formation_slot")
-                self.assertEqual((loaded.inheritance_set_index, loaded.inheritance_slot_index), (3, 4))
                 self.assertTrue(loaded.game_support_preset_ready)
                 self.assertEqual(loaded.max_rounds, 3)
                 self.assertEqual(loaded.max_alarm_per_run, 2)
 
                 page._new_task()
-                self.assertEqual(page.vars["inheritance_mode"].get(), "沿用上次使用组合")
-                self.assertEqual(page.vars["inheritance_set_index"].get(), "1")
-                self.assertEqual(page.vars["inheritance_slot_index"].get(), "1")
                 self.assertFalse(page.vars["game_support"].get())
                 self.assertEqual(page.vars["max_rounds"].get(), "1")
                 self.assertEqual(page.vars["max_alarm_per_run"].get(), "5")
                 page._load_task(loaded)
-                self.assertEqual(page.vars["inheritance_mode"].get(), "从编成一览呼出")
-                self.assertEqual(page.vars["inheritance_set_index"].get(), "3")
-                self.assertEqual(page.vars["inheritance_slot_index"].get(), "4")
                 self.assertTrue(page.vars["game_support"].get())
                 self.assertEqual(page.vars["max_rounds"].get(), "3")
                 self.assertEqual(page.vars["max_alarm_per_run"].get(), "2")
             finally:
                 app.destroy()
         finally:
+            shutil.rmtree(temp_path, ignore_errors=True)
+
+    def test_task_name_dialog_and_rename_sync_task_views(self) -> None:
+        from unittest.mock import patch
+
+        from uma_assistant.ui import DesktopApp
+
+        temp_path = Path.cwd() / ".tmp_tests" / uuid.uuid4().hex
+        temp_path.mkdir(parents=True)
+        try:
+            service = AppService(AppPaths(temp_path))
+            app = DesktopApp(service)
+            app.attributes("-alpha", 0.0)
+            try:
+                app.show_page("tasks")
+                app.update()
+                page = app.pages["tasks"]
+                page.vars["game_support"].set(True)
+                page.vars["max_rounds"].set("2")
+                with (
+                    patch(
+                        "uma_assistant.ui.app.simpledialog.askstring",
+                        return_value="自定义任务",
+                    ) as ask_name,
+                    patch("uma_assistant.ui.app.messagebox.showinfo"),
+                ):
+                    page._save_task()
+                self.assertEqual(ask_name.call_args.kwargs["initialvalue"], "育成任务")
+                saved = service.tasks.list()
+                self.assertEqual(len(saved), 1)
+                task_id = saved[0].task_id
+                self.assertEqual(saved[0].name, "自定义任务")
+                self.assertIn("自定义任务", page.task_list.get(0))
+
+                formations = app.pages["formations"]
+                formations._refresh_data()
+                self.assertEqual(formations.preset_task_map[formations.preset_task_combo.get()], task_id)
+
+                with patch(
+                    "uma_assistant.ui.app.simpledialog.askstring",
+                    return_value="  改名后的任务  ",
+                ):
+                    page._rename_task()
+                renamed = service.tasks.get(task_id)
+                self.assertEqual(renamed.name, "改名后的任务")
+                self.assertEqual(renamed.task_version, 2)
+                self.assertEqual(len(service.tasks.list()), 1)
+                self.assertIn("改名后的任务", page.task_list.get(0))
+                self.assertEqual(
+                    formations.preset_task_map[formations.preset_task_combo.get()],
+                    task_id,
+                )
+            finally:
+                app.destroy()
+        finally:
+            shutil.rmtree(temp_path, ignore_errors=True)
+
+    def test_task_delete_cleans_history_and_action_buttons_fit(self) -> None:
+        from unittest.mock import patch
+
+        from uma_assistant.ui import DesktopApp
+
+        temp_path = Path.cwd() / ".tmp_tests" / uuid.uuid4().hex
+        temp_path.mkdir(parents=True)
+        try:
+            service = AppService(AppPaths(temp_path))
+            account_id = service.accounts.create("删除测试账号")
+            task = service.create_task("待删除任务", account_id=account_id)
+            run_id = service.runs.create_pending(task, 1, {}, account_id=account_id)
+            service.task_sessions.create(
+                task.task_id,
+                account_id=account_id,
+                status="completed",
+                phase="completed",
+                round_number=1,
+                run_id=run_id,
+            )
+            app = DesktopApp(service)
+            app.attributes("-alpha", 0.0)
+            try:
+                app.show_page("tasks")
+                app.update()
+                page = app.pages["tasks"]
+                page._load_task(task)
+                app.update()
+                for button in (page.rename_task_button, page.delete_task_button):
+                    self.assertTrue(button.winfo_ismapped())
+                    self.assertGreater(button.winfo_width(), 30)
+                    self.assertLessEqual(
+                        button.winfo_x() + button.winfo_width(),
+                        button.master.winfo_width() + 1,
+                    )
+                with patch("uma_assistant.ui.app.messagebox.askyesno", return_value=True):
+                    page._delete_task()
+                app.update()
+                self.assertIsNone(service.tasks.get(task.task_id))
+                self.assertIsNone(service.runs.get(run_id))
+                self.assertIsNone(page.current_task)
+                self.assertEqual(page.task_list.size(), 0)
+                self.assertEqual(str(page.delete_task_button.cget("state")), "disabled")
+            finally:
+                app.destroy()
+        finally:
+            shutil.rmtree(temp_path, ignore_errors=True)
+
+    def test_saved_task_attach_reuses_id_and_keeps_three_presets(self) -> None:
+        from unittest.mock import patch
+
+        from uma_assistant.domain.models import MultiRoundTask
+        from uma_assistant.service import PreflightResult
+        from uma_assistant.ui import DesktopApp
+
+        temp_path = Path.cwd() / ".tmp_tests" / uuid.uuid4().hex
+        temp_path.mkdir(parents=True)
+        try:
+            service = AppService(AppPaths(temp_path))
+            original = MultiRoundTask(
+                task_id="task_saved_attach",
+                name="接续复用任务",
+                alarm_skill_preset_id="alarm_bound",
+                ending_skill_preset_id="ending_bound",
+                inheritance_factor_preset_id="factor_bound",
+                game_support_preset_ready=True,
+                max_alarm_per_run=3,
+            )
+            service.save_task(original)
+            app = DesktopApp(service)
+            app.attributes("-alpha", 0.0)
+            try:
+                app.show_page("tasks")
+                app.update()
+                page = app.pages["tasks"]
+                page._load_task(service.tasks.get(original.task_id))
+                with (
+                    patch.object(service, "start_task", return_value=PreflightResult(True)) as start,
+                    patch.object(service, "launch_task_run", return_value=True) as launch,
+                ):
+                    page._start_saved_task_attach()
+
+                start.assert_called_once_with(original.task_id)
+                launch.assert_called_once_with(original.task_id)
+                tasks = service.tasks.list()
+                self.assertEqual(len(tasks), 1)
+                loaded = service.tasks.get(original.task_id)
+                self.assertEqual(loaded.entry_mode, "attach_ongoing_training")
+                self.assertEqual(loaded.alarm_skill_preset_id, "alarm_bound")
+                self.assertEqual(loaded.ending_skill_preset_id, "ending_bound")
+                self.assertEqual(loaded.inheritance_factor_preset_id, "factor_bound")
+                self.assertEqual(loaded.max_alarm_per_run, 3)
+            finally:
+                app.destroy()
+        finally:
+            shutil.rmtree(temp_path, ignore_errors=True)
+
+    def test_character_dropdown_shows_avatar_only_after_popup_selection(self) -> None:
+        import tkinter as tk
+        from tkinter import ttk
+
+        from PIL import Image
+
+        from uma_assistant.ui.app import DropdownOption, SelectionDropdown
+        from uma_assistant.ui.theme import configure_styles
+
+        temp_path = Path.cwd() / ".tmp_tests" / uuid.uuid4().hex
+        temp_path.mkdir(parents=True)
+        root = tk.Tk()
+        root.withdraw()
+        configure_styles(root)
+        try:
+            avatar = temp_path / "avatar.png"
+            Image.new("RGBA", (128, 128), (180, 90, 60, 255)).save(avatar)
+            dropdown = SelectionDropdown(
+                root,
+                "选择育成马娘",
+                cache_dir=temp_path / "cache",
+                show_images=True,
+                selected_image_only=True,
+            )
+            dropdown.pack()
+            dropdown.set_options(
+                [
+                    DropdownOption(
+                        value="horse_1",
+                        title="测试马娘",
+                        subtitle="[测试皮肤]",
+                        image_path=avatar,
+                    )
+                ]
+            )
+            root.update_idletasks()
+            self.assertEqual(dropdown.button.pack_info()["fill"], "x")
+            dropdown.open_popup()
+            root.update_idletasks()
+            tree = dropdown._popup_tree
+            self.assertIsNotNone(tree)
+            self.assertEqual(dropdown._popup_size, (640, 520))
+            self.assertEqual(dropdown._popup_loader.size, (64, 64))
+            self.assertEqual(int(tree.column("#0", "width")), 88)
+            self.assertEqual(int(ttk.Style(root).lookup("Selection.Treeview", "rowheight")), 80)
+            self.assertEqual(tree.item("0", "values"), ("测试马娘", "[测试皮肤]"))
+            tree.selection_set("0")
+            dropdown._select_popup_item()
+            root.update_idletasks()
+            self.assertEqual(dropdown.button.cget("text"), "")
+            self.assertTrue(dropdown.button.cget("image"))
+            self.assertIsNotNone(dropdown._selected_image_photo)
+            self.assertEqual(
+                (dropdown._selected_image_photo.width(), dropdown._selected_image_photo.height()),
+                (64, 64),
+            )
+            self.assertEqual(dropdown.button.pack_info()["fill"], "none")
+            self.assertGreaterEqual(dropdown.button.winfo_reqwidth(), 64)
+            self.assertLessEqual(dropdown.button.winfo_reqwidth(), 76)
+            self.assertGreaterEqual(dropdown.button.winfo_reqheight(), 64)
+            self.assertLessEqual(dropdown.button.winfo_reqheight(), 76)
+            dropdown.set_value("")
+            root.update_idletasks()
+            self.assertEqual(dropdown.button.pack_info()["fill"], "x")
+            self.assertEqual(dropdown.button.cget("text"), "点击选择")
+        finally:
+            root.destroy()
             shutil.rmtree(temp_path, ignore_errors=True)
 
     def test_formation_presets_tab_fits_window_and_scrolls_actions_at_minimum_size(self) -> None:
@@ -955,6 +1202,45 @@ class DesktopSmokeTests(unittest.TestCase):
             self.assertTrue(any(red > 220 and green > 220 and blue > 220 and alpha > 200 for red, green, blue, alpha in colors))
         finally:
             root.destroy()
+
+    def test_diagnostic_export_dialog_defaults_to_standard_and_exports_selected_profile(self) -> None:
+        import json
+        import zipfile
+
+        from uma_assistant.ui import DesktopApp
+        from uma_assistant.ui.app import DiagnosticExportDialog
+
+        temp_path = Path.cwd() / ".tmp_tests" / uuid.uuid4().hex
+        temp_path.mkdir(parents=True)
+        try:
+            service = AppService(AppPaths(temp_path))
+            app = DesktopApp(service)
+            app.attributes("-alpha", 0.0)
+            app.update()
+            dialog = DiagnosticExportDialog(app.pages["logs"], service)
+            dialog.attributes("-alpha", 0.0)
+            try:
+                dialog.update_idletasks()
+                self.assertLessEqual(dialog.winfo_reqheight(), dialog.winfo_height() + 1)
+                self.assertEqual(dialog.profile_var.get(), "standard")
+                self.assertTrue(dialog.include_screenshots.get())
+                dialog.profile_var.set("minimal")
+                dialog.include_screenshots.set(False)
+                dialog._export()
+                dialog.update_idletasks()
+                self.assertIsNotNone(dialog.result_path)
+                self.assertTrue(dialog.result_path.is_file())
+                with zipfile.ZipFile(dialog.result_path) as archive:
+                    manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
+                self.assertEqual(manifest["profile"]["key"], "minimal")
+                self.assertFalse(manifest["screenshots_sent"])
+                self.assertEqual(str(dialog.export_button.cget("text")), "再次生成")
+                self.assertEqual(str(dialog.open_dir_button.cget("state")), "normal")
+            finally:
+                dialog._close()
+                app.destroy()
+        finally:
+            shutil.rmtree(temp_path, ignore_errors=True)
 
 
 if __name__ == "__main__":

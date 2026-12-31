@@ -90,6 +90,42 @@ class SettingsAndUsageTests(unittest.TestCase):
         finally:
             root.destroy()
 
+    def test_screenshot_overwrite_retries_atomic_replace_without_truncating_target(self) -> None:
+        captured = SimpleNamespace(
+            width=2,
+            height=2,
+            stride=8,
+            data=bytes([0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0]),
+        )
+        target = self.root / "navigation-001.png"
+        save_bgra_png(target, captured)
+        original_bytes = target.read_bytes()
+        changed_capture = SimpleNamespace(
+            width=2,
+            height=2,
+            stride=8,
+            data=bytes([255, 0, 0, 255] * 4),
+        )
+        real_replace = os.replace
+        attempts = 0
+
+        def flaky_replace(source, destination):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise OSError(22, "Invalid argument")
+            return real_replace(source, destination)
+
+        with (
+            patch("uma_assistant.runtime.screenshots.os.replace", side_effect=flaky_replace),
+            patch("uma_assistant.runtime.screenshots.time.sleep"),
+        ):
+            save_bgra_png(target, changed_capture)
+
+        self.assertEqual(attempts, 2)
+        self.assertNotEqual(target.read_bytes(), original_bytes)
+        self.assertEqual(list(self.root.glob(".navigation-001.png.*.tmp")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

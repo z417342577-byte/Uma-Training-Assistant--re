@@ -155,7 +155,7 @@ class DisplayLayoutTests(unittest.TestCase):
         task = service.create_task(
             character_id="char",
             scenario_id="scenario",
-            support_loadout_id="support",
+            game_support_preset_ready=True,
             inheritance_loadout_id="inherit",
         )
         mismatch = service.preflight(task)

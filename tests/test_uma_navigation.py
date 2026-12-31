@@ -58,9 +58,52 @@ class UmaPageClassifierTests(unittest.TestCase):
             classify_uma_page("ウマ娘詳細 スキル 継承 育成情報 閉じる"),
             "uma_detail",
         )
+        self.assertEqual(
+            classify_uma_page("育成準備 シナリオ選択 育成開始"),
+            "training_preparation",
+        )
+        self.assertEqual(
+            classify_uma_page("シナリオ選択 シナリオ一覧 次へ 戻る"),
+            "scenario_select",
+        )
+        self.assertEqual(
+            classify_uma_page(
+                "シナリオレコード シナリオ選駅 14/15 シナリオ-覧 次を 戻る ウマ娘名鑑 アイテムリクエスト"
+            ),
+            "scenario_select",
+        )
+        self.assertEqual(
+            classify_uma_page("育成ウマ娘選択 育成情報 詳細 絞り込み:OFF 次へ"),
+            "training_character_select",
+        )
+        self.assertEqual(
+            classify_uma_page("育成ウマ娘選駅 育成情報 詳細 絞り込み:OFF 次を 戻る"),
+            "training_character_select",
+        )
+        self.assertEqual(
+            classify_uma_page("継承ウマ娘選択 1人目 2人目 因子一覧 次へ"),
+            "inheritance_formation",
+        )
+        self.assertEqual(
+            classify_uma_page("継承ウマ娘選駅 1人目 2人目 因子一覧 次を 戻る"),
+            "inheritance_formation",
+        )
 
 
 class GamePageNavigatorTests(unittest.TestCase):
+    def test_persistent_side_menu_is_detected_only_for_landscape_geometry(self) -> None:
+        self.assertTrue(GamePageNavigator.has_persistent_side_menu("landscape", 1881, 1058))
+        self.assertFalse(GamePageNavigator.has_persistent_side_menu("portrait", 1058, 1881))
+        self.assertFalse(GamePageNavigator.has_persistent_side_menu("landscape", 1058, 1881))
+        self.assertFalse(
+            GamePageNavigator.has_persistent_side_menu(
+                "landscape",
+                1881,
+                1058,
+                page="inheritance_formation",
+            )
+        )
+
     def test_visual_template_evidence_corrects_ocr_misclassification(self) -> None:
         self.assertEqual(
             GamePageNavigator.combine_page_evidence("support_menu", "support_card_list", 0.98),
@@ -112,6 +155,72 @@ class GamePageNavigatorTests(unittest.TestCase):
                 "navigation.home.open_menu",
                 "navigation.menu.open_profile",
             ],
+        )
+
+    def test_navigation_waits_for_explicit_loading_page_before_acting(self) -> None:
+        clicks = FakeNavigationExecutor()
+        observations = iter(
+            [
+                ObservedPage("home_menu", "NOWLoading..", "loading.png"),
+                ObservedPage("home_menu", "ホーム メニュー 育成", "ready.png"),
+            ]
+        )
+        sleeps: list[float] = []
+        navigator = GamePageNavigator(
+            backend=None,
+            click_executor=clicks,
+            ocr_engine=None,
+            screenshots_dir="unused",
+            observer=lambda: next(observations),
+            sleep=sleeps.append,
+            loading_timeout_seconds=1.0,
+            loading_poll_interval_seconds=0.0,
+        )
+
+        result = navigator.goto_home()
+
+        self.assertEqual(result.image_path, "ready.png")
+        self.assertEqual(sleeps, [0.0])
+        self.assertEqual(clicks.clicks, [])
+
+    def test_navigation_runs_scenario_then_default_character_to_inheritance_page(self) -> None:
+        clicks = FakeNavigationExecutor()
+        navigator = self._navigator(
+            [
+                "training_preparation",
+                "home_menu",
+                "home_menu",
+                "scenario_select",
+                "training_character_select",
+                "inheritance_formation",
+            ],
+            clicks,
+        )
+        self.assertEqual(navigator.goto_home().page, "home_menu")
+        self.assertEqual(navigator.goto_inheritance_formation().page, "inheritance_formation")
+        self.assertEqual(
+            [action for action, _page in clicks.clicks],
+            [
+                "navigation.training_preparation.home",
+                "navigation.home_menu.open_training",
+                "navigation.scenario_select.next",
+                "navigation.training_character_select.next",
+            ],
+        )
+
+    def test_navigation_home_accepts_open_side_menu_as_home_without_extra_click(self) -> None:
+        clicks = FakeNavigationExecutor()
+        navigator = self._navigator(["home_menu"], clicks)
+        self.assertEqual(navigator.goto_home().page, "home_menu")
+        self.assertEqual(clicks.clicks, [])
+
+    def test_navigation_home_leaves_inheritance_formation_when_factor_panel_hides_menu(self) -> None:
+        clicks = FakeNavigationExecutor()
+        navigator = self._navigator(["inheritance_formation", "home_menu"], clicks)
+        self.assertEqual(navigator.goto_home().page, "home_menu")
+        self.assertEqual(
+            clicks.clicks,
+            [("navigation.inheritance_formation.home", "inheritance_formation")],
         )
 
     def test_navigation_to_support_list_uses_formation_route(self) -> None:

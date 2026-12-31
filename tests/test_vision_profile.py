@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import unittest
 import json
+import os
+import subprocess
 import uuid
 import shutil
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from uma_assistant.recognition.llm import LlmError, VisionLlmClient, extract_json_object
+from uma_assistant.recognition.llm import LlmError, VisionLlmClient, _image_data_url, extract_json_object
 from uma_assistant.recognition.profile import ProfileOcrReader, ProfileReadResult, VisionProfileInterpreter
 from uma_assistant.recognition.windows_ocr import OcrLine, OcrResult, OcrWord
 
@@ -49,6 +52,32 @@ class FakeLlmClient:
 
 
 class VisionProfileTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows console flags only apply on Windows")
+    def test_account_identify_bmp_conversion_hides_powershell_window(self) -> None:
+        root = Path.cwd() / ".tmp_tests" / uuid.uuid4().hex
+        root.mkdir(parents=True)
+        image = root / "profile.bmp"
+        image.write_bytes(b"fake-bmp")
+        calls = []
+
+        def fake_run(command, **kwargs):
+            calls.append((command, kwargs))
+            output = Path(command[command.index("-OutputPath") + 1])
+            output.write_bytes(b"png-payload")
+            return SimpleNamespace(returncode=0, stderr=b"")
+
+        try:
+            with patch("uma_assistant.recognition.llm.subprocess.run", side_effect=fake_run):
+                data_url = _image_data_url(image)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+        self.assertTrue(data_url.startswith("data:image/png;base64,"))
+        self.assertEqual(len(calls), 1)
+        command, kwargs = calls[0]
+        self.assertIn("-NonInteractive", command)
+        self.assertTrue(kwargs["creationflags"] & subprocess.CREATE_NO_WINDOW)
+        self.assertEqual(kwargs["startupinfo"].wShowWindow, 0)
+
     def test_llm_client_reports_length_truncation_with_reasoning_tokens(self) -> None:
         root = Path.cwd() / ".tmp_tests" / uuid.uuid4().hex
         root.mkdir(parents=True)
@@ -274,6 +303,16 @@ class VisionProfileTests(unittest.TestCase):
         self.assertEqual(result.trainer_name, "テストトレーナー")
         self.assertFalse(result.used_llm)
 
+    def test_missing_nickname_still_returns_profile_identity_by_trainer_id(self) -> None:
+        reader = ProfileOcrReader(FakeOcrEngine(""))
+
+        result = reader.read("profile.bmp")
+
+        self.assertEqual(result.page, "profile")
+        self.assertEqual(result.trainer_id, "123456789")
+        self.assertEqual(result.trainer_name, "")
+        self.assertEqual(result.errors, [])
+
     def test_missing_nickname_uses_configured_vision_interpreter_as_fallback(self) -> None:
         reader = ProfileOcrReader(FakeOcrEngine(""), FakeLlmInterpreter("視覚モデル名"))
         result = reader.read("profile.bmp")
@@ -293,6 +332,18 @@ class VisionProfileTests(unittest.TestCase):
         self.assertEqual(result.trainer_id, "123456789")
         self.assertEqual(result.trainer_name, "テストモデル")
         self.assertTrue(result.used_llm)
+
+    def test_vision_interpreter_accepts_profile_with_trainer_id_only(self) -> None:
+        client = FakeLlmClient(
+            {"page": "profile", "trainer_id": "123456789", "trainer_name": "", "confidence": 0.88}
+        )
+
+        result = VisionProfileInterpreter(client).interpret("profile.bmp")
+
+        self.assertEqual(result.page, "profile")
+        self.assertEqual(result.trainer_id, "123456789")
+        self.assertEqual(result.trainer_name, "")
+        self.assertEqual(result.errors, [])
 
     def test_vision_interpreter_rejects_non_nine_digit_id(self) -> None:
         client = FakeLlmClient(
