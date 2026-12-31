@@ -619,11 +619,32 @@ class AlarmFailurePageAdapter(TaskPageAdapterBase, AlarmFailurePage):
         )
 
     def continue_without_rematch(self) -> TaskPage:
-        return self._click_pack(
+        page = self._click_pack(
             "task.alarm_failure.next",
             "task.alarm_failure.continue_without_rematch",
             "点击比赛失败后的次へ继续流程并恢复 Auto",
         )
+        if page.page_kind != PageKind.RESULT_REWARD:
+            return page
+
+        # Abandoning the alarm first lands on the race reward screen, which has
+        # its own green 次へ button. Auto resumes only after this second click.
+        x, y = self.ui_pack.points["task.alarm_failure.next"]
+        self._before_action()
+        self.click_executor.click(
+            NormalizedPoint(x, y),
+            action_id="task.alarm_failure.next_after_continue",
+            label="点击比赛奖励过渡页的次へ并恢复 Auto",
+            expected_page=page.page_kind,
+        )
+        waiter = getattr(self.source, "wait_for_page_change", None)
+        if callable(waiter):
+            classification = getattr(page, "classification", None)
+            return waiter(
+                page.page_kind,
+                str(getattr(classification, "substate", "") or ""),
+            )
+        return self.source.current_page()
 
 
 class AlarmDialogPageAdapter(TaskPageAdapterBase, AlarmDialogPage):
@@ -702,7 +723,7 @@ class SkillSelectionPageAdapter(
         ui_pack: UiPack,
         *,
         skill_ids_by_name: Mapping[str, str] | None = None,
-        max_scroll_pages: int = 10,
+        max_scroll_pages: int = 40,
     ) -> None:
         super().__init__(
             observation,
@@ -712,11 +733,17 @@ class SkillSelectionPageAdapter(
             click_executor,
             ui_pack,
         )
-        self.reader = AlarmSkillCompactReader(skill_ids_by_name=skill_ids_by_name)
+        self.reader = AlarmSkillCompactReader(
+            skill_ids_by_name=skill_ids_by_name,
+            ocr_engine=getattr(observer, "ocr_engine", None),
+            ocr_work_dir=getattr(observer, "screenshots_dir", None),
+            event_log=getattr(observer, "event_log", None),
+        )
         self.max_scroll_pages = max(1, int(max_scroll_pages))
         snapshot = self.reader.read(self.observation)
         self.description_omission = snapshot.description_omission
         self.skill_points = snapshot.skill_points
+        self.decide_enabled = snapshot.decide_enabled
         self._offers_before_scan = snapshot.offers
         self._all_offers = None
 
@@ -726,27 +753,97 @@ class SkillSelectionPageAdapter(
             self.description_omission = snapshot.description_omission
         if snapshot.skill_points is not None:
             self.skill_points = snapshot.skill_points
+        if snapshot.description_omission is DescriptionOmissionState.ON:
+            self.decide_enabled = snapshot.decide_enabled
         return snapshot
 
     def _can_drag(self) -> bool:
         backend = getattr(self.click_executor, "backend", None)
         return callable(getattr(backend, "drag", None))
 
+    def _event(self, kind: str, message: str, **details: object) -> None:
+        event_log = getattr(self.observer, "event_log", None)
+        if event_log is None:
+            return
+        try:
+            event_log.write(kind, message, **details)
+        except Exception:
+            return
+
+    @staticmethod
+    def _view_rows(snapshot) -> tuple[tuple[str, float], ...]:
+        rows: list[tuple[str, float]] = []
+        for row in snapshot.offer_rows:
+            key = match_key(row.offer.name)
+            if key:
+                rows.append((key, float(row.click_point[1])))
+        return tuple(rows)
+
+    @classmethod
+    def _views_match(cls, first, second, *, tolerance: float = 0.007) -> bool:
+        if first is None or second is None:
+            return False
+        left = cls._view_rows(first)
+        right = cls._view_rows(second)
+        if not left or not right:
+            return left == right
+        if abs(len(left) - len(right)) > 1:
+            return False
+        right_positions: dict[str, list[float]] = {}
+        for key, y in right:
+            right_positions.setdefault(key, []).append(y)
+        matches = 0
+        for key, y in left:
+            candidates = right_positions.get(key)
+            if candidates and any(abs(y - other) <= tolerance for other in candidates):
+                matches += 1
+        required = max(1, min(len(left), len(right)) - 2)
+        return matches >= required
+
+    def _wait_for_stable_view(self, *, reference=None, max_attempts: int = 8):
+        anchor = reference if reference is not None else self._current_snapshot()
+        latest = anchor
+        for _ in range(max(1, int(max_attempts))):
+            self._refresh_observation()
+            latest = self._current_snapshot()
+            if self._views_match(anchor, latest):
+                return latest
+            anchor = latest
+        raise PageActionError("技能列表滚动后画面仍未稳定，已停止操作以避免点击错位")
+
     def _scroll_to_top(self) -> None:
         if not self._can_drag():
             return
-        previous_keys: tuple[str, ...] | None = None
         for _ in range(self.max_scroll_pages):
-            snapshot = self._current_snapshot()
-            keys = tuple(row.offer.name for row in snapshot.offer_rows)
-            if previous_keys is not None and keys == previous_keys:
-                return
-            previous_keys = keys
+            before = self._current_snapshot()
             self._drag_box(
                 "task.alarm_skill.list",
                 self.EDITABLE_LIST_BOX,
                 direction="up",
             )
+            after = self._wait_for_stable_view()
+            if self._views_match(before, after):
+                return
+        raise PageActionError("技能列表向上滚动达到上限，仍未到达顶部")
+
+    @staticmethod
+    def _offer_quality(offer) -> tuple[int, int, int, int]:
+        return (
+            int(bool(offer.available)),
+            int(int(offer.price or 0) > 0),
+            int(int(offer.hint_level or 0)),
+            int(bool(offer.owned)),
+        )
+
+    def _merge_offers(self, merged: dict, snapshot) -> None:
+        for row in snapshot.offer_rows:
+            offer = row.offer
+            key = offer.skill_id or match_key(offer.name)
+            if not key:
+                continue
+            existing = merged.get(key)
+            if existing is None or self._offer_quality(offer) > self._offer_quality(existing):
+                merged[key] = offer
 
     def _scan_all_offers(self):
         if self.description_omission is not DescriptionOmissionState.ON:
@@ -758,23 +855,34 @@ class SkillSelectionPageAdapter(
             return self._all_offers
         self._scroll_to_top()
         merged = {}
-        previous_keys: tuple[str, ...] | None = None
-        for _ in range(self.max_scroll_pages):
+        reached_bottom = False
+        pages = 0
+        for _page in range(self.max_scroll_pages):
+            pages += 1
             snapshot = self._current_snapshot()
-            keys = tuple(row.offer.name for row in snapshot.offer_rows)
-            if previous_keys is not None and keys == previous_keys:
-                break
-            previous_keys = keys
-            for row in snapshot.offer_rows:
-                key = match_key(row.offer.name)
-                if key and key not in merged:
-                    merged[key] = row.offer
+            self._merge_offers(merged, snapshot)
             self._drag_box(
                 "task.alarm_skill.list",
                 self.EDITABLE_LIST_BOX,
                 direction="down",
             )
+            after = self._wait_for_stable_view()
+            if self._views_match(snapshot, after):
+                self._merge_offers(merged, after)
+                reached_bottom = True
+                break
+        if not reached_bottom:
+            raise PageActionError(
+                f"技能列表向下滚动达到 {self.max_scroll_pages} 页上限，仍未到达底部，无法确认全部可学习技能"
+            )
         self._all_offers = tuple(merged.values())
+        self._event(
+            "task.skill_selection.scan_completed",
+            "技能列表已扫描到最底部",
+            pages=pages,
+            offer_count=len(self._all_offers),
+            reached_bottom=True,
+        )
         return self._all_offers
 
     @property
@@ -807,33 +915,140 @@ class SkillSelectionPageAdapter(
         action_id: str,
     ) -> list[str]:
         selected: list[str] = []
-        snapshot = self._current_snapshot()
-        rows_by_id = {
-            row.offer.skill_id: row
-            for row in snapshot.offer_rows
-            if row.offer.available and not row.offer.owned
-        }
-        visible_targets = [
-            skill_id
-            for skill_id in unresolved
-            if skill_id in rows_by_id
-        ]
-        for target in sorted(
-            visible_targets,
-            key=lambda skill_id: rows_by_id[skill_id].click_point[1],
-            reverse=True,
-        ):
-            row = rows_by_id[target]
-            if not row.offer.selected:
-                self._click_normalized_without_refresh(
-                    row.click_point[0],
-                    row.click_point[1],
-                    action_id=action_id,
-                    label=f"选择技能：{row.offer.name}",
+        while unresolved:
+            snapshot = self._current_snapshot()
+            rows_by_id = self._known_rows_by_id(snapshot)
+            visible_targets = [
+                skill_id
+                for skill_id in sorted(unresolved)
+                if skill_id in rows_by_id
+            ]
+            if not visible_targets:
+                break
+            already_selected = [
+                skill_id
+                for skill_id in visible_targets
+                if rows_by_id[skill_id].offer.selected
+            ]
+            if already_selected:
+                for skill_id in already_selected:
+                    unresolved.discard(skill_id)
+                    selected.append(skill_id)
+                continue
+            clickable = [
+                skill_id
+                for skill_id in visible_targets
+                if rows_by_id[skill_id].select_enabled
+            ]
+            if not clickable:
+                details = ", ".join(
+                    f"{rows_by_id[skill_id].offer.name}({rows_by_id[skill_id].offer.price}pt)"
+                    for skill_id in visible_targets
                 )
-            unresolved.remove(target)
+                self._event(
+                    "task.skill_selection.select_button_disabled",
+                    "目标技能的 + 按钮为灰色，无法点击",
+                    targets=details,
+                    decide_enabled=snapshot.decide_enabled,
+                )
+                raise PageActionError(f"目标技能的 + 按钮不可点击（可能技能点不足）：{details}")
+            target = sorted(
+                clickable,
+                key=lambda skill_id: rows_by_id[skill_id].select_point[1],
+                reverse=True,
+            )[0]
+            row = rows_by_id[target]
+            if not self._click_and_verify_select(target, row, action_id=action_id):
+                raise PageActionError(
+                    f"点击技能「{row.offer.name}」的 + 按钮后未能确认选中状态"
+                )
+            unresolved.discard(target)
             selected.append(target)
         return selected
+
+    @staticmethod
+    def _known_rows_by_id(snapshot) -> dict:
+        rows_by_id: dict = {}
+        for row in snapshot.offer_rows:
+            if row.offer.owned:
+                continue
+            skill_id = row.offer.skill_id or match_key(row.offer.name)
+            if skill_id and skill_id not in rows_by_id:
+                rows_by_id[skill_id] = row
+        return rows_by_id
+
+    def _selection_evidence(
+        self,
+        before_snapshot,
+        before_row,
+        target_id: str,
+        current_snapshot,
+    ) -> str:
+        current_row = self._known_rows_by_id(current_snapshot).get(target_id)
+        if current_row is not None:
+            if current_row.offer.selected:
+                return "selected_marker"
+            if before_row.select_enabled and not current_row.select_enabled:
+                return "select_button_disabled"
+        if (
+            before_snapshot.skill_points is not None
+            and current_snapshot.skill_points is not None
+            and current_snapshot.skill_points < before_snapshot.skill_points
+        ):
+            return "skill_points_decreased"
+        if not before_snapshot.decide_enabled and current_snapshot.decide_enabled:
+            return "decide_button_enabled"
+        return ""
+
+    def _click_and_verify_select(self, target_id: str, row, *, action_id: str) -> bool:
+        before_snapshot = self._current_snapshot()
+        before_row = self._known_rows_by_id(before_snapshot).get(target_id) or row
+        if before_row.offer.selected:
+            return True
+        for attempt in range(1, 3):
+            if not before_row.select_enabled:
+                return False
+            point = before_row.select_point
+            self._click_normalized_without_refresh(
+                point[0],
+                point[1],
+                action_id=action_id,
+                label=f"学习技能：{before_row.offer.name}",
+            )
+            evidence = ""
+            latest = self._current_snapshot()
+            for _ in range(2):
+                self._refresh_observation()
+                latest = self._current_snapshot()
+                evidence = self._selection_evidence(
+                    before_snapshot,
+                    before_row,
+                    target_id,
+                    latest,
+                )
+                if evidence:
+                    break
+            if evidence:
+                self._event(
+                    "task.skill_selection.select_verified",
+                    f"已确认选中技能：{before_row.offer.name}",
+                    skill_id=target_id,
+                    skill_name=before_row.offer.name,
+                    price=before_row.offer.price,
+                    point=[round(point[0], 6), round(point[1], 6)],
+                    evidence=evidence,
+                    attempt=attempt,
+                )
+                return True
+            current_row = self._known_rows_by_id(self._current_snapshot()).get(target_id)
+            if current_row is None:
+                return False
+            if current_row.offer.selected:
+                return True
+            if not current_row.select_enabled:
+                return False
+            before_row = current_row
+        return False
 
     def acquire(self, skill_ids: Sequence[str]) -> TaskPage:
         if self.description_omission is not DescriptionOmissionState.ON:
@@ -842,32 +1057,48 @@ class SkillSelectionPageAdapter(
         if not unresolved:
             return self
 
+        self._all_offers = None
         if self._can_drag():
             self._scroll_to_top()
-        previous_keys: tuple[str, ...] | None = None
+        reached_bottom = False
         for _ in range(self.max_scroll_pages):
-            snapshot = self._current_snapshot()
-            keys = tuple(row.offer.name for row in snapshot.offer_rows)
             self._select_visible_targets(
                 unresolved,
                 action_id="task.skill_selection.select",
             )
             if not unresolved:
                 break
-            if previous_keys is not None and keys == previous_keys:
-                break
-            previous_keys = keys
             if not self._can_drag():
                 break
+            before_drag = self._current_snapshot()
             self._drag_box(
                 "task.alarm_skill.list",
                 self.EDITABLE_LIST_BOX,
                 direction="down",
             )
+            after = self._wait_for_stable_view()
+            if self._views_match(before_drag, after):
+                reached_bottom = True
+                break
 
         if unresolved:
             missing = ", ".join(sorted(unresolved))
+            if self._can_drag() and not reached_bottom:
+                raise PageActionError(
+                    f"技能列表向下滚动达到 {self.max_scroll_pages} 页上限，仍未找到指定技能：{missing}"
+                )
             raise PageActionError(f"技能列表未找到可学习的指定技能：{missing}")
+
+        if not self.decide_enabled:
+            latest = self._wait_for_stable_view(reference=self._current_snapshot(), max_attempts=3)
+            if not latest.decide_enabled:
+                self._event(
+                    "task.skill_selection.decide_disabled",
+                    "技能已选但决定按钮仍为灰色，未点击决定",
+                    skill_ids=sorted(str(item) for item in skill_ids),
+                    skill_points=self.skill_points,
+                )
+                raise PageActionError("技能已选但决定按钮仍为灰色，未点击决定")
 
         page = self._click_pack_or_default(
             "task.skill_selection.decide",

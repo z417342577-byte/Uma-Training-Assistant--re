@@ -2,12 +2,19 @@ from __future__ import annotations
 
 import difflib
 import re
+import tempfile
+import unicodedata
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Protocol
 
+import numpy as np
+from PIL import Image
+
 from uma_assistant.engines.skills import SkillOffer
-from uma_assistant.recognition.image_analysis import color_ratio
+from uma_assistant.recognition.image_analysis import color_ratio, load_bgr
 from uma_assistant.recognition.windows_ocr import OcrResult
 from uma_assistant.workflows.page_contracts import (
     AlarmDialogPage,
@@ -26,7 +33,28 @@ class AlarmSkillListLayout:
 
     toggle_box: tuple[float, float, float, float] = (0.13, 0.745, 0.09, 0.055)
     skill_points_box: tuple[float, float, float, float] = (0.25, 0.30, 0.20, 0.06)
+    # The full-image OCR merges the green label and the orange number into one
+    # line and can drop the digits entirely. Re-read only the numeric area to
+    # the right of the label with a dedicated crop and upscale.
+    skill_points_digits_box: tuple[float, float, float, float] = (0.335, 0.30, 0.115, 0.06)
+    # Fixed frames avoid the OCR blind spot seen around 2.81x; 3x and 4x
+    # complement each other across 1280x720 to 2560x1440 captures.
+    skill_points_ocr_scales: tuple[float, ...] = (3.0, 4.0)
+    skill_points_mask_ocr_scales: tuple[float, ...] = (3.0, 4.0)
     list_box: tuple[float, float, float, float] = (0.18, 0.36, 0.28, 0.39)
+    select_button_x: float = 0.4155
+    select_button_y_offset: float = 0.0195
+    select_button_box_width: float = 0.018
+    select_button_box_height: float = 0.036
+    select_green_ratio_threshold: float = 0.25
+    # Rows near the top/bottom list edges can be clipped or covered by the
+    # fixed bottom toolbar. Clicking their computed center can hit the 昇順 /
+    # 降順 sort button instead of the + button, so only expose rows whose +
+    # center is safely inside the unobstructed list viewport.
+    select_min_y: float = 0.395
+    select_max_y: float = 0.742
+    decide_button_box: tuple[float, float, float, float] = (0.24, 0.805, 0.105, 0.06)
+    decide_green_ratio_threshold: float = 0.22
     name_x_max: float = 0.34
     row_band_ratio: float = 0.055
     green_ratio_threshold: float = 0.24
@@ -36,6 +64,10 @@ class AlarmSkillListLayout:
 
 DEFAULT_ALARM_SKILL_LAYOUT = AlarmSkillListLayout()
 
+# Bright green enabled controls (skill + button, enabled 決定 button).
+_ENABLED_GREEN_HSV_LOWER = (30, 80, 140)
+_ENABLED_GREEN_HSV_UPPER = (85, 255, 255)
+
 
 @dataclass(frozen=True, slots=True)
 class AlarmSkillPageSnapshot:
@@ -43,12 +75,15 @@ class AlarmSkillPageSnapshot:
     skill_points: int | None
     offers: tuple[SkillOffer, ...] = ()
     offer_rows: tuple["SkillOfferRow", ...] = ()
+    decide_enabled: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class SkillOfferRow:
     offer: SkillOffer
     click_point: tuple[float, float]
+    select_point: tuple[float, float] = (0.0, 0.0)
+    select_enabled: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,9 +113,18 @@ class AlarmSkillCompactReader:
         layout: AlarmSkillListLayout = DEFAULT_ALARM_SKILL_LAYOUT,
         skill_ids_by_name: Mapping[str, str] | None = None,
         fuzzy_name_threshold: float = 0.78,
+        ocr_engine: Any | None = None,
+        ocr_work_dir: str | Path | None = None,
+        event_log: Any | None = None,
     ) -> None:
         self.layout = layout
         self.fuzzy_name_threshold = max(0.0, min(1.0, float(fuzzy_name_threshold)))
+        self.ocr_engine = ocr_engine
+        self.ocr_work_dir = Path(ocr_work_dir) if ocr_work_dir else None
+        self.event_log = event_log
+        self._focused_observation: TaskScreenObservation | None = None
+        self._focused_attempted = False
+        self._focused_points: int | None = None
         self._skill_ids_by_name = {
             normalize_task_text(name): str(skill_id)
             for name, skill_id in (skill_ids_by_name or {}).items()
@@ -214,6 +258,284 @@ class AlarmSkillCompactReader:
             values.extend(int(value) for value in re.findall(r"\d+", line.normalized))
         return max(values) if values else None
 
+    def _has_skill_points_label(
+        self,
+        lines: Sequence[_PositionedLine],
+        width: float,
+        height: float,
+    ) -> bool:
+        for line in lines:
+            if not self._box_contains(
+                self.layout.skill_points_box,
+                line.cx / width,
+                line.cy / height,
+            ):
+                continue
+            if any(
+                marker in line.normalized
+                for marker in ("スキルpt", "skillpt", "スキルポイント")
+            ):
+                return True
+        return False
+
+    def _should_try_focused_ocr(
+        self,
+        observation: TaskScreenObservation,
+        omission: DescriptionOmissionState,
+        lines: Sequence[_PositionedLine],
+        width: float,
+        height: float,
+    ) -> bool:
+        if self.ocr_engine is None:
+            return False
+        if observation.bgr is None and not (
+            observation.image_path and Path(observation.image_path).is_file()
+        ):
+            return False
+        return omission is DescriptionOmissionState.ON or self._has_skill_points_label(
+            lines,
+            width,
+            height,
+        )
+
+    @staticmethod
+    def _pixel_box(
+        box: tuple[float, float, float, float],
+        image_width: int,
+        image_height: int,
+    ) -> tuple[int, int, int, int] | None:
+        if image_width <= 0 or image_height <= 0:
+            return None
+        left_ratio, top_ratio, width_ratio, height_ratio = box
+        left = max(0, min(image_width - 1, round(image_width * left_ratio)))
+        top = max(0, min(image_height - 1, round(image_height * top_ratio)))
+        crop_width = max(1, min(image_width - left, round(image_width * width_ratio)))
+        crop_height = max(1, min(image_height - top, round(image_height * height_ratio)))
+        return left, top, crop_width, crop_height
+
+    @staticmethod
+    def _focused_digits(result: OcrResult) -> int | None:
+        parts: list[str] = []
+        for line in result.lines:
+            compact = re.sub(r"\s+", "", unicodedata.normalize("NFKC", line.text))
+            if not compact:
+                continue
+            if not re.fullmatch(r"\d+", compact):
+                continue
+            parts.append(compact)
+        if not parts:
+            return None
+        return int("".join(parts))
+
+    def _write_working_image(self, bgr: Any) -> Path:
+        work_dir = self.ocr_work_dir or Path(tempfile.gettempdir())
+        work_dir.mkdir(parents=True, exist_ok=True)
+        target = work_dir / f".skill-points-ocr-{uuid.uuid4().hex}.png"
+        array = np.asarray(bgr)
+        if array.ndim != 3 or array.shape[2] < 3:
+            raise ValueError("技能点局部 OCR 图像通道数无效")
+        rgb = np.ascontiguousarray(array[:, :, 2::-1])
+        Image.fromarray(rgb).save(target, format="PNG")
+        return target
+
+    def _write_mask_image(self, bgr: Any, crop: tuple[int, int, int, int], scale: float) -> Path | None:
+        array = np.asarray(bgr)
+        if array.ndim != 3 or array.shape[2] < 3:
+            return None
+        left, top, crop_width, crop_height = crop
+        patch = array[top : top + crop_height, left : left + crop_width]
+        if getattr(patch, "size", 0) == 0:
+            return None
+        blue = patch[:, :, 0].astype(np.int16)
+        red = patch[:, :, 2].astype(np.int16)
+        # Digits are orange (R high, B low) on a light neutral pill. The same
+        # chroma mask still separates them when a fade-in overlay washes out
+        # the whole frame and defeats plain OCR.
+        mask = (red - blue > 25) & (red > 90)
+        if not bool(mask.any()):
+            return None
+        digits = np.where(mask, 0, 255).astype(np.uint8)
+        image = Image.fromarray(digits, mode="L")
+        image = image.resize(
+            (max(1, round(crop_width * scale)), max(1, round(crop_height * scale))),
+            Image.LANCZOS,
+        )
+        image = image.point(lambda value: 0 if value < 128 else 255)
+        work_dir = self.ocr_work_dir or Path(tempfile.gettempdir())
+        work_dir.mkdir(parents=True, exist_ok=True)
+        target = work_dir / f".skill-points-mask-{uuid.uuid4().hex}.png"
+        image.save(target, format="PNG")
+        return target
+
+    def _emit_focus_event(self, kind: str, message: str, **details: Any) -> None:
+        if self.event_log is None:
+            return
+        try:
+            self.event_log.write(kind, message, **details)
+        except Exception:
+            return
+
+    def _focused_skill_points(
+        self,
+        observation: TaskScreenObservation,
+        width: float,
+        height: float,
+    ) -> int | None:
+        engine = self.ocr_engine
+        if engine is None:
+            return None
+        temp_paths: list[Path] = []
+        try:
+            bgr = observation.bgr
+            if bgr is not None:
+                image_height, image_width = int(bgr.shape[0]), int(bgr.shape[1])
+            else:
+                image_width, image_height = int(width), int(height)
+            source_path = (
+                Path(observation.image_path)
+                if observation.image_path and Path(observation.image_path).is_file()
+                else None
+            )
+            if source_path is None:
+                if bgr is None:
+                    return None
+                working = self._write_working_image(bgr)
+                temp_paths.append(working)
+                source_path = working
+            crop = self._pixel_box(
+                self.layout.skill_points_digits_box,
+                image_width,
+                image_height,
+            )
+            if crop is None:
+                return None
+            attempts: list[dict[str, Any]] = []
+            for scale in self.layout.skill_points_ocr_scales:
+                scale_value = float(scale)
+                if scale_value <= 0:
+                    continue
+                try:
+                    result = engine.recognize(
+                        source_path,
+                        language="ja",
+                        crop=crop,
+                        scale=scale_value,
+                    )
+                except Exception as exc:
+                    attempts.append(
+                        {
+                            "scale": round(scale_value, 3),
+                            "error": str(exc) or type(exc).__name__,
+                        }
+                    )
+                    continue
+                lines = [line.text for line in result.lines]
+                attempt = {
+                    "scale": round(scale_value, 3),
+                    "focused_lines": lines,
+                }
+                points = self._focused_digits(result)
+                attempt["skill_points"] = points
+                attempts.append(attempt)
+                if points is not None:
+                    self._emit_focus_event(
+                        "task.skill_reader.points_ocr_fallback",
+                        "技能点整图 OCR 缺失数字，局部放大重试成功",
+                        success=True,
+                        skill_points=points,
+                        crop=list(crop),
+                        scale=round(scale_value, 3),
+                        mask_used=False,
+                        focused_lines=lines,
+                        attempts=attempts,
+                    )
+                    return points
+
+            mask_bgr = bgr
+            if mask_bgr is None and source_path.is_file():
+                try:
+                    mask_bgr = load_bgr(source_path)
+                except Exception:
+                    mask_bgr = None
+            if mask_bgr is not None:
+                for mask_scale in self.layout.skill_points_mask_ocr_scales:
+                    scale_value = float(mask_scale)
+                    if scale_value <= 0:
+                        continue
+                    mask_path = self._write_mask_image(mask_bgr, crop, scale_value)
+                    if mask_path is None:
+                        break
+                    temp_paths.append(mask_path)
+                    try:
+                        result = engine.recognize(mask_path, language="ja")
+                    except Exception as exc:
+                        attempts.append(
+                            {
+                                "mask": True,
+                                "scale": round(scale_value, 3),
+                                "error": str(exc) or type(exc).__name__,
+                            }
+                        )
+                        continue
+                    lines = [line.text for line in result.lines]
+                    points = self._focused_digits(result)
+                    attempts.append(
+                        {
+                            "mask": True,
+                            "scale": round(scale_value, 3),
+                            "focused_lines": lines,
+                            "skill_points": points,
+                        }
+                    )
+                    if points is not None:
+                        self._emit_focus_event(
+                            "task.skill_reader.points_ocr_fallback",
+                            "技能点局部颜色掩码 OCR 重试成功",
+                            success=True,
+                            skill_points=points,
+                            crop=list(crop),
+                            scale=round(scale_value, 3),
+                            mask_used=True,
+                            focused_lines=lines,
+                            attempts=attempts,
+                        )
+                        return points
+
+            self._emit_focus_event(
+                "task.skill_reader.points_ocr_fallback",
+                "技能点局部 OCR 重试仍未读出数字",
+                success=False,
+                skill_points=None,
+                crop=list(crop),
+                mask_used=False,
+                focused_lines=[],
+                attempts=attempts,
+            )
+            return None
+        except Exception as exc:
+            self._emit_focus_event(
+                "task.skill_reader.points_ocr_fallback_failed",
+                "技能点局部 OCR 回退失败",
+                error=str(exc) or type(exc).__name__,
+            )
+            return None
+        finally:
+            for path in temp_paths:
+                path.unlink(missing_ok=True)
+
+    def _fallback_skill_points(
+        self,
+        observation: TaskScreenObservation,
+        width: float,
+        height: float,
+    ) -> int | None:
+        if self._focused_attempted and self._focused_observation is observation:
+            return self._focused_points
+        self._focused_observation = observation
+        self._focused_attempted = True
+        self._focused_points = self._focused_skill_points(observation, width, height)
+        return self._focused_points
+
     @staticmethod
     def _hint_level(lines: Sequence[_PositionedLine]) -> int:
         for line in lines:
@@ -261,14 +583,58 @@ class AlarmSkillCompactReader:
         lines: Sequence[_PositionedLine],
         width: float,
         height: float,
+        bgr: Any | None = None,
     ) -> tuple[SkillOffer, ...]:
-        return tuple(row.offer for row in self._offer_rows(lines, width, height))
+        return tuple(row.offer for row in self._offer_rows(lines, width, height, bgr=bgr))
+
+    def _select_button_enabled(
+        self,
+        bgr: Any | None,
+        select_point: tuple[float, float],
+    ) -> bool:
+        if bgr is None:
+            return True
+        x, y = select_point
+        box_width = self.layout.select_button_box_width
+        box_height = self.layout.select_button_box_height
+        box = (
+            max(0.0, x - box_width / 2),
+            max(0.0, y - box_height / 2),
+            box_width,
+            box_height,
+        )
+        try:
+            ratio = color_ratio(
+                bgr,
+                box,
+                _ENABLED_GREEN_HSV_LOWER,
+                _ENABLED_GREEN_HSV_UPPER,
+            )
+        except Exception:
+            return False
+        return ratio >= self.layout.select_green_ratio_threshold
+
+    def _decide_button_enabled(self, bgr: Any | None) -> bool:
+        if bgr is None:
+            return True
+        try:
+            ratio = color_ratio(
+                bgr,
+                self.layout.decide_button_box,
+                _ENABLED_GREEN_HSV_LOWER,
+                _ENABLED_GREEN_HSV_UPPER,
+            )
+        except Exception:
+            return False
+        return ratio >= self.layout.decide_green_ratio_threshold
 
     def _offer_rows(
         self,
         lines: Sequence[_PositionedLine],
         width: float,
         height: float,
+        *,
+        bgr: Any | None = None,
     ) -> tuple[SkillOfferRow, ...]:
         in_list = [
             line
@@ -326,6 +692,16 @@ class AlarmSkillCompactReader:
             selected = self._selected(cluster)
             price = self._price(cluster)
             available = bool(not owned and price is not None)
+            select_point = (
+                self.layout.select_button_x,
+                min(1.0, name_line.cy / height + self.layout.select_button_y_offset),
+            )
+            if not (
+                self.layout.select_min_y
+                <= select_point[1]
+                <= self.layout.select_max_y
+            ):
+                continue
             rows.append(
                 SkillOfferRow(
                     offer=SkillOffer(
@@ -340,6 +716,11 @@ class AlarmSkillCompactReader:
                     click_point=(
                         name_line.cx / width,
                         name_line.cy / height,
+                    ),
+                    select_point=select_point,
+                    select_enabled=bool(
+                        not owned
+                        and self._select_button_enabled(bgr, select_point)
                     ),
                 )
             )
@@ -357,18 +738,27 @@ class AlarmSkillCompactReader:
             height,
         )
         points = self._skill_points(lines, width, height) if lines else None
+        if points is None and self._should_try_focused_ocr(
+            observation,
+            omission,
+            lines,
+            width,
+            height,
+        ):
+            points = self._fallback_skill_points(observation, width, height)
         if omission is not DescriptionOmissionState.ON:
             return AlarmSkillPageSnapshot(
                 description_omission=omission,
                 skill_points=points,
                 offers=(),
             )
-        offer_rows = self._offer_rows(lines, width, height)
+        offer_rows = self._offer_rows(lines, width, height, bgr=observation.bgr)
         return AlarmSkillPageSnapshot(
             description_omission=omission,
             skill_points=points,
             offers=tuple(row.offer for row in offer_rows),
             offer_rows=offer_rows,
+            decide_enabled=self._decide_button_enabled(observation.bgr),
         )
 
 

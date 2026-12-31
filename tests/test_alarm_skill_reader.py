@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import shutil
 import unittest
+import uuid
+from pathlib import Path
 
 import numpy as np
 
@@ -50,7 +53,58 @@ def _observation(
     )
 
 
+class _FocusedOcrEngine:
+    def __init__(
+        self,
+        lines: list[str] | None = None,
+        *,
+        scale_lines: dict[float, list[str]] | None = None,
+        mask_lines: list[str] | None = None,
+    ) -> None:
+        self.lines = list(lines or [])
+        self.scale_lines = {
+            round(float(key), 3): list(value)
+            for key, value in (scale_lines or {}).items()
+        }
+        self.mask_lines = mask_lines
+        self.calls: list[dict[str, object]] = []
+
+    def recognize(self, image_path, *, language: str = "ja", crop=None, scale: float = 1.0):
+        path = Path(image_path)
+        self.calls.append(
+            {
+                "path": path,
+                "exists": path.is_file(),
+                "language": language,
+                "crop": crop,
+                "scale": scale,
+                "mask": crop is None,
+            }
+        )
+        if crop is None:
+            texts = self.mask_lines if self.mask_lines is not None else self.lines
+        elif self.scale_lines:
+            texts = self.scale_lines.get(round(float(scale), 3), [])
+        else:
+            texts = self.lines
+        crop_width = int(crop[2]) if crop else 1000
+        crop_height = int(crop[3]) if crop else 562
+        width = max(1, round(crop_width * scale))
+        height = max(1, round(crop_height * scale))
+        return OcrResult(
+            language,
+            width,
+            height,
+            [OcrLine(text, [OcrWord(text, 0.0, 0.0, float(width), float(height))]) for text in texts],
+        )
+
+
 class AlarmSkillCompactReaderTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.work_dir = Path.cwd() / ".tmp_tests" / uuid.uuid4().hex
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        self.addCleanup(shutil.rmtree, self.work_dir, ignore_errors=True)
+
     def test_reads_off_state_and_keeps_off_layout_out_of_compact_parser(self) -> None:
         observation = _observation(
             [
@@ -165,6 +219,189 @@ class AlarmSkillCompactReaderTests(unittest.TestCase):
 
         self.assertEqual(snapshot.description_omission, DescriptionOmissionState.UNKNOWN)
         self.assertEqual(snapshot.offers, ())
+
+    def test_focused_ocr_recovers_skill_points_when_full_ocr_drops_digits(self) -> None:
+        observation = _observation(
+            [
+                _line("現在のスキルPt", 270, 175, 110),
+                _line("説明省略ON", 155, 430, 90),
+                _line("探求心", 200, 275, 60),
+                _line("ヒントLv4", 380, 267, 75),
+                _line("78", 390, 287, 25),
+            ]
+        )
+        engine = _FocusedOcrEngine(["1 55 7"])
+        reader = AlarmSkillCompactReader(
+            skill_ids_by_name={"探求心": "skill_search"},
+            ocr_engine=engine,
+            ocr_work_dir=self.work_dir,
+        )
+
+        snapshot = reader.read(observation)
+
+        self.assertEqual(snapshot.description_omission, DescriptionOmissionState.ON)
+        self.assertEqual(snapshot.skill_points, 1557)
+        self.assertEqual([offer.skill_id for offer in snapshot.offers], ["skill_search"])
+        self.assertEqual(len(engine.calls), 1)
+        call = engine.calls[0]
+        self.assertTrue(call["exists"])
+        self.assertEqual(call["language"], "ja")
+        self.assertEqual(call["crop"], (335, 169, 115, 34))
+        self.assertAlmostEqual(float(call["scale"]), 3.0)
+        self.assertEqual(list(self.work_dir.iterdir()), [])
+
+    def test_focused_ocr_without_digits_keeps_points_missing_and_caches_attempt(self) -> None:
+        observation = _observation(
+            [
+                _line("現在のスキルPt", 270, 175, 110),
+                _line("説明省略ON", 155, 430, 90),
+                _line("探求心", 200, 275, 60),
+                _line("ヒントLv4", 380, 267, 75),
+                _line("78", 390, 287, 25),
+            ]
+        )
+        engine = _FocusedOcrEngine(["スキルPt"])
+        reader = AlarmSkillCompactReader(
+            skill_ids_by_name={"探求心": "skill_search"},
+            ocr_engine=engine,
+            ocr_work_dir=self.work_dir,
+        )
+
+        first = reader.read(observation)
+        second = reader.read(observation)
+
+        self.assertIsNone(first.skill_points)
+        self.assertIsNone(second.skill_points)
+        self.assertEqual([offer.skill_id for offer in first.offers], ["skill_search"])
+        self.assertEqual([call["scale"] for call in engine.calls], [3.0, 4.0])
+        self.assertEqual(list(self.work_dir.iterdir()), [])
+
+    def test_focused_ocr_tries_next_scale_when_first_scale_misses_three_digits(self) -> None:
+        observation = _observation(
+            [
+                _line("現在のスキルPt", 270, 175, 110),
+                _line("説明省略ON", 155, 430, 90),
+            ]
+        )
+        engine = _FocusedOcrEngine(
+            scale_lines={3.0: [], 4.0: ["126"]},
+        )
+        reader = AlarmSkillCompactReader(
+            ocr_engine=engine,
+            ocr_work_dir=self.work_dir,
+        )
+
+        snapshot = reader.read(observation)
+
+        self.assertEqual(snapshot.skill_points, 126)
+        self.assertEqual([call["scale"] for call in engine.calls], [3.0, 4.0])
+        self.assertEqual(list(self.work_dir.iterdir()), [])
+
+    def test_focused_ocr_falls_back_to_orange_mask_for_washed_out_frame(self) -> None:
+        image = np.zeros((562, 1000, 3), dtype=np.uint8)
+        image[180:196, 365:415] = (28, 145, 255)
+        observation = _observation(
+            [
+                _line("現在のスキルPt", 270, 175, 110),
+                _line("説明省略ON", 155, 430, 90),
+            ],
+            bgr=image,
+        )
+        engine = _FocusedOcrEngine(
+            scale_lines={3.0: [], 4.0: []},
+            mask_lines=["126"],
+        )
+        events: list[tuple[str, str, dict]] = []
+
+        class EventLog:
+            def write(self, kind: str, message: str, **details) -> None:
+                events.append((kind, message, details))
+
+        reader = AlarmSkillCompactReader(
+            ocr_engine=engine,
+            ocr_work_dir=self.work_dir,
+            event_log=EventLog(),
+        )
+
+        snapshot = reader.read(observation)
+
+        self.assertEqual(snapshot.skill_points, 126)
+        self.assertEqual(len(engine.calls), 3)
+        self.assertIsNone(engine.calls[-1]["crop"])
+        self.assertTrue(engine.calls[-1]["mask"])
+        success_events = [item for item in events if item[2].get("success")]
+        self.assertTrue(success_events)
+        self.assertTrue(success_events[-1][2]["mask_used"])
+        self.assertEqual(list(self.work_dir.iterdir()), [])
+
+    def test_row_exposes_plus_button_state_and_decide_button_state(self) -> None:
+        image = np.zeros((562, 1000, 3), dtype=np.uint8)
+        image[280:307, 403:428] = (45, 200, 130)
+        image[452:486, 240:345] = (45, 200, 130)
+        observation = _observation(
+            [
+                _line("説明省略ON", 155, 430, 90),
+                _line("探求心", 200, 275, 60),
+                _line("ヒントLv4", 380, 267, 75),
+                _line("78", 390, 287, 25),
+                _line("品行方正", 200, 326, 80),
+                _line("ヒントLv4", 380, 319, 75),
+                _line("95", 390, 338, 25),
+            ],
+            bgr=image,
+        )
+
+        snapshot = AlarmSkillCompactReader().read(observation)
+
+        self.assertTrue(snapshot.decide_enabled)
+        by_name = {row.offer.name: row for row in snapshot.offer_rows}
+        active = by_name["探求心"]
+        self.assertAlmostEqual(active.select_point[0], 0.4155)
+        self.assertAlmostEqual(active.select_point[1], 282 / 562 + 0.0195)
+        self.assertTrue(active.select_enabled)
+        self.assertFalse(by_name["品行方正"].select_enabled)
+
+    def test_rows_overlapped_by_bottom_toolbar_are_not_exposed_as_selectable(self) -> None:
+        image = np.zeros((562, 1000, 3), dtype=np.uint8)
+        image[330:355, 403:428] = (45, 200, 130)
+        observation = _observation(
+            [
+                _line("説明省略ON", 155, 430, 90),
+                _line("安全技能", 200, 326, 80),
+                _line("ヒントLv4", 380, 319, 75),
+                _line("78", 390, 338, 25),
+                _line("下部技能", 200, 400, 80),
+                _line("ヒントLv4", 380, 393, 75),
+                _line("65", 390, 412, 25),
+            ],
+            bgr=image,
+        )
+
+        snapshot = AlarmSkillCompactReader().read(observation)
+
+        names = [row.offer.name for row in snapshot.offer_rows]
+        self.assertIn("安全技能", names)
+        self.assertNotIn("下部技能", names)
+        self.assertTrue(all(row.select_point[1] <= 0.742 for row in snapshot.offer_rows))
+
+    def test_focused_ocr_is_not_called_when_full_ocr_already_reads_points(self) -> None:
+        observation = _observation(
+            [
+                _line("現在のスキルPt", 270, 175, 110),
+                _line("792", 380, 180, 35),
+                _line("説明省略ON", 155, 430, 90),
+            ]
+        )
+        engine = _FocusedOcrEngine(["1557"])
+        reader = AlarmSkillCompactReader(
+            ocr_engine=engine,
+            ocr_work_dir=self.work_dir,
+        )
+
+        snapshot = reader.read(observation)
+
+        self.assertEqual(snapshot.skill_points, 792)
+        self.assertEqual(engine.calls, [])
 
 
 class AlarmSkillSelectionPageTests(unittest.TestCase):

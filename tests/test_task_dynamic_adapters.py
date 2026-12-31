@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import shutil
 import unittest
+import uuid
 from pathlib import Path
 
 import numpy as np
@@ -8,8 +10,7 @@ import numpy as np
 from uma_assistant.assets.ui_pack import UiPack
 from uma_assistant.devices.base import CapturedViewport
 from uma_assistant.recognition.windows_ocr import OcrLine, OcrResult, OcrWord
-from uma_assistant.workflows.page_contracts import PageKind
-from uma_assistant.workflows.page_contracts import DescriptionOmissionState
+from uma_assistant.workflows.page_contracts import DescriptionOmissionState, PageActionError, PageKind
 from uma_assistant.workflows.task_page_adapters import (
     AwakeningSelectionPageAdapter,
     FactorSelectionPageAdapter,
@@ -119,6 +120,30 @@ def _observation(
     )
 
 
+def _paint_green(image: np.ndarray, box: tuple[float, float, float, float]) -> None:
+    height, width = image.shape[:2]
+    x, y, box_width, box_height = box
+    left = max(0, round(width * x))
+    top = max(0, round(height * y))
+    right = min(width, round(width * (x + box_width)))
+    bottom = min(height, round(height * (y + box_height)))
+    image[top:bottom, left:right] = (45, 200, 130)
+
+
+def _skill_bgr(
+    *,
+    plus_name_y: float | None = None,
+    decide: bool = False,
+) -> np.ndarray:
+    image = np.zeros((600, 1000, 3), dtype=np.uint8)
+    if plus_name_y is not None:
+        center_y = (plus_name_y + 6) / 600 + 0.0195
+        _paint_green(image, (0.4155 - 0.009, center_y - 0.018, 0.018, 0.036))
+    if decide:
+        _paint_green(image, (0.24, 0.805, 0.105, 0.06))
+    return image
+
+
 class DynamicAdapterTests(unittest.TestCase):
     @staticmethod
     def _awakening_image(*, selected_groups: set[int]) -> np.ndarray:
@@ -218,16 +243,22 @@ class DynamicAdapterTests(unittest.TestCase):
                 calls.append("confirm")
                 return CompletePage()
 
+        lines = [
+            _line("説明省略ON", 155, 455, 90),
+            _line("現在のスキルPt 792", 260, 190, 120),
+            _line("攻めの姿勢", 200, 260, 100),
+            _line("ヒントLv5", 390, 258, 60, 10),
+            _line("80", 390, 278, 30),
+        ]
         observation = _observation(
-            [
-                _line("説明省略ON", 155, 455, 90),
-                _line("現在のスキルPt 792", 260, 190, 120),
-                _line("攻めの姿勢", 200, 260, 100),
-                _line("ヒントLv5", 390, 258, 60, 10),
-                _line("80", 390, 278, 30),
-            ]
+            lines,
+            bgr=_skill_bgr(plus_name_y=260),
         )
-        observer = FakeObserver(actions)
+        selected = _observation(
+            lines,
+            bgr=_skill_bgr(plus_name_y=None, decide=True),
+        )
+        observer = FakeObserver(actions, refreshed=[selected])
         clicker = FakeClickExecutor(actions)
         source = FakeSource(actions, ConfirmPage())
         adapter = SkillSelectionPageAdapter(
@@ -251,13 +282,56 @@ class DynamicAdapterTests(unittest.TestCase):
                 "task.skill_selection.decide",
             ],
         )
-        self.assertAlmostEqual(clicker.clicks[0][0], 0.25)
-        self.assertAlmostEqual(clicker.clicks[0][1], 266 / 600)
+        self.assertAlmostEqual(clicker.clicks[0][0], 0.4155)
+        self.assertAlmostEqual(clicker.clicks[0][1], 266 / 600 + 0.0195)
+
+    def test_skill_selection_adapter_reads_missing_points_with_observer_ocr_engine(self) -> None:
+        actions: list[str] = []
+        work_dir = Path.cwd() / ".tmp_tests" / uuid.uuid4().hex
+        work_dir.mkdir(parents=True, exist_ok=True)
+        self.addCleanup(shutil.rmtree, work_dir, ignore_errors=True)
+
+        class FocusEngine:
+            def __init__(self) -> None:
+                self.calls: list[tuple[bool, object, float]] = []
+
+            def recognize(self, image_path, *, language: str = "ja", crop=None, scale: float = 1.0):
+                self.calls.append((Path(image_path).is_file(), crop, scale))
+                return OcrResult(language, 100, 100, [_line("1557", 0, 0, 60, 14)])
+
+        observation = _observation(
+            [
+                _line("説明省略ON", 155, 455, 90),
+                _line("現在のスキルPt", 260, 190, 120),
+                _line("攻めの姿勢", 200, 260, 100),
+                _line("ヒントLv5", 390, 258, 60, 10),
+                _line("80", 390, 278, 30),
+            ],
+            bgr=np.zeros((600, 1000, 3), dtype=np.uint8),
+        )
+        observer = FakeObserver(actions)
+        engine = FocusEngine()
+        observer.ocr_engine = engine
+        observer.screenshots_dir = work_dir
+        adapter = SkillSelectionPageAdapter(
+            observation,
+            PageClassification(PageKind.SKILL_SELECTION, 0.9, "ocr"),
+            FakeSource(actions, SimplePage(PageKind.ALARM_DIALOG)),
+            observer,
+            FakeClickExecutor(actions),
+            _pack(),
+            skill_ids_by_name={"攻めの姿勢": "skill_attack"},
+        )
+
+        self.assertEqual(adapter.skill_points, 1557)
+        self.assertEqual(len(engine.calls), 1)
+        self.assertTrue(engine.calls[0][0])
+        self.assertEqual(list(work_dir.iterdir()), [])
 
     def test_skill_selection_scans_lower_pages_and_batches_the_target(self) -> None:
         actions: list[str] = []
 
-        def page(name: str):
+        def page(name: str, *, plus: bool = True, decide: bool = False):
             return _observation(
                 [
                     _line("説明省略ON", 155, 455, 90, 12),
@@ -265,10 +339,13 @@ class DynamicAdapterTests(unittest.TestCase):
                     _line(name, 200, 260, 100, 12),
                     _line("ヒントLv5", 390, 258, 60, 10),
                     _line("80", 390, 278, 30, 12),
-                ]
+                ],
+                bgr=_skill_bgr(plus_name_y=260 if plus else None, decide=decide),
             )
 
         pages = [page("攻めの姿勢"), page("探求心")]
+        selected_page = page("探求心", plus=False, decide=True)
+        selection_state = {"selected": False}
 
         class ScrollBackend(FakeBackend):
             index = 0
@@ -283,11 +360,24 @@ class DynamicAdapterTests(unittest.TestCase):
         class ScrollObserver(FakeObserver):
             def observe(self):
                 self.actions.append("observe")
+                if selection_state["selected"] and backend.index == 1:
+                    return selected_page
                 return pages[backend.index]
+
+        class ScrollClicker(FakeClickExecutor):
+            def click(self, point, *, action_id, label, expected_page):
+                super().click(
+                    point,
+                    action_id=action_id,
+                    label=label,
+                    expected_page=expected_page,
+                )
+                if action_id == "task.skill_selection.select":
+                    selection_state["selected"] = True
 
         backend = ScrollBackend(actions)
         observer = ScrollObserver(actions)
-        clicker = FakeClickExecutor(actions, backend=backend)
+        clicker = ScrollClicker(actions, backend=backend)
         source = FakeSource(actions, SimplePage(PageKind.ALARM_DIALOG))
         adapter = SkillSelectionPageAdapter(
             pages[0],
@@ -308,6 +398,233 @@ class DynamicAdapterTests(unittest.TestCase):
             [item[2] for item in clicker.clicks],
             ["task.skill_selection.select", "task.skill_selection.decide"],
         )
+
+    def test_skill_selection_waits_for_moving_list_to_settle_before_clicking(self) -> None:
+        actions: list[str] = []
+
+        def observation(*, name: str | None = None, name_y: float = 260, plus: bool = True, decide: bool = False):
+            lines = [
+                _line("説明省略ON", 155, 455, 90),
+                _line("現在のスキルPt 792", 260, 190, 120),
+            ]
+            if name is not None:
+                lines.extend(
+                    [
+                        _line(name, 200, name_y, 100),
+                        _line("ヒントLv4", 390, name_y - 2, 60, 10),
+                        _line("80", 390, name_y + 18, 30),
+                    ]
+                )
+            return _observation(
+                lines,
+                bgr=_skill_bgr(plus_name_y=name_y if plus else None, decide=decide),
+            )
+
+        top = observation(name="ウマ好み", name_y=260)
+        moving = observation(name="探求心", name_y=300)
+        settled = observation(name="探求心", name_y=240)
+        selected = observation(name="探求心", name_y=240, plus=False, decide=True)
+        observer = FakeObserver(actions, refreshed=[top, top, moving, settled, settled, selected])
+        backend = FakeBackend(actions)
+        clicker = FakeClickExecutor(actions, backend=backend)
+        adapter = SkillSelectionPageAdapter(
+            top,
+            PageClassification(PageKind.SKILL_SELECTION, 0.9, "ocr"),
+            FakeSource(actions, SimplePage(PageKind.ALARM_DIALOG)),
+            observer,
+            clicker,
+            _pack(),
+            skill_ids_by_name={"ウマ好み": "skill_love", "探求心": "skill_search"},
+        )
+
+        adapter.acquire(["skill_search"])
+
+        select_clicks = [click for click in clicker.clicks if click[2] == "task.skill_selection.select"]
+        self.assertEqual(len(select_clicks), 1)
+        self.assertAlmostEqual(select_clicks[0][0], 0.4155)
+        self.assertAlmostEqual(select_clicks[0][1], 246 / 600 + 0.0195)
+        self.assertNotAlmostEqual(select_clicks[0][1], 306 / 600 + 0.0195)
+
+    def test_skill_selection_refuses_disabled_plus_and_gray_decide(self) -> None:
+        actions: list[str] = []
+        observation = _observation(
+            [
+                _line("説明省略ON", 155, 455, 90),
+                _line("現在のスキルPt 126", 260, 190, 140),
+                _line("Cascading Might", 200, 260, 140),
+                _line("ヒントLv3", 390, 258, 60, 10),
+                _line("140", 390, 278, 30),
+            ],
+            bgr=_skill_bgr(),
+        )
+        clicker = FakeClickExecutor(actions)
+        adapter = SkillSelectionPageAdapter(
+            observation,
+            PageClassification(PageKind.SKILL_SELECTION, 0.9, "ocr"),
+            FakeSource(actions, SimplePage(PageKind.ALARM_DIALOG)),
+            FakeObserver(actions),
+            clicker,
+            _pack(),
+            skill_ids_by_name={"Cascading Might": "skill_cascade"},
+        )
+
+        with self.assertRaisesRegex(PageActionError, "\+ 按钮不可点击"):
+            adapter.acquire(["skill_cascade"])
+
+        self.assertEqual(clicker.clicks, [])
+
+    def test_skill_selection_stops_before_gray_decide_button(self) -> None:
+        actions: list[str] = []
+        lines = [
+            _line("説明省略ON", 155, 455, 90),
+            _line("現在のスキルPt 126", 260, 190, 140),
+            _line("右回り○", 200, 260, 100),
+            _line("ヒントLv最大", 390, 258, 70, 10),
+            _line("54", 390, 278, 30),
+        ]
+        observation = _observation(lines, bgr=_skill_bgr(plus_name_y=260))
+        but_decide_still_gray = _observation(
+            lines,
+            bgr=_skill_bgr(plus_name_y=None, decide=False),
+        )
+        observer = FakeObserver(actions, refreshed=[but_decide_still_gray])
+        clicker = FakeClickExecutor(actions)
+        adapter = SkillSelectionPageAdapter(
+            observation,
+            PageClassification(PageKind.SKILL_SELECTION, 0.9, "ocr"),
+            FakeSource(actions, SimplePage(PageKind.ALARM_DIALOG)),
+            observer,
+            clicker,
+            _pack(),
+            skill_ids_by_name={"右回り○": "skill_right_turn"},
+        )
+
+        with self.assertRaisesRegex(PageActionError, "决定按钮仍为灰色"):
+            adapter.acquire(["skill_right_turn"])
+
+        self.assertEqual(
+            [item[2] for item in clicker.clicks],
+            ["task.skill_selection.select"],
+        )
+
+    def test_skill_selection_skips_row_overlapped_by_sort_toolbar(self) -> None:
+        actions: list[str] = []
+        observation = _observation(
+            [
+                _line("説明省略ON", 155, 455, 90),
+                _line("現在のスキルPt 126", 260, 190, 140),
+                _line("真っ向勝員", 200, 430, 110),
+                _line("ヒントLv最大", 390, 428, 70, 10),
+                _line("108", 390, 448, 30),
+            ],
+            bgr=_skill_bgr(plus_name_y=430, decide=True),
+        )
+        clicker = FakeClickExecutor(actions)
+        adapter = SkillSelectionPageAdapter(
+            observation,
+            PageClassification(PageKind.SKILL_SELECTION, 0.9, "ocr"),
+            FakeSource(actions, SimplePage(PageKind.ALARM_DIALOG)),
+            FakeObserver(actions),
+            clicker,
+            _pack(),
+            skill_ids_by_name={"真っ向勝員": "skill_head_on"},
+        )
+
+        with self.assertRaisesRegex(PageActionError, "未找到可学习的指定技能"):
+            adapter.acquire(["skill_head_on"])
+
+        self.assertEqual(clicker.clicks, [])
+
+    def test_skill_selection_does_not_treat_disappeared_row_as_selected(self) -> None:
+        actions: list[str] = []
+        lines = [
+            _line("説明省略ON", 155, 455, 90),
+            _line("現在のスキルPt 126", 260, 190, 140),
+            _line("技能B", 200, 260, 100),
+            _line("ヒントLv4", 390, 258, 60, 10),
+            _line("80", 390, 278, 30),
+        ]
+        observation = _observation(
+            lines,
+            bgr=_skill_bgr(plus_name_y=260, decide=True),
+        )
+        reordered = _observation(
+            [
+                _line("説明省略ON", 155, 455, 90),
+                _line("現在のスキルPt 126", 260, 190, 140),
+                _line("技能A", 200, 260, 100),
+                _line("ヒントLv4", 390, 258, 60, 10),
+                _line("80", 390, 278, 30),
+            ],
+            bgr=_skill_bgr(plus_name_y=None, decide=True),
+        )
+        observer = FakeObserver(actions, refreshed=[reordered, reordered])
+        clicker = FakeClickExecutor(actions)
+        adapter = SkillSelectionPageAdapter(
+            observation,
+            PageClassification(PageKind.SKILL_SELECTION, 0.9, "ocr"),
+            FakeSource(actions, SimplePage(PageKind.ALARM_DIALOG)),
+            observer,
+            clicker,
+            _pack(),
+        )
+        row = adapter.reader.read(observation).offer_rows[0]
+
+        verified = adapter._click_and_verify_select(
+            "技能b",
+            row,
+            action_id="task.skill_selection.select",
+        )
+
+        self.assertFalse(verified)
+        self.assertEqual(len(clicker.clicks), 1)
+
+    def test_skill_selection_scan_reaches_bottom_beyond_ten_pages(self) -> None:
+        actions: list[str] = []
+        pages = [
+            _observation(
+                [
+                    _line("説明省略ON", 155, 455, 90),
+                    _line("現在のスキルPt 792", 260, 190, 120),
+                    _line(f"技能{index:02d}", 200, 260, 100),
+                    _line("ヒントLv4", 390, 258, 60, 10),
+                    _line("80", 390, 278, 30),
+                ]
+            )
+            for index in range(14)
+        ]
+
+        class LongListBackend(FakeBackend):
+            index = 0
+
+            def drag(self, start, end, duration_ms: int = 300) -> None:
+                super().drag(start, end, duration_ms)
+                if start.y > end.y:
+                    self.index = min(len(pages) - 1, self.index + 1)
+                else:
+                    self.index = max(0, self.index - 1)
+
+        class LongListObserver(FakeObserver):
+            def observe(self):
+                self.actions.append("observe")
+                return pages[backend.index]
+
+        backend = LongListBackend(actions)
+        observer = LongListObserver(actions)
+        adapter = SkillSelectionPageAdapter(
+            pages[0],
+            PageClassification(PageKind.SKILL_SELECTION, 0.9, "ocr"),
+            FakeSource(actions, SimplePage(PageKind.ALARM_DIALOG)),
+            observer,
+            FakeClickExecutor(actions, backend=backend),
+            _pack(),
+        )
+
+        offers = adapter.offers
+
+        self.assertEqual(len(offers), 14)
+        self.assertEqual({offer.name for offer in offers}, {f"技能{index:02d}" for index in range(14)})
+        self.assertGreaterEqual(len(backend.drags), 14)
 
     def test_awakening_selection_chooses_option_and_submits(self) -> None:
         actions: list[str] = []

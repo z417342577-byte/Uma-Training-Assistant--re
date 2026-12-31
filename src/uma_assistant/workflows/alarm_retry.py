@@ -305,10 +305,19 @@ class AlarmRetryHandler:
                     selected_ids = [offer.skill_id for offer in plan.selected]
                     if selected_ids:
                         self._checkpoint("alarm_retry:learn_skills")
-                        dialog = skill_page.acquire(selected_ids)
+                        returned_page = skill_page.acquire(selected_ids)
                         steps.extend(f"select_skill_{skill_id}" for skill_id in selected_ids)
                         steps.append("acquire_skill_batch")
                         learned_ids.extend(selected_ids)
+                        if returned_page.page_kind == PageKind.SKILL_SELECTION:
+                            self._checkpoint("alarm_retry:leave_skill_page")
+                            dialog = cast(
+                                SkillSelectionPage,
+                                returned_page,
+                            ).leave_without_learning()
+                            steps.append("leave_skill_page_after_learning")
+                        else:
+                            dialog = returned_page
                         if dialog.page_kind != PageKind.ALARM_DIALOG:
                             reason = "技能学习完成后未返回闹钟确认框"
                             self._event(reason, steps=steps, page_kind=dialog.page_kind)

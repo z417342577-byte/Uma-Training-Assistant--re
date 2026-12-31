@@ -461,6 +461,57 @@ class TaskPageAdapterTests(unittest.TestCase):
         self.assertAlmostEqual(dialog_clicker.clicks[0][0], 0.22)
         self.assertAlmostEqual(dialog_clicker.clicks[0][1], 0.72)
 
+    def test_alarm_failure_continue_clicks_race_reward_transition_next_again(self) -> None:
+        actions: list[str] = []
+        active = SimplePage(PageKind.TRAINING_ACTIVE)
+
+        class RewardPage:
+            page_kind = PageKind.RESULT_REWARD
+            classification = PageClassification(PageKind.RESULT_REWARD, 0.9, "ocr")
+
+        class SequenceSource(FakeSource):
+            def __init__(self, action_list, pages):
+                super().__init__(action_list, pages[0])
+                self.pages = list(pages)
+
+            def current_page(self):
+                self.actions.append("current_page")
+                self.current_calls += 1
+                return self.pages.pop(0)
+
+        source = SequenceSource(actions, [RewardPage(), active])
+        adapter = AlarmFailurePageAdapter(
+            _observation(text="コンティニュー 次へ"),
+            PageClassification(PageKind.ALARM_FAILURE, 0.9, "visual"),
+            source,
+            FakeObserver(actions),
+            clicker := FakeClickExecutor(actions),
+            _pack(),
+        )
+
+        result = adapter.continue_without_rematch()
+
+        self.assertIs(result, active)
+        self.assertEqual(source.current_calls, 2)
+        self.assertEqual(
+            actions,
+            [
+                "before_action",
+                "click",
+                "current_page",
+                "before_action",
+                "click",
+                "current_page",
+            ],
+        )
+        self.assertEqual(
+            [click[2] for click in clicker.clicks],
+            [
+                "task.alarm_failure.continue_without_rematch",
+                "task.alarm_failure.next_after_continue",
+            ],
+        )
+
     def test_skill_acquire_confirmation_uses_bottom_confirm_button(self) -> None:
         next_page = SimplePage(PageKind.SKILL_ACQUIRE_COMPLETE)
         lines = [

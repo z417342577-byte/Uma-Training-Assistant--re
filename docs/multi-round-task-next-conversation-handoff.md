@@ -152,6 +152,7 @@ TRAINING_PREPARATION / ATTACHING_TRAINING
 - 全局 loading 等待已集中到 `TaskScreenObserver.observe_stable()` 与 `GamePageNavigator`。
 - `ObservedTaskPageSource.wait_for_page_change()` 处理动作后的旧页面残影、错误过渡分类和纯动画帧。
 - 闹钟确认框点击“コンティニュー”后使用 `wait_for_alarm_rematch_outcome()`：至少 4 秒过渡保护期内忽略旧失败页，保护期后新的 `ALARM_FAILURE` 还需连续稳定约 1.5 秒才可接受；进入 `TRAINING_MAIN`／`TRAINING_ACTIVE` 等 Auto 页面则确认重赛成功。
+- 主动放弃使用闹钟时，第一次点击失败页“次へ”会进入比赛奖励过渡页；适配器会继续点击该页右下绿色“次へ”，确认离开 `RESULT_REWARD` 后才交回 Auto 等待。
 - 技能页说明省略开关是同一 `SKILL_SELECTION` 页面内的布局切换，`enable_description_omission()` 采用原地点击并重拍观察，不等待页面种类变化；刷新后立即更新开关状态、技能点与紧凑列表缓存。
 - 说明省略状态改为颜色优先、OCR 辅助：按钮绿色比例达到高阈值直接判 ON；否则使用 OCR 明确的 OFF／ON；OCR 无结论时再用低绿色与白色／中性色 OFF 基线判断，其余保持 UNKNOWN。即使 OCR 完全缺失，也会先执行颜色判断。
 - 开局动画右下角快进按钮模板：`Task.Page.OpeningFastForward`。
@@ -265,6 +266,7 @@ TRAINING_PREPARATION / ATTACHING_TRAINING
 - 说明省略改为颜色优先后：`-Suite core` 196 项通过；归档和本次真实共 4 张 OFF／ON 截图均读取正确。
 - 温泉事件接入后：`-Suite core,service` 301 项通过；素材包 `.7` 对旧 55 张归档仍为 55/55，现场温泉截图为 `hot_spring_event / 1.00`。
 - 觉醒统一“進化しない”与因子后直接进入觉醒页修复后：`-Suite core` 206 项通过；真实双组截图可识别两个独立阴性行及选中状态。
+- 放弃闹钟后的比赛奖励过渡页二次“次へ”修复后：`-Suite core` 218 项通过。
 - Auto 入口模板验证：
   - Auto 按钮命中 `training_main_before_auto.png`、`training_main_auto_started.png`；
   - 运行标记只命中 `training_main_auto_started.png`。

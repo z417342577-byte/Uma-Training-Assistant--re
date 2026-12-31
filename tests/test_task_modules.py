@@ -543,6 +543,57 @@ class AlarmRetryTests(unittest.TestCase):
             ],
         )
 
+    def test_learned_skill_page_is_left_before_alarm_rematch(self) -> None:
+        actions: list[tuple] = []
+
+        class DialogPage:
+            page_kind = PageKind.ALARM_DIALOG
+
+            def open_skill_page(self):
+                actions.append(("open_skill_page",))
+                return SkillPage()
+
+            def rematch(self):
+                actions.append(("rematch",))
+                return SimplePage(PageKind.TRAINING_ACTIVE)
+
+        dialog = DialogPage()
+
+        class ReturnedSkillPage:
+            page_kind = PageKind.SKILL_SELECTION
+
+            def leave_without_learning(self):
+                actions.append(("leave_without_learning",))
+                return dialog
+
+        class SkillPage:
+            page_kind = PageKind.SKILL_SELECTION
+            skill_points = 120
+            description_omission = DescriptionOmissionState.ON
+            offers = (SkillOffer("skill_s1", "技能一", 5, 80),)
+
+            def acquire(self, skill_ids):
+                actions.append(("acquire", tuple(skill_ids)))
+                return ReturnedSkillPage()
+
+            def leave_without_learning(self):
+                raise AssertionError("学习完成后应由返回页面执行返回")
+
+        result = AlarmRetryHandler(self._preset(), max_alarm_per_run=5).run(dialog)
+
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.details["learned_skill_ids"], ["skill_s1"])
+        self.assertIn("leave_skill_page_after_learning", result.steps)
+        self.assertEqual(
+            actions,
+            [
+                ("open_skill_page",),
+                ("acquire", ("skill_s1",)),
+                ("leave_without_learning",),
+                ("rematch",),
+            ],
+        )
+
     def test_failed_rematches_repeat_until_max_alarm_limit(self) -> None:
         actions: list[str] = []
 
