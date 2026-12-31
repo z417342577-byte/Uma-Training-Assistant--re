@@ -151,6 +151,11 @@ def support_command_label(value: object) -> str:
     return SUPPORT_COMMAND_LABELS.get(text.casefold(), text)
 
 
+SUPPORT_CARD_SCAN_DISABLED_MESSAGE = (
+    "支援卡库存扫描功能已取消，请在编成方案中使用 U-tools 本地离线资料库"
+)
+
+
 @dataclass(slots=True)
 class AccountIdentityResult:
     status: str
@@ -3493,12 +3498,14 @@ class AppService:
         from uma_assistant.recognition.inventory_scanner import InventoryScanError, VisionInventoryScanner
         from uma_assistant.recognition.windows_ocr import WindowsOcrEngine
 
+        if scan_type == "support_cards":
+            raise ValueError(SUPPORT_CARD_SCAN_DISABLED_MESSAGE)
+        if scan_type != "characters":
+            raise ValueError(f"不支持的库存扫描类型：{scan_type}")
         control = self._acquire_scan_control(scan_type)
         executor = None
         try:
             control.checkpoint("inventory_scan:start")
-            if scan_type not in {"support_cards", "characters"}:
-                raise ValueError(f"不支持的库存扫描类型：{scan_type}")
             if not self._account_exists(account_id):
                 raise ValueError("账号不存在")
             settings = self.settings()
@@ -3516,7 +3523,7 @@ class AppService:
             if display_mode == "portrait" and pack is None:
                 raise InventoryScanError("竖屏模式缺少已标定的竖屏 UI 素材包，已取消扫描")
             client = self.create_llm_client(purpose=f"library_scan_{scan_type}")
-            effective_max_screens = 600 if scan_type == "support_cards" else max_screens
+            effective_max_screens = max_screens
             executor = GameClickExecutor(
                 backend,
                 self.paths.screenshots_dir,
@@ -3578,7 +3585,7 @@ class AppService:
 
     def run_automatic_library_scan(
         self,
-        scan_type: str = "support_cards",
+        scan_type: str = "characters",
         *,
         max_screens: int = 600,
         expected_account_id: str | None = None,
@@ -3587,16 +3594,18 @@ class AppService:
         from uma_assistant.recognition.windows_ocr import WindowsOcrEngine
         from uma_assistant.workflows.game_navigation import GamePageNavigator, NavigationError
 
-        if scan_type not in {"support_cards", "characters"}:
+        if scan_type == "support_cards":
+            raise ValueError(SUPPORT_CARD_SCAN_DISABLED_MESSAGE)
+        if scan_type != "characters":
             raise ValueError(f"不支持的自动库存扫描类型：{scan_type}")
-        scan_labels = {"support_cards": "支援卡", "characters": "育成马娘"}
+        scan_labels = {"characters": "育成马娘"}
         scan_label = scan_labels[scan_type]
         control = self._acquire_scan_control(scan_type)
         executor = None
         try:
             control.checkpoint(f"{scan_type}_scan:start")
             settings = self.settings()
-            requires_llm = scan_type != "characters"
+            requires_llm = False
             if requires_llm and (not settings.llm_scan_enabled or not settings.llm_use_library_scan):
                 raise InventoryScanError("库存扫描需要先在“助手设置 → AI 模型”中启用“资料库与库存扫描”")
             if requires_llm and (not settings.llm_base_url or not settings.llm_model):
@@ -3681,7 +3690,6 @@ class AppService:
                 status=identity.status,
             )
             navigation_methods = {
-                "support_cards": ("goto_support_list", "支援卡一览"),
                 "characters": ("goto_character_list", "育成马娘一览"),
             }
             navigation_method, target_label = navigation_methods[scan_type]
@@ -3745,9 +3753,6 @@ class AppService:
         finally:
             if executor is not None:
                 executor.restore_window_position()
-
-    def run_automatic_support_card_scan(self, *, max_screens: int = 600):
-        return self.run_automatic_library_scan("support_cards", max_screens=max_screens)
 
     def run_completed_training_hall_scan(self, account_id: str):
         """Scan the just-finished Uma directly on the training completion screen."""

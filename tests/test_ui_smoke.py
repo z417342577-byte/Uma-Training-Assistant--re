@@ -225,8 +225,7 @@ class DesktopSmokeTests(unittest.TestCase):
         finally:
             shutil.rmtree(temp_path, ignore_errors=True)
 
-    def test_support_deck_editor_friend_catalog_filter_and_round_trip(self) -> None:
-        from uma_assistant.domain.models import OwnedSupportCard
+    def test_support_deck_uses_offline_catalog_type_filters_and_round_trip(self) -> None:
         from uma_assistant.ui import DesktopApp
 
         temp_path = Path.cwd() / ".tmp_tests" / uuid.uuid4().hex
@@ -234,27 +233,70 @@ class DesktopSmokeTests(unittest.TestCase):
         try:
             service = AppService(AppPaths(temp_path))
             account_id = service.accounts.create("编成测试")
-            catalog_models = service.catalog.list_models("support_card")[:8]
-            for index, model in enumerate(catalog_models[:6]):
-                service.account_library.upsert_support_card(
-                    OwnedSupportCard(
-                        account_id=account_id,
-                        card_id=f"own_{index}",
-                        display_name=model.canonical_name,
-                        rarity=str(model.metadata.get("rarity", "")),
-                        card_type=str(model.metadata.get("command", "")),
-                        level=50,
-                        limit_break=4,
-                    )
-                )
+            catalog_models = service.catalog.list_models("support_card")
             app = DesktopApp(service)
-            app.withdraw()
+            app.attributes("-alpha", 0.0)
             try:
                 app.show_page("formations")
                 app.update_idletasks()
                 page = app.pages["formations"]
                 self.assertEqual(len(page.support_deck._frames), 6)
-                self.assertEqual(len(page._support_owned_view_items), 6)
+                self.assertEqual(page.support_library_mode, "own")
+                self.assertEqual(len(page.support_grid._items), 575)
+                self.assertTrue(
+                    all(
+                        item.metadata.get("library_source") == "catalog"
+                        for item in page.support_grid._items
+                    )
+                )
+
+                widget_texts: list[str] = []
+
+                def collect_texts(widget) -> None:
+                    for child in widget.winfo_children():
+                        try:
+                            value = str(child.cget("text"))
+                        except Exception:
+                            value = ""
+                        if value:
+                            widget_texts.append(value)
+                        collect_texts(child)
+
+                collect_texts(page)
+                self.assertNotIn("扫描支援卡", widget_texts)
+                self.assertEqual(
+                    list(page.support_type_buttons),
+                    ["全部", "力量", "速度", "耐力", "友人", "智力", "根性"],
+                )
+
+                app.geometry("1100x700+0+0")
+                app.show_page("formations")
+                page.notebook.select(page.tab_skill_presets)
+                for _ in range(4):
+                    app.update_idletasks()
+                    app.update()
+                viewport = app.page_viewports["formations"]
+                self.assertFalse(viewport.h_scroll.winfo_ismapped())
+                adaptive_buttons = [
+                    *page.support_type_buttons.values(),
+                    *page.support_rarity_buttons.values(),
+                    *page.support_view_buttons.values(),
+                ]
+                for button in adaptive_buttons:
+                    self.assertGreater(button.winfo_reqwidth(), 1)
+                adaptive_rows = {
+                    button.master for button in adaptive_buttons
+                }
+                for row in adaptive_rows:
+                    self.assertLessEqual(
+                        row.winfo_reqwidth(),
+                        viewport.canvas.winfo_width() + 1,
+                    )
+                app.geometry("1240x800+0+0")
+                for _ in range(4):
+                    app.update_idletasks()
+                    app.update()
+
                 for index in range(5):
                     page._activate_support_picker_item(page.support_grid._items[index])
                 self.assertEqual(len(page.support_deck.own_choices()), 5)
@@ -269,6 +311,41 @@ class DesktopSmokeTests(unittest.TestCase):
                 self.assertEqual(sum(rarity_counts.values()), 575)
                 self.assertEqual(rarity_counts, {"SSR": 325, "SR": 102, "R": 148})
                 page._set_support_rarity_filter("全部")
+
+                expected_type_commands = {
+                    "力量": "power",
+                    "速度": "speed",
+                    "耐力": "stamina",
+                    "友人": "friend",
+                    "智力": "wisdom",
+                    "根性": "guts",
+                }
+                for label, command in expected_type_commands.items():
+                    page._set_support_type_filter(label)
+                    self.assertEqual(
+                        len(page.support_grid._items),
+                        sum(
+                            1
+                            for model in catalog_models
+                            if model.metadata.get("command") == command
+                        ),
+                    )
+                    self.assertTrue(
+                        all(
+                            item.metadata.get("command_label") == label
+                            for item in page.support_grid._items
+                        )
+                    )
+                page._set_support_type_filter("力量")
+                page._set_support_rarity_filter("SSR")
+                self.assertTrue(
+                    all(
+                        item.badge == "SSR" and item.metadata.get("command_label") == "力量"
+                        for item in page.support_grid._items
+                    )
+                )
+                page._set_support_rarity_filter("全部")
+                page._set_support_type_filter("全部")
                 own_names = {choice.display_name for choice in page.support_deck.own_choices()}
                 friend_item = next(item for item in page.support_grid._items if item.title not in own_names)
                 page._activate_support_picker_item(friend_item)
@@ -279,12 +356,16 @@ class DesktopSmokeTests(unittest.TestCase):
                 self.assertEqual(len(presets), 1)
                 self.assertEqual(presets[0].metadata.get("schema"), "uma.support_formation.v2")
                 self.assertEqual(len(presets[0].own_card_ids), 5)
+                self.assertTrue(
+                    all(card_id.startswith("support_card_") for card_id in presets[0].own_card_ids)
+                )
 
                 page._clear_support_deck()
                 page.support_formation_combo.set(next(iter(page._support_formation_map)))
                 page._load_selected_support_formation()
                 self.assertEqual(len(page.support_deck.own_choices()), 5)
                 self.assertIsNotNone(page.support_deck.friend_choice())
+                self.assertEqual(page.support_type_filter, "全部")
             finally:
                 app.destroy()
         finally:

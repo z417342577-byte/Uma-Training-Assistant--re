@@ -250,7 +250,7 @@ class SupportDeckPanel(tk.Frame):
             self._images.pop(index, None)
             image_label.configure(image="", text="＋", fg=COLORS["muted"])
             name_label.configure(text="选择好友卡" if index == 5 else "点击选择", fg=COLORS["muted"])
-            meta_label.configure(text="完整资料库" if index == 5 else "")
+            meta_label.configure(text="完整离线库" if index == 5 else "本地离线库")
             badge_label.place_forget()
             remove_label.configure(text="")
             return

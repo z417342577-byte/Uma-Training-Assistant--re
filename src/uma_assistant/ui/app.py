@@ -73,6 +73,8 @@ SUPPORT_TYPE_LABELS = {
     "group": "团队",
 }
 
+SUPPORT_TYPE_FILTERS = ("全部", "力量", "速度", "耐力", "友人", "智力", "根性")
+
 
 def support_type_label(value: object) -> str:
     text = str(value or "").strip()
@@ -1885,6 +1887,7 @@ class FormationPage(BasePage):
         self.support_view_mode = "grid"
         self.support_library_mode = "own"
         self.support_rarity_filter = "全部"
+        self.support_type_filter = "全部"
         self._support_owned_view_items: list[CardViewItem] = []
         self._support_catalog_items: list[CardViewItem] = []
         self._support_catalog_version = ""
@@ -2020,9 +2023,9 @@ class FormationPage(BasePage):
         toolbar = self._toolbar(self.tab_support)
         row_one = tk.Frame(toolbar, bg=COLORS["surface"])
         row_one.pack(fill="x", padx=8, pady=5)
-        ttk.Button(row_one, text="新增自身卡", width=8, style="Compact.TButton", command=self._add_support_card).pack(side="left", padx=(0, 2))
-        ttk.Button(row_one, text="扫描支援卡", width=8, style="Compact.TButton", command=lambda: self._scan("support_cards")).pack(side="left", padx=2)
-        ttk.Button(row_one, text="删除库存", width=7, style="Compact.Danger.TButton", command=self._delete_support_card).pack(side="left", padx=2)
+        ttk.Label(row_one, text="选卡来源：U-tools 本地离线库", style="CardMuted.TLabel").pack(
+            side="left", padx=(4, 10)
+        )
         self.support_preset_name = tk.StringVar(value="我的支援卡编成")
         ttk.Entry(row_one, textvariable=self.support_preset_name, width=12).pack(side="left", padx=(6, 2))
         ttk.Button(row_one, text="保存方案", width=7, style="Compact.Accent.TButton", command=self._save_support_formation).pack(side="left", padx=2)
@@ -2067,13 +2070,6 @@ class FormationPage(BasePage):
             )
             button.grid(row=0, column=column, sticky="ew", padx=2)
             self.support_library_buttons[key] = button
-        ttk.Button(
-            tabs,
-            text="绑定选中卡面",
-            style="Compact.TButton",
-            command=self._bind_selected_support_card,
-        ).grid(row=0, column=2, sticky="e", padx=(8, 2))
-
         filter_row = tk.Frame(picker, bg=COLORS["surface"])
         filter_row.pack(fill="x", padx=8, pady=(0, 3))
         ttk.Label(filter_row, text="稀有度", style="Card.TLabel").pack(side="left", padx=(2, 4))
@@ -2111,7 +2107,25 @@ class FormationPage(BasePage):
             )
             button.pack(side="right", padx=2)
             self.support_view_buttons[key] = button
-        self.support_picker_hint = ttk.Label(filter_row, text="", style="CardMuted.TLabel")
+        type_filter_row = tk.Frame(picker, bg=COLORS["surface"])
+        type_filter_row.pack(fill="x", padx=8, pady=(0, 4))
+        ttk.Label(type_filter_row, text="类型", style="Card.TLabel").pack(side="left", padx=(2, 4))
+        self.support_type_buttons: dict[str, tk.Button] = {}
+        for card_type in SUPPORT_TYPE_FILTERS:
+            button = tk.Button(
+                type_filter_row,
+                text=card_type,
+                command=lambda value=card_type: self._set_support_type_filter(value),
+                relief="flat",
+                borderwidth=0,
+                padx=8,
+                pady=3,
+                font=("Microsoft YaHei UI", 8, "bold"),
+                cursor="hand2",
+            )
+            button.pack(side="left", padx=2)
+            self.support_type_buttons[card_type] = button
+        self.support_picker_hint = ttk.Label(type_filter_row, text="", style="CardMuted.TLabel")
         self.support_picker_hint.pack(side="right", padx=(4, 4))
 
         self.support_view_container = tk.Frame(picker, bg=COLORS["background"])
@@ -2149,6 +2163,7 @@ class FormationPage(BasePage):
         self.support_grid.set_loading_enabled(False)
         self._update_support_library_buttons()
         self._update_support_rarity_buttons()
+        self._update_support_type_buttons()
         self._set_support_view("grid")
 
     def _set_support_view(self, mode: str) -> None:
@@ -2179,6 +2194,16 @@ class FormationPage(BasePage):
     def _update_support_rarity_buttons(self) -> None:
         for key, button in self.support_rarity_buttons.items():
             active = key == self.support_rarity_filter
+            button.configure(
+                bg=COLORS["accent"] if active else COLORS["surface_alt"],
+                fg="white" if active else COLORS["text"],
+                activebackground=COLORS["accent_dark"] if active else COLORS["sidebar_hover"],
+                activeforeground="white" if active else COLORS["text"],
+            )
+
+    def _update_support_type_buttons(self) -> None:
+        for key, button in self.support_type_buttons.items():
+            active = key == self.support_type_filter
             button.configure(
                 bg=COLORS["accent"] if active else COLORS["surface_alt"],
                 fg="white" if active else COLORS["text"],
@@ -2217,6 +2242,12 @@ class FormationPage(BasePage):
         self._update_support_rarity_buttons()
         self._apply_support_picker_filter()
 
+    def _set_support_type_filter(self, card_type: str) -> None:
+        value = str(card_type or "全部")
+        self.support_type_filter = value if value in SUPPORT_TYPE_FILTERS else "全部"
+        self._update_support_type_buttons()
+        self._apply_support_picker_filter()
+
     def _schedule_support_picker_filter(self, *_args) -> None:
         if not hasattr(self, "support_grid"):
             return
@@ -2238,16 +2269,19 @@ class FormationPage(BasePage):
             except tk.TclError:
                 pass
             self._support_filter_job = None
-        source = (
-            self._support_catalog_items
-            if self.support_library_mode == "friend"
-            else self._support_owned_view_items
-        )
+        source = self._support_catalog_view_items()
         query = "".join(self.support_search_var.get().casefold().split())
         filtered: list[CardViewItem] = []
         for item in source:
             rarity = str(item.badge or item.metadata.get("rarity", "")).upper()
             if self.support_rarity_filter != "全部" and rarity != self.support_rarity_filter:
+                continue
+            card_type = support_type_label(
+                item.metadata.get("command_label")
+                or item.metadata.get("command")
+                or item.metadata.get("card_type")
+            )
+            if self.support_type_filter != "全部" and card_type != self.support_type_filter:
                 continue
             if query:
                 haystack = "".join(
@@ -2302,7 +2336,10 @@ class FormationPage(BasePage):
         slot_index = self.support_deck.active_slot
         target = "好友位" if slot_index == 5 else f"自身{slot_index + 1}"
         library = "好友库" if self.support_library_mode == "friend" else "自己的库"
-        filter_text = self.support_rarity_filter
+        filters = [self.support_rarity_filter]
+        if self.support_type_filter != "全部":
+            filters.append(self.support_type_filter)
+        filter_text = " · ".join(filters)
         suffix = f"（{filtered_count}）" if filtered_count is not None else ""
         self.support_picker_hint.configure(text=f"目标：{target} · {library} · {filter_text}{suffix}")
 
@@ -2322,15 +2359,25 @@ class FormationPage(BasePage):
         metadata = dict(item.metadata)
         rarity = str(item.badge or metadata.get("rarity", "")).upper()
         card_type = support_type_label(metadata.get("command_label") or metadata.get("command") or metadata.get("card_type"))
-        if source == "own" and isinstance(item.raw, OwnedSupportCard):
-            card = item.raw
+        if source == "own":
+            if isinstance(item.raw, OwnedSupportCard):
+                card = item.raw
+                return SupportCardChoice(
+                    card_id=card.card_id,
+                    display_name=item.title,
+                    rarity=str(card.rarity or rarity).upper(),
+                    card_type=support_type_label(card.card_type or card_type),
+                    level=card.level,
+                    limit_break=card.limit_break,
+                    image_path=item.image_path,
+                    source="own",
+                    metadata=metadata,
+                )
             return SupportCardChoice(
-                card_id=card.card_id,
+                card_id=item.key,
                 display_name=item.title,
-                rarity=str(card.rarity or rarity).upper(),
-                card_type=support_type_label(card.card_type or card_type),
-                level=card.level,
-                limit_break=card.limit_break,
+                rarity=rarity,
+                card_type=card_type,
                 image_path=item.image_path,
                 source="own",
                 metadata=metadata,
@@ -3891,6 +3938,10 @@ class FormationPage(BasePage):
         own_metadata = metadata.get("own_cards") if isinstance(metadata.get("own_cards"), list) else []
         slots: list[SupportCardChoice | None] = []
         for index, card_id in enumerate(preset.own_card_ids[:5]):
+            view_item = catalog_by_id.get(card_id)
+            if view_item is not None:
+                slots.append(self._choice_from_support_view_item(view_item, "own"))
+                continue
             view_item = owned_by_id.get(card_id)
             if view_item is not None:
                 slots.append(self._choice_from_support_view_item(view_item, "own"))
@@ -3942,11 +3993,13 @@ class FormationPage(BasePage):
         self.support_preset_name.set(preset.name)
         self.support_library_mode = "own"
         self.support_rarity_filter = "全部"
+        self.support_type_filter = "全部"
         self.support_search_var.set("")
         next_slot = self.support_deck.first_empty_own_slot()
         self.support_deck.set_active_slot(next_slot if next_slot is not None else 0)
         self._update_support_library_buttons()
         self._update_support_rarity_buttons()
+        self._update_support_type_buttons()
         self._apply_support_picker_filter()
         self.support_saved_status.configure(text=f"已载入：{preset.name}")
         self.support_picker_hint.configure(text=f"已载入方案：{preset.name}")
@@ -4384,6 +4437,13 @@ class FormationPage(BasePage):
         messagebox.showinfo("当前配置扫描完成", summary, parent=self)
 
     def _scan(self, scan_type: str) -> None:
+        if scan_type == "support_cards":
+            messagebox.showinfo(
+                "功能已取消",
+                "支援卡已改用 U-tools 本地离线资料库，不再从游戏库存扫描。",
+                parent=self,
+            )
+            return
         account_id = self._account_id()
         if scan_type == "race_schedule":
             if not account_id:
@@ -4416,7 +4476,7 @@ class FormationPage(BasePage):
 
         def worker() -> None:
             try:
-                if scan_type in {"support_cards", "characters"}:
+                if scan_type == "characters":
                     result = self.service.run_automatic_library_scan(
                         scan_type,
                         max_screens=600,
