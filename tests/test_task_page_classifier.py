@@ -5,7 +5,11 @@ from types import SimpleNamespace
 
 from uma_assistant.devices.base import CapturedViewport
 from uma_assistant.workflows.page_contracts import PageKind
-from uma_assistant.workflows.task_page_classifier import TaskPageClassifier
+from uma_assistant.workflows.task_page_classifier import (
+    TaskPageClassifier,
+    hot_spring_ocr_confirmed,
+    is_hot_spring_event_text,
+)
 from uma_assistant.workflows.task_screen_observer import TaskScreenObservation
 
 
@@ -60,6 +64,20 @@ class TaskPageClassifierTests(unittest.TestCase):
         )
         self.assertEqual(result.page_kind, PageKind.UMA_DETAIL)
         self.assertEqual(result.source, "visual")
+
+    def test_hot_spring_ocr_confirmation_requires_title_and_skip(self) -> None:
+        self.assertTrue(
+            hot_spring_ocr_confirmed(
+                _observation("挑戦終了温泉旅行SKIPOFF温泉旅行")
+            )
+        )
+        self.assertTrue(is_hot_spring_event_text("温泉旅行 SKIP ON"))
+        self.assertFalse(
+            hot_spring_ocr_confirmed(
+                _observation("育成ウマ娘イベント武者震いおまかせ中呼び止める")
+            )
+        )
+        self.assertFalse(hot_spring_ocr_confirmed(_observation("温泉旅行")))
 
     def test_opening_fast_forward_visual_anchor_maps_to_story_substate(self) -> None:
         result = TaskPageClassifier().classify(

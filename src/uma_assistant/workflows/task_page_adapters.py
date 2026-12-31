@@ -7,7 +7,10 @@ from uma_assistant.assets.ui_pack import UiPack
 from uma_assistant.data.factor_options import specified_factor_option
 from uma_assistant.devices.base import NormalizedPoint
 from uma_assistant.engines.factors import FactorCandidate
-from uma_assistant.workflows.alarm_skill_reader import AlarmSkillCompactReader
+from uma_assistant.workflows.alarm_skill_reader import (
+    AlarmSkillCompactReader,
+    SkillAcquireReport,
+)
 from uma_assistant.workflows.page_contracts import (
     AdvanceableSettlementPage,
     AlarmDialogPage,
@@ -746,6 +749,8 @@ class SkillSelectionPageAdapter(
         self.decide_enabled = snapshot.decide_enabled
         self._offers_before_scan = snapshot.offers
         self._all_offers = None
+        self._scanned_at_bottom = False
+        self.last_acquire_report: SkillAcquireReport | None = None
 
     def _current_snapshot(self):
         snapshot = self.reader.read(self.observation)
@@ -813,6 +818,7 @@ class SkillSelectionPageAdapter(
 
     def _scroll_to_top(self) -> None:
         if not self._can_drag():
+            self._scanned_at_bottom = False
             return
         for _ in range(self.max_scroll_pages):
             before = self._current_snapshot()
@@ -823,6 +829,7 @@ class SkillSelectionPageAdapter(
             )
             after = self._wait_for_stable_view()
             if self._views_match(before, after):
+                self._scanned_at_bottom = False
                 return
         raise PageActionError("技能列表向上滚动达到上限，仍未到达顶部")
 
@@ -852,6 +859,7 @@ class SkillSelectionPageAdapter(
             return self._all_offers
         if not self._can_drag():
             self._all_offers = tuple(self._offers_before_scan)
+            self._scanned_at_bottom = False
             return self._all_offers
         self._scroll_to_top()
         merged = {}
@@ -876,6 +884,7 @@ class SkillSelectionPageAdapter(
                 f"技能列表向下滚动达到 {self.max_scroll_pages} 页上限，仍未到达底部，无法确认全部可学习技能"
             )
         self._all_offers = tuple(merged.values())
+        self._scanned_at_bottom = True
         self._event(
             "task.skill_selection.scan_completed",
             "技能列表已扫描到最底部",
@@ -906,6 +915,7 @@ class SkillSelectionPageAdapter(
         snapshot = self._current_snapshot()
         self._offers_before_scan = snapshot.offers
         self._all_offers = None
+        self._scanned_at_bottom = False
         return self
 
     def _select_visible_targets(
@@ -913,8 +923,10 @@ class SkillSelectionPageAdapter(
         unresolved: set[str],
         *,
         action_id: str,
+        skipped: dict[str, str] | None = None,
     ) -> list[str]:
         selected: list[str] = []
+        skipped = skipped if skipped is not None else {}
         while unresolved:
             snapshot = self._current_snapshot()
             rows_by_id = self._known_rows_by_id(snapshot)
@@ -947,11 +959,14 @@ class SkillSelectionPageAdapter(
                 )
                 self._event(
                     "task.skill_selection.select_button_disabled",
-                    "目标技能的 + 按钮为灰色，无法点击",
+                    "目标技能的 + 按钮为灰色，已跳过",
                     targets=details,
                     decide_enabled=snapshot.decide_enabled,
                 )
-                raise PageActionError(f"目标技能的 + 按钮不可点击（可能技能点不足）：{details}")
+                for skill_id in visible_targets:
+                    unresolved.discard(skill_id)
+                    skipped[skill_id] = "button_disabled"
+                continue
             target = sorted(
                 clickable,
                 key=lambda skill_id: rows_by_id[skill_id].select_point[1],
@@ -959,9 +974,16 @@ class SkillSelectionPageAdapter(
             )[0]
             row = rows_by_id[target]
             if not self._click_and_verify_select(target, row, action_id=action_id):
-                raise PageActionError(
-                    f"点击技能「{row.offer.name}」的 + 按钮后未能确认选中状态"
+                self._event(
+                    "task.skill_selection.select_skipped",
+                    f"点击技能「{row.offer.name}」后未确认选中，已跳过",
+                    skill_id=target,
+                    skill_name=row.offer.name,
+                    price=row.offer.price,
                 )
+                unresolved.discard(target)
+                skipped[target] = "unverified"
+                continue
             unresolved.discard(target)
             selected.append(target)
         return selected
@@ -1051,20 +1073,45 @@ class SkillSelectionPageAdapter(
         return False
 
     def acquire(self, skill_ids: Sequence[str]) -> TaskPage:
+        page, _report = self.acquire_with_report(skill_ids)
+        return page
+
+    def acquire_with_report(
+        self,
+        skill_ids: Sequence[str],
+        *,
+        start_from_current: bool = False,
+    ) -> tuple[TaskPage, SkillAcquireReport]:
         if self.description_omission is not DescriptionOmissionState.ON:
             raise PageActionError("技能说明省略尚未处于 ON，不能读取紧凑列表并批量学习")
-        unresolved = {str(skill_id) for skill_id in skill_ids if str(skill_id or "").strip()}
+        requested = tuple(
+            dict.fromkeys(
+                str(skill_id)
+                for skill_id in skill_ids
+                if str(skill_id or "").strip()
+            )
+        )
+        report = SkillAcquireReport(requested_ids=requested)
+        unresolved = set(requested)
         if not unresolved:
-            return self
+            self.last_acquire_report = report
+            return self, report
 
+        use_current_bottom = bool(start_from_current and self._scanned_at_bottom)
+        direction = "up" if use_current_bottom else "down"
         self._all_offers = None
-        if self._can_drag():
+        self._scanned_at_bottom = False
+        if not use_current_bottom and self._can_drag():
             self._scroll_to_top()
-        reached_bottom = False
+        selected_ids: list[str] = []
+        reached_edge = False
         for _ in range(self.max_scroll_pages):
-            self._select_visible_targets(
-                unresolved,
-                action_id="task.skill_selection.select",
+            selected_ids.extend(
+                self._select_visible_targets(
+                    unresolved,
+                    action_id="task.skill_selection.select",
+                    skipped=report.skipped,
+                )
             )
             if not unresolved:
                 break
@@ -1074,28 +1121,51 @@ class SkillSelectionPageAdapter(
             self._drag_box(
                 "task.alarm_skill.list",
                 self.EDITABLE_LIST_BOX,
-                direction="down",
+                direction=direction,
             )
             after = self._wait_for_stable_view()
             if self._views_match(before_drag, after):
-                reached_bottom = True
+                reached_edge = True
                 break
 
-        if unresolved:
-            missing = ", ".join(sorted(unresolved))
-            if self._can_drag() and not reached_bottom:
-                raise PageActionError(
-                    f"技能列表向下滚动达到 {self.max_scroll_pages} 页上限，仍未找到指定技能：{missing}"
-                )
-            raise PageActionError(f"技能列表未找到可学习的指定技能：{missing}")
+        report.selected_ids = tuple(selected_ids)
+        report.reached_edge = reached_edge
+        report.search_direction = direction
+        for skill_id in sorted(unresolved):
+            report.skipped.setdefault(
+                skill_id,
+                "not_found" if (reached_edge or not self._can_drag()) else "search_limit",
+            )
+        if report.skipped:
+            self._event(
+                "task.skill_selection.targets_skipped",
+                "部分目标技能未找到或当前不可学习，已跳过并继续",
+                requested_ids=list(requested),
+                selected_ids=list(selected_ids),
+                skipped=dict(report.skipped),
+                reached_edge=reached_edge,
+                search_direction=direction,
+            )
+        self.last_acquire_report = report
 
         if not self.decide_enabled:
-            latest = self._wait_for_stable_view(reference=self._current_snapshot(), max_attempts=3)
+            if not selected_ids:
+                self._event(
+                    "task.skill_selection.nothing_selected",
+                    "本批没有可学习的技能，未点击决定",
+                    requested_ids=list(requested),
+                    skipped=dict(report.skipped),
+                )
+                return self, report
+            latest = self._wait_for_stable_view(
+                reference=self._current_snapshot(),
+                max_attempts=3,
+            )
             if not latest.decide_enabled:
                 self._event(
                     "task.skill_selection.decide_disabled",
                     "技能已选但决定按钮仍为灰色，未点击决定",
-                    skill_ids=sorted(str(item) for item in skill_ids),
+                    skill_ids=list(selected_ids),
                     skill_points=self.skill_points,
                 )
                 raise PageActionError("技能已选但决定按钮仍为灰色，未点击决定")
@@ -1110,7 +1180,8 @@ class SkillSelectionPageAdapter(
             page = cast(SkillAcquireConfirmPage, page).confirm_acquire()
         if page.page_kind == PageKind.SKILL_ACQUIRE_COMPLETE:
             page = cast(SkillAcquireCompletePage, page).close()
-        return page
+        self._scanned_at_bottom = False
+        return page, report
 
     def leave_without_learning(self) -> AlarmDialogPage:
         return cast(

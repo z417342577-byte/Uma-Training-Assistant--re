@@ -15,6 +15,7 @@ from uma_assistant.domain.models import (
 from uma_assistant.engines.factors import FactorCandidate, FactorValue
 from uma_assistant.engines.skills import SkillOffer
 from uma_assistant.workflows.alarm_retry import AlarmRetryHandler
+from uma_assistant.workflows.alarm_skill_reader import SkillAcquireReport
 from uma_assistant.workflows.awakening_evolution import AwakeningEvolutionHandler
 from uma_assistant.workflows.ending_skill import EndingSkillHandler
 from uma_assistant.workflows.hot_spring_event import HotSpringEventHandler
@@ -543,6 +544,65 @@ class AlarmRetryTests(unittest.TestCase):
             ],
         )
 
+    def test_alarm_skill_batch_starts_from_scanned_bottom_and_skips_missing(self) -> None:
+        actions: list[tuple] = []
+
+        class DialogPage:
+            page_kind = PageKind.ALARM_DIALOG
+
+            def open_skill_page(self):
+                actions.append(("open_skill_page",))
+                return SkillPage()
+
+            def rematch(self):
+                actions.append(("rematch",))
+                return SimplePage(PageKind.TRAINING_ACTIVE)
+
+        dialog = DialogPage()
+
+        class SkillPage:
+            page_kind = PageKind.SKILL_SELECTION
+            skill_points = 120
+            description_omission = DescriptionOmissionState.ON
+            offers = (
+                SkillOffer("skill_s1", "技能一", 5, 80),
+                SkillOffer("skill_s3", "技能三", 4, 30),
+            )
+
+            def acquire_with_report(self, skill_ids, *, start_from_current=False):
+                ids = tuple(skill_ids)
+                actions.append(("acquire_report", ids, bool(start_from_current)))
+                return dialog, SkillAcquireReport(
+                    requested_ids=ids,
+                    selected_ids=("skill_s1",),
+                    skipped={"skill_s3": "not_found"},
+                )
+
+            def leave_without_learning(self):
+                raise AssertionError("已提交技能批次后不应走无学习返回")
+
+        class FailurePage:
+            page_kind = PageKind.ALARM_FAILURE
+
+            def open_alarm_dialog(self):
+                actions.append(("open_alarm_dialog",))
+                return dialog
+
+        result = AlarmRetryHandler(self._preset(), max_alarm_per_run=5).run(FailurePage())
+
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.details["learned_skill_ids"], ["skill_s1"])
+        self.assertNotIn("select_skill_skill_s3", result.steps)
+        self.assertEqual(
+            actions,
+            [
+                ("open_alarm_dialog",),
+                ("open_skill_page",),
+                ("acquire_report", ("skill_s1", "skill_s3"), True),
+                ("rematch",),
+            ],
+        )
+
     def test_learned_skill_page_is_left_before_alarm_rematch(self) -> None:
         actions: list[tuple] = []
 
@@ -1053,6 +1113,16 @@ class EndingSkillTests(unittest.TestCase):
                 self.skill_points -= sum(prices[skill_id] for skill_id in ids)
                 return self
 
+            def acquire_with_report(self, skill_ids, *, start_from_current=False):
+                ids = tuple(skill_ids)
+                actions.append(("acquire_batch", ids, bool(start_from_current)))
+                self.owned.update(ids)
+                self.skill_points -= sum(prices[skill_id] for skill_id in ids)
+                return self, SkillAcquireReport(
+                    requested_ids=ids,
+                    selected_ids=ids,
+                )
+
             def back_to_completion_confirm(self):
                 actions.append(("back",))
                 return SimplePage(PageKind.COMPLETION_CONFIRM)
@@ -1075,9 +1145,67 @@ class EndingSkillTests(unittest.TestCase):
             actions,
             [
                 ("open",),
-                ("acquire", ("base", "gold1")),
-                ("acquire", ("evolve1",)),
-                ("acquire", ("gold2",)),
+                ("acquire_batch", ("base", "gold1", "gold2"), True),
+                ("acquire_batch", ("evolve1",), False),
+                ("back",),
+            ],
+        )
+
+    def test_skips_missing_optional_targets_without_pausing(self) -> None:
+        actions: list[tuple] = []
+
+        class SkillPage:
+            page_kind = PageKind.SKILL_SELECTION
+            skill_points = 500
+
+            @property
+            def offers(self):
+                return (
+                    SkillOffer("base", "base", 1, 100),
+                    SkillOffer("gold1", "gold1", 1, 100),
+                )
+
+            def acquire_with_report(self, skill_ids, *, start_from_current=False):
+                ids = tuple(skill_ids)
+                actions.append(("acquire_batch", ids, bool(start_from_current)))
+                return self, SkillAcquireReport(
+                    requested_ids=ids,
+                    selected_ids=(ids[0],),
+                    skipped={ids[1]: "not_found"},
+                )
+
+            def back_to_completion_confirm(self):
+                actions.append(("back",))
+                return SimplePage(PageKind.COMPLETION_CONFIRM)
+
+        class CompletionPage:
+            page_kind = PageKind.COMPLETION_CONFIRM
+
+            def open_ending_skills(self):
+                actions.append(("open",))
+                return SkillPage()
+
+        preset = EndingSkillPreset(
+            preset_id="p",
+            account_id="account",
+            name="结局技能",
+            enabled=True,
+            rules=[
+                SkillPresetRule("base", "base", priority=1, stage_level=1, kind="purchase"),
+                SkillPresetRule("gold1", "gold1", priority=1, stage_level=1, kind="purchase"),
+            ],
+        )
+        result = EndingSkillHandler(preset).run(CompletionPage())
+
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.details["learned_skill_ids"], ["base"])
+        self.assertEqual(result.details["skipped_skill_ids"], ["gold1"])
+        self.assertEqual(result.details["skipped_reasons"], {"gold1": "not_found"})
+        self.assertEqual(
+            actions,
+            [
+                ("open",),
+                ("acquire_batch", ("base", "gold1"), True),
                 ("back",),
             ],
         )

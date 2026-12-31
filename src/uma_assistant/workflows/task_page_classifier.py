@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from dataclasses import dataclass
+from typing import Any
 
 from uma_assistant.workflows.page_contracts import PageKind
 from uma_assistant.workflows.task_screen_observer import TaskScreenObservation
@@ -37,6 +38,22 @@ def match_key(value: object) -> str:
     for dash in ("‐", "‑", "‒", "–", "—", "―", "−", "-"):
         text = text.replace(dash, "ー")
     return re.sub(r"[\s_・,，。、:：;；!?！？()（）「」『』【】\[\]/\\]+", "", text)
+
+
+def is_hot_spring_event_text(value: object) -> bool:
+    key = match_key(value)
+    return "温泉旅行" in key and "skip" in key
+
+
+def hot_spring_ocr_confirmed(observation: Any) -> bool:
+    """Require the hot-spring title and SKIP control in OCR, not only a template."""
+
+    parts = [str(getattr(observation, "ocr_text", "") or "")]
+    ocr = getattr(observation, "ocr", None)
+    lines = getattr(ocr, "lines", ()) if ocr is not None else ()
+    for line in lines or ():
+        parts.append(str(getattr(line, "text", "") or ""))
+    return is_hot_spring_event_text("".join(parts))
 
 
 class TaskPageClassifier:
@@ -114,7 +131,7 @@ class TaskPageClassifier:
         if not key:
             return None
 
-        if "温泉旅行" in key and ("skipoff" in key or "skipon" in key):
+        if is_hot_spring_event_text(key):
             return self._result(
                 PageKind.HOT_SPRING_EVENT,
                 "温泉旅行",

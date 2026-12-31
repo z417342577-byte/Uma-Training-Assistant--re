@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, cast
 
 from uma_assistant.domain.models import EndingSkillPreset, SkillPresetRule
@@ -49,6 +50,50 @@ class EndingSkillHandler:
             upgrade_from_id=str(rule.upgrade_from_id or "").strip() or None,
             reserve_first=bool(rule.reserve_first),
         )
+
+    def _plan_all_stages(
+        self,
+        offers,
+        rules: list[SkillPresetRule],
+        available_points: int,
+    ) -> tuple[list[str], list[str]]:
+        """Plan all priority levels in one simulation, splitting purchases and upgrades."""
+
+        simulated = [replace(offer) for offer in offers]
+        remaining = int(available_points)
+        purchase_ids: list[str] = []
+        upgrade_ids: list[str] = []
+        for level in range(1, 5):
+            level_rules = [
+                rule
+                for rule in rules
+                if max(1, min(4, int(rule.priority or 1))) == level
+            ]
+            if not level_rules:
+                continue
+            for kind, bucket in (("purchase", purchase_ids), ("upgrade", upgrade_ids)):
+                kind_rules = [rule for rule in level_rules if rule.kind == kind]
+                if not kind_rules:
+                    continue
+                plan = plan_ending_stage(
+                    list(simulated),
+                    [self._engine_rule(rule, level, kind) for rule in kind_rules],
+                    remaining,
+                    stage_level=level,
+                    higher_priority_reserve=0,
+                )
+                planned_ids = [offer.skill_id for offer in plan.selected]
+                if not planned_ids:
+                    continue
+                planned_set = set(planned_ids)
+                for offer in simulated:
+                    if offer.skill_id in planned_set:
+                        offer.selected = True
+                remaining = int(plan.remaining_points)
+                for skill_id in planned_ids:
+                    if skill_id not in bucket:
+                        bucket.append(skill_id)
+        return purchase_ids, upgrade_ids
 
     @staticmethod
     def _description_omission_state(page: TaskPage) -> DescriptionOmissionState | None:
@@ -112,6 +157,7 @@ class EndingSkillHandler:
         learned_ids: list[str] = []
         upgraded_ids: list[str] = []
         levels_processed: list[int] = []
+        skipped_reasons: dict[str, str] = {}
         try:
             if initial_page.page_kind == PageKind.SKILL_SELECTION:
                 skill_page = cast(EndingSkillPage, initial_page)
@@ -136,43 +182,62 @@ class EndingSkillHandler:
             assert skill_page is not None
 
             for level in range(1, 5):
-                level_rules = [
-                    rule
+                if any(
+                    max(1, min(4, int(rule.priority or 1))) == level
                     for rule in rules
-                    if max(1, min(4, int(rule.priority or 1))) == level
-                ]
-                if not level_rules:
-                    continue
-                levels_processed.append(level)
+                ):
+                    levels_processed.append(level)
 
-                for kind, result_ids in (("purchase", learned_ids), ("upgrade", upgraded_ids)):
-                    kind_rules = [rule for rule in level_rules if rule.kind == kind]
-                    if not kind_rules:
-                        continue
-                    points = skill_page.skill_points
-                    if points is None:
-                        reason = "技能页未提供技能点"
-                        self._event(reason, steps=steps, level=level, kind=kind)
-                        return TaskModuleResult("paused", reason, steps=steps)
-                    plan = plan_ending_stage(
-                        list(skill_page.offers),
-                        [self._engine_rule(rule, level, kind) for rule in kind_rules],
-                        int(points),
-                        stage_level=level,
-                        higher_priority_reserve=0,
+            points = skill_page.skill_points
+            if points is None:
+                reason = "技能页未提供技能点"
+                self._event(reason, steps=steps)
+                return TaskModuleResult("paused", reason, steps=steps)
+
+            purchase_ids, upgrade_ids = self._plan_all_stages(
+                list(skill_page.offers),
+                rules,
+                int(points),
+            )
+            first_batch = True
+
+            def run_batch(batch_ids: list[str], label: str):
+                nonlocal skill_page, first_batch
+                if not batch_ids:
+                    return []
+                self._checkpoint(f"ending_skill:{label}")
+                acquire_with_report = getattr(skill_page, "acquire_with_report", None)
+                batch_skipped: dict[str, str] = {}
+                if callable(acquire_with_report):
+                    returned_page, report = acquire_with_report(
+                        batch_ids,
+                        start_from_current=first_batch,
                     )
-                    selected_ids = [offer.skill_id for offer in plan.selected]
-                    if not selected_ids:
-                        continue
-                    self._checkpoint(f"ending_skill:level:{level}:{kind}")
-                    skill_page = skill_page.acquire(selected_ids)
-                    steps.extend(f"select_skill_{skill_id}" for skill_id in selected_ids)
-                    steps.append(f"acquire_level_{level}_{kind}")
-                    result_ids.extend(selected_ids)
-                    if skill_page.page_kind != PageKind.SKILL_SELECTION:
-                        reason = f"第 {level} 级{self.KIND_LABELS[kind]}后未返回技能页"
-                        self._event(reason, steps=steps, page_kind=skill_page.page_kind)
-                        return TaskModuleResult("paused", reason, steps=steps)
+                    actual_ids = list(report.selected_ids)
+                    batch_skipped = dict(report.skipped)
+                else:
+                    returned_page = skill_page.acquire(batch_ids)
+                    actual_ids = list(batch_ids)
+                first_batch = False
+                skill_page = returned_page
+                steps.extend(f"select_skill_{skill_id}" for skill_id in actual_ids)
+                steps.append(label)
+                if batch_skipped:
+                    skipped_reasons.update(batch_skipped)
+                    self._event(
+                        "部分结局技能未出现或当前不可学习，已跳过",
+                        steps=list(steps),
+                        batch=label,
+                        requested_ids=list(batch_ids),
+                        selected_ids=actual_ids,
+                        skipped_reasons=batch_skipped,
+                    )
+                if skill_page.page_kind != PageKind.SKILL_SELECTION:
+                    raise PageActionError(f"{label} 后未返回技能页：{skill_page.page_kind}")
+                return actual_ids
+
+            learned_ids.extend(run_batch(purchase_ids, "acquire_ending_purchases"))
+            upgraded_ids.extend(run_batch(upgrade_ids, "acquire_ending_upgrades"))
 
             self._checkpoint("ending_skill:back")
             returned = skill_page.back_to_completion_confirm()
@@ -192,6 +257,8 @@ class EndingSkillHandler:
                     "levels_processed": levels_processed,
                     "learned_skill_ids": learned_ids,
                     "upgraded_skill_ids": upgraded_ids,
+                    "skipped_skill_ids": sorted(skipped_reasons),
+                    "skipped_reasons": dict(skipped_reasons),
                 },
             )
 
@@ -200,6 +267,8 @@ class EndingSkillHandler:
             steps=steps,
             learned_skill_ids=learned_ids,
             upgraded_skill_ids=upgraded_ids,
+            skipped_skill_ids=sorted(skipped_reasons),
+            skipped_reasons=dict(skipped_reasons),
         )
         return TaskModuleResult(
             "completed",
@@ -209,6 +278,8 @@ class EndingSkillHandler:
                 "levels_processed": levels_processed,
                 "learned_skill_ids": learned_ids,
                 "upgraded_skill_ids": upgraded_ids,
+                "skipped_skill_ids": sorted(skipped_reasons),
+                "skipped_reasons": dict(skipped_reasons),
                 "returned_to_completion_confirm": True,
             },
         )

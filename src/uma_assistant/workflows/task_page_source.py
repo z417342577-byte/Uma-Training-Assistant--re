@@ -15,6 +15,7 @@ from uma_assistant.workflows.task_page_adapters import TaskPageFactory
 from uma_assistant.workflows.task_page_classifier import (
     PageClassification,
     TaskPageClassifier,
+    hot_spring_ocr_confirmed,
 )
 from uma_assistant.workflows.task_screen_observer import (
     AutoInterventionWatcher,
@@ -283,6 +284,29 @@ class ObservedTaskPageSource:
                 bgr=probe.bgr,
                 anchor_hit=probe.hit,
             )
+            anchor = getattr(probe.hit, "anchor", None)
+            anchor_key = str(getattr(anchor, "key", "") or "")
+            if anchor_key == "hot_spring_event" and not hot_spring_ocr_confirmed(
+                observation
+            ):
+                match = getattr(probe.hit, "match", None)
+                self._event(
+                    "task.page_source.anchor_rejected",
+                    "温泉事件锚点缺少 OCR 特征确认，忽略本次命中",
+                    anchor_key=anchor_key,
+                    template_score=round(
+                        float(getattr(match, "score", 0.0) or 0.0),
+                        4,
+                    ),
+                    page_kind=classification.page_kind,
+                    source=classification.source,
+                    visual_page=str(
+                        getattr(getattr(observation, "visual", None), "page", "")
+                        or ""
+                    ),
+                    ocr_excerpt=str(getattr(observation, "ocr_text", "") or "")[:200],
+                )
+                continue
             if classification.known and classification.page_kind not in active:
                 return self.factory.create(observation, classification, self)
 
@@ -293,11 +317,7 @@ class ObservedTaskPageSource:
                 conflicts=conflicts,
                 page_kind=classification.page_kind,
                 source=classification.source,
-                anchor_key=getattr(
-                    getattr(probe.hit, "anchor", None),
-                    "key",
-                    "",
-                ),
+                anchor_key=anchor_key,
             )
             if conflicts >= self.max_anchor_conflicts:
                 raise PageActionError(

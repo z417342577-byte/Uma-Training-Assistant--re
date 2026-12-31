@@ -41,7 +41,10 @@ TEMPLATES: tuple[tuple[str, str, tuple[int, int, int, int], str, str, float], ..
     (
         "Task.Page.AutoEntryButton",
         "training_main_before_auto.png",
-        (842, 282, 90, 52),
+        # Crop inside the rounded button to exclude the surrounding seasonal
+        # background; the full 90x52 crop only scored 0.755 on autumn training
+        # main screens and made ongoing-training attach wait as unknown page.
+        (850, 288, 74, 38),
         "training_main",
         "育成主画面 Auto／おまかせ入口按钮",
         0.88,
@@ -62,9 +65,12 @@ TEMPLATES: tuple[tuple[str, str, tuple[int, int, int, int], str, str, float], ..
 CLIENT_TEMPLATES: tuple[tuple[str, tuple[int, int, int, int], str, str, float], ...] = (
     (
         "Task.Stop.HotSpringEvent",
-        (236, 192, 384, 44),
+        # Crop only the white "温泉旅行" title text. The full pink banner is
+        # shared by ordinary training events (e.g. "武者震い") and produced a
+        # false positive around 0.85 against the old 0.84 threshold.
+        (240, 204, 84, 25),
         "hot_spring_event",
-        "Auto 温泉事件停止点：左上温泉旅行标题条",
+        "Auto 温泉事件停止点：左上温泉旅行标题文字",
         0.84,
     ),
 )

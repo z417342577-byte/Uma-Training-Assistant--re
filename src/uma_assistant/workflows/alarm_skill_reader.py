@@ -6,7 +6,7 @@ import tempfile
 import unicodedata
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -84,6 +84,17 @@ class SkillOfferRow:
     click_point: tuple[float, float]
     select_point: tuple[float, float] = (0.0, 0.0)
     select_enabled: bool = False
+
+
+@dataclass(slots=True)
+class SkillAcquireReport:
+    """Outcome of one ending/alarm skill batch after skipping optional misses."""
+
+    requested_ids: tuple[str, ...] = ()
+    selected_ids: tuple[str, ...] = ()
+    skipped: dict[str, str] = field(default_factory=dict)
+    reached_edge: bool = False
+    search_direction: str = ""
 
 
 @dataclass(frozen=True, slots=True)

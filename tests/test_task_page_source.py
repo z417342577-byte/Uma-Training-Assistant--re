@@ -150,6 +150,68 @@ class ObservedTaskPageSourceTests(unittest.TestCase):
         self.assertIs(observer.calls[0]["captured"], captured)
         self.assertEqual(len(factory.calls), 1)
 
+    def test_false_hot_spring_anchor_without_ocr_evidence_is_ignored(self) -> None:
+        captured = CapturedViewport(16, 9, 64, "BGRA", bytes(16 * 9 * 4))
+        hot_hit = SimpleNamespace(
+            anchor=SimpleNamespace(key="hot_spring_event", page_kind="hot_spring_event"),
+            match=SimpleNamespace(score=0.8465),
+        )
+        next_hit = SimpleNamespace(
+            anchor=SimpleNamespace(key="alarm_failure", page_kind="alarm_failure"),
+            match=SimpleNamespace(score=0.9),
+        )
+        normal_event = SimpleNamespace(
+            ocr_text="育成ウマ娘イベント武者震いおまかせ中呼び止める",
+            ocr=None,
+            visual=SimpleNamespace(page=PageKind.TRAINING_MAIN, score=0.9967),
+        )
+        next_observation = SimpleNamespace(ocr_text="コンティニュー", ocr=None, visual=None)
+        source, _observer, watcher, factory = self._source(
+            observations=[normal_event, next_observation],
+            probes=[
+                SimpleNamespace(captured=captured, bgr=None, hit=hot_hit),
+                SimpleNamespace(captured=captured, bgr=None, hit=next_hit),
+            ],
+            classifications=[
+                PageClassification(PageKind.TRAINING_MAIN, 0.9967, "visual"),
+                PageClassification(PageKind.ALARM_DIALOG, 0.9, "ocr"),
+            ],
+        )
+
+        page = source.wait_for_actionable_page(
+            {PageKind.TRAINING_ACTIVE, PageKind.TRAINING_MAIN}
+        )
+
+        self.assertEqual(page.page_kind, PageKind.ALARM_DIALOG)
+        self.assertEqual(watcher.calls, 2)
+        self.assertEqual(len(factory.calls), 1)
+
+    def test_hot_spring_anchor_with_ocr_evidence_is_returned(self) -> None:
+        captured = CapturedViewport(16, 9, 64, "BGRA", bytes(16 * 9 * 4))
+        hot_hit = SimpleNamespace(
+            anchor=SimpleNamespace(key="hot_spring_event", page_kind="hot_spring_event"),
+            match=SimpleNamespace(score=0.98),
+        )
+        observation = SimpleNamespace(
+            ocr_text="挑戦終了温泉旅行SKIPOFF温泉旅行",
+            ocr=None,
+            visual=None,
+        )
+        source, _observer, watcher, _factory = self._source(
+            observations=[observation],
+            probes=[SimpleNamespace(captured=captured, bgr=None, hit=hot_hit)],
+            classifications=[
+                PageClassification(PageKind.HOT_SPRING_EVENT, 0.98, "anchor")
+            ],
+        )
+
+        page = source.wait_for_actionable_page(
+            {PageKind.TRAINING_ACTIVE, PageKind.TRAINING_MAIN}
+        )
+
+        self.assertEqual(page.page_kind, PageKind.HOT_SPRING_EVENT)
+        self.assertEqual(watcher.calls, 1)
+
     def test_wait_stops_after_repeated_anchor_conflicts(self) -> None:
         captured = CapturedViewport(16, 9, 64, "BGRA", bytes(16 * 9 * 4))
         probes = [

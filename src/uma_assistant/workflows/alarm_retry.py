@@ -305,10 +305,32 @@ class AlarmRetryHandler:
                     selected_ids = [offer.skill_id for offer in plan.selected]
                     if selected_ids:
                         self._checkpoint("alarm_retry:learn_skills")
-                        returned_page = skill_page.acquire(selected_ids)
-                        steps.extend(f"select_skill_{skill_id}" for skill_id in selected_ids)
+                        acquire_with_report = getattr(skill_page, "acquire_with_report", None)
+                        skipped: dict[str, str] = {}
+                        if callable(acquire_with_report):
+                            returned_page, report = acquire_with_report(
+                                selected_ids,
+                                start_from_current=True,
+                            )
+                            actual_selected_ids = list(report.selected_ids)
+                            skipped = dict(report.skipped)
+                        else:
+                            returned_page = skill_page.acquire(selected_ids)
+                            actual_selected_ids = list(selected_ids)
+                        steps.extend(
+                            f"select_skill_{skill_id}"
+                            for skill_id in actual_selected_ids
+                        )
                         steps.append("acquire_skill_batch")
-                        learned_ids.extend(selected_ids)
+                        learned_ids.extend(actual_selected_ids)
+                        if skipped:
+                            self._event(
+                                "部分闹钟技能未出现或当前不可学习，已跳过",
+                                event_name="skills_skipped",
+                                steps=steps,
+                                skipped_skill_ids=sorted(skipped),
+                                skipped_reasons=skipped,
+                            )
                         if returned_page.page_kind == PageKind.SKILL_SELECTION:
                             self._checkpoint("alarm_retry:leave_skill_page")
                             dialog = cast(

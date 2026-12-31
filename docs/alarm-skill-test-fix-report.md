@@ -1,8 +1,8 @@
-# 闹钟技能页测试修复报告（技能点 OCR、完整扫描、技能学习与防误触排序）
+# 闹钟与结局技能页测试修复报告（技能点 OCR、完整扫描、技能学习、防误触排序、温泉模板与结局批次优化）
 
 ## 文档用途
 
-本文记录 2026-12-31 真实 Steam 会话测试中发现的闹钟技能页问题、根因、修复内容与验证结果，供新的对话审查、执行完整验证并提交推送。
+本文记录 2026-12-31 真实 Steam 会话测试中发现的闹钟技能页、结局技能页和温泉事件问题、根因、修复内容与验证结果，供新的对话审查当前未提交更新、执行完整验证并提交推送。
 
 本对话没有执行 `git commit` 或 `git push`，也没有运行完整 `scripts/verify.ps1`。开始推送前先阅读：
 
@@ -11,7 +11,32 @@
 3. `docs/source-repository-push-incremental-update.md`；
 4. 本文。
 
-当前分支为 `main`，跟踪 `origin/main`，当前 HEAD 为 `bcb83a6 feat: complete multi-round task workflow for v0.2.0`。工作树中除了本报告对应的修改，还包含另一个独立增量“放弃闹钟后的比赛奖励过渡页第二次‘次へ’点击”，详见 `docs/source-repository-push-incremental-update.md`。该增量文档中“技能点 OCR 丢数字尚未修复”的旧说明已被本文取代。
+当前分支为 `main`，跟踪 `origin/main`；前序闹钟技能页、防误触排序与奖励过渡页修复已经包含在提交 `34867b2 fix: repair alarm skill flow and reward transition` 中并已同步到 `origin/main`。
+
+## 当前未提交更新清单
+
+截至本报告更新时，`git status --short` 共 12 个已跟踪文件修改，没有新增未跟踪源码文件。按功能分为三组：
+
+**温泉事件误命中修复**
+
+- `scripts/build_task_ui_pack.py`：温泉事件停止点模板从整条粉色标题栏缩小为“温泉旅行”文字区域；`Task.Page.AutoEntryButton` 模板向内裁掉季节背景边缘；
+- `src/uma_assistant/workflows/task_page_classifier.py`：新增 `is_hot_spring_event_text()` / `hot_spring_ocr_confirmed()`，要求 OCR 同时包含“温泉旅行”和 `SKIP`；
+- `src/uma_assistant/workflows/task_page_source.py`：温泉锚点命中后必须通过 OCR 联合确认，否则记录 `task.page_source.anchor_rejected` 并继续 Auto 等待；
+- `tests/test_task_page_classifier.py`、`tests/test_task_page_source.py`：联合确认与误命中忽略回归测试。
+
+**结局技能目标跳过与批次优化**
+
+- `src/uma_assistant/workflows/alarm_skill_reader.py`：新增 `SkillAcquireReport`；
+- `src/uma_assistant/workflows/task_page_adapters.py`：新增 `acquire_with_report()`，缺失／灰色／未确认目标记入 `skipped` 不再暂停，支持从已扫描底部反向选择；
+- `src/uma_assistant/workflows/ending_skill.py`：`_plan_all_stages()` 一次规划全部等级，购买合并为一批、升级合并为一批，结果记录 `skipped_skill_ids` 与 `skipped_reasons`；
+- `src/uma_assistant/workflows/alarm_retry.py`：按实际选中目标记账，跳过目标不计入 `learned_skill_ids`；扫描后使用 `start_from_current=True` 直接从底部向上选择，不再回顶重扫；
+- `tests/test_task_dynamic_adapters.py`、`tests/test_task_modules.py`：批次合并、底部反向选择、缺失／灰色目标跳过回归测试。
+
+**报告文档**
+
+- `docs/alarm-skill-test-fix-report.md`：本文，包含上述全部未提交更新的测试依据、验证结果、边界说明与推送步骤。
+
+本地忽略素材包 `data/shared/assets-pack/uma-task-ui-2026.12.31.7` 已按新构建脚本重建，不进入源码提交。推送对话请以 `git status` 实际结果为准，复核工作树后执行完整验证并提交推送。
 
 ## 实机测试现象
 
@@ -62,6 +87,16 @@
 - 误触后：`data/screenshots/click-task.skill_selection.select-45241680-after.png`（排序按钮变为“降順”，列表顺序改变）；
 - 确认弹窗：`data/screenshots/click-task.skill_acquire.confirm-0da850fc-before.png`（实际仅 3 个技能）。
 
+### 6. 温泉事件模板误命中普通育成事件（21:10）
+
+21:10:17 Auto 等待阶段，普通育成事件“武者震い”画面命中了 `Task.Stop.HotSpringEvent` 模板（得分 `0.8465`，旧阈值 `0.84`），同时视觉分类为 `training_main`（`0.9967`）。处理器误以为进入温泉事件，点击 `task.hot_spring.skip` 后普通事件推进到下一幕 Loading，刷新分类变为 `training_main`，最终在 `第一次点击 SKIP 后页面意外变为 training_main` 暂停。
+
+对应现场截图（本地忽略）：
+
+- 误触前普通事件：`data/screenshots/click-task.hot_spring.skip_first-f29888bd-before.png`；
+- 误触后事件画面：`data/screenshots/click-task.hot_spring.skip_first-aaffdab6-after.png`；
+- 真正温泉参考图：`data/reference-captures/uma-hot-spring/hot_spring_event_client.png`。
+
 对应现场截图（均被 `.gitignore` 忽略，只存在于当前工作区，不应提交）：
 
 - 1557pt：`data/screenshots/click-task.skill_selection.enable_description_omission-02ec6655-after.png`、`...-75f69ea1-before.png`；
@@ -70,6 +105,21 @@
 - 126pt 不透明画面：`data/screenshots/click-task.skill_acquire.close-fd92f081-after.png`；
 - 126pt 淡入过渡画面：`data/screenshots/click-task.alarm_dialog.open_skill-26ef1641-after.png`；
 - 126pt 可点击/不可点击“+”按钮参考图：用户提供的剪贴板截图（`1890×1094`，未放入仓库）。
+
+### 7. 结局技能学习的批次与可选目标问题（21:18～21:30）
+
+两次结局技能运行日志：
+
+- 第一次：21:19:50 扫描 32 页／104 个技能到底部；21:21:27～21:23:43 连续确认选中 34 个技能；21:24:16 因 `技能列表向下滚动达到 40 页上限，仍未找到指定技能：skill_201661, skill_204052` 暂停；
+- 恢复后第二次：21:28:06 扫描 32 页／107 个技能；21:30:08～21:30:10 选中 `下り版巧者`、`遊びはおしまいっ′` 后，遇到 `真っ向勝負(0pt)` 的灰色“+”按钮，旧逻辑以 `目标技能的 + 按钮不可点击（可能技能点不足）` 暂停。
+
+原逻辑的问题：`EndingSkillHandler` 按 `level 1→4`、每级 `purchase→upgrade` 分别调用 `plan_ending_stage()` 和 `skill_page.acquire()`；每个批次都会重新 `_scroll_to_top()` 并完整扫过列表。虽然单次 `acquire()` 内会点击当前安全区的全部可见目标，但跨批次仍造成多次回顶／往返拖动。同时 `acquire()` 把每个计划目标都当作必须找到，白色因子继承和事件提供的技能一旦不在页面中就持续搜索 40 页并暂停。
+
+### 8. 重启后接续育成未识别 Auto 按钮（22:13）
+
+- 22:13:19 与 22:13:49 两次接续育成启动后，观察器连续多次返回 `ocr_page_hint=unknown`、`visual_page=""`、`visual_score=0.0`，停留在 `task.page_source.transition_wait`；用户手动点击游戏内 Auto 按钮打开 `auto_plan_dialog` 后，22:13:56 才识别并自动点击“開始”。
+- 现场截图对比：`click-task.training_main.open_auto_plan-c6066e9d-before.png`（22:07 新育成主画面）与 `click-task.auto_plan.start-b97a3bef-after.png`（22:13 接续育成主画面，秋季背景且右侧为“予約レース一覧”）。旧 `Task.Page.AutoEntryButton` 模板为整块 `90×52`，包含按钮外侧背景；22:13 画面匹配分数仅 `0.7554`（阈值 `0.88`），同时该帧 OCR 只读出不完整“おま”，导致整页判定 unknown。
+- 修复：将 `AutoEntryButton` 模板从 `training_main_before_auto.png` 的 `(842,282,90,52)` 向内裁剪为 `(850,288,74,38)`，排除圆角外的季节背景；重建本地素材包后用真实 `UiTemplateMatcher` 验证，22:07 画面 `1.0000`、22:13 画面 `1.0000`，`best_page=training_main`，温泉参考画面该模板仅 `0.0601`。
 
 ## 根因与修复
 
@@ -102,7 +152,7 @@
 - 通过亮绿色 HSV 像素比例判断“+”按钮是否可点击：现场截图中可点击按钮比例约 `0.53～0.65`，不可点击/灰色按钮为 `0.0`，阈值设为 `0.25`。
 - 通过“決定”按钮区域亮绿色比例判断是否可提交：当前灰色决定按钮约 `0.067`，亮绿色可用按钮（对照“スキル獲得”确认按钮）约 `0.63`，阈值设为 `0.22`。
 - 学习前先等待滚动稳定；每次只点击一个可见目标的绿色“+”，点击后重新观察并刷新技能点、行状态和决定按钮状态，再选择下一个目标。
-- 选中校验证据包括：出现选中标记、目标行“+”由亮变暗、技能点减少、决定按钮由灰变亮，或行被替换且决定按钮变亮。首次校验失败会使用最新稳定坐标重试一次；仍失败则暂停。
+- 选中校验证据包括：出现选中标记、目标行“+”由亮变暗、技能点减少、决定按钮由灰变亮（首次选择）。首次校验失败会使用最新稳定坐标重试一次；仍失败则暂停。
 - 可见目标的“+”为灰色时抛出“目标技能的 + 按钮不可点击（可能技能点不足）”，不会点击灰按钮；所有选择完成后若决定按钮仍为灰色，抛出“技能已选但决定按钮仍为灰色，未点击决定”，不会空点决定。
 - 新增事件：`task.skill_selection.select_verified`、`task.skill_selection.select_button_disabled`、`task.skill_selection.decide_disabled`。
 
@@ -122,27 +172,72 @@
 - 移除不安全的 `row_replaced_and_decide_enabled` 选中证据：目标行在点击后消失且决定按钮原本已亮，不再视为选中成功；只有选中标记、按钮由亮变暗、技能点减少或决定按钮从灰变亮（首次选择）等行级/状态变化才算确认。
 - 实测截图复核：`select-08242f7d-before.png` 中仅暴露 `先行コーナー/先行のコツ/ウマ好み`，部分被遮挡的 `尻尾上がり` 被排除；`select-a12a86cc-before.png` 中仅暴露 `尻尾上がり/お先に失礼っ!/遊びはおしまいっ!`，遮挡的 `真っ向勝員` 被排除；`select-28d07c46-before.png` 中安全区内最低的 `探求心`（`select_y=0.7384`）仍正常暴露。
 
+### 温泉事件标题文字模板与 OCR 联合判定
+
+文件：`scripts/build_task_ui_pack.py`、`src/uma_assistant/workflows/task_page_classifier.py`、`src/uma_assistant/workflows/task_page_source.py`（并重建本地忽略素材包 `data/shared/assets-pack/uma-task-ui-2026.12.31.7`）
+
+- 旧实现的实际链路：`AutoInterventionWatcher.probe_once()` 只做模板匹配；命中后 `TaskPageClassifier.classify()` 直接优先返回 anchor；`温泉旅行 + SKIP OFF/ON` 的 OCR 规则只存在于无 anchor 时的 OCR 分类分支。因此 Auto 停止点路径实际上只依赖左上标题栏模板。旧文档中顶部“終了／挑戦終了”和右侧事件框“温泉旅行”本来就仅作为人工核对信息，没有参与自动判定。
+- 旧模板裁剪整条 `384×44` 粉色标题栏；普通育成事件与温泉事件共用同款粉色标题栏，标题文字只占一小部分，导致“武者震い”画面相似度被拉到 `0.8482`，高于 `0.84` 阈值。
+- 将 `Task.Stop.HotSpringEvent` 裁剪区域改为仅包含白色“温泉旅行”文字的 `(240, 204, 84, 25)`，阈值保持 `0.84`。重建素材包后实测模板匹配：真正温泉参考图 `1.0000`（命中）；普通事件“武者震い” `0.6670`（不命中）；旧 55 张多轮参考截图最高约 `0.4005`（不命中）。
+- 新增 `is_hot_spring_event_text()` / `hot_spring_ocr_confirmed()`：要求同一帧 OCR 同时出现“温泉旅行”和 `SKIP`（`SKIP OFF` / `SKIP ON` / OCR 连写均可）才确认温泉事件。`温泉旅行` 可来自左上标题或右侧事件栏，`SKIP` 对应底部 SKIP 控件；顶部“終了／挑戦終了”仍不作为硬性条件，避免非终盘温泉事件漏判。
+- `ObservedTaskPageSource.wait_for_actionable_page()` 在 `hot_spring_event` 锚点命中后调用该联合确认；若 OCR 缺少上述特征，记录 `task.page_source.anchor_rejected` 并继续 Auto 等待，不把普通事件当作温泉事件点击，也不累计为锚点冲突。
+- 本地素材包被 `.gitignore` 忽略，推送只包含构建脚本与源码修改；其他工作区需按同一构建脚本重建素材包后才会得到新的文字模板。
+
+### 结局技能可选目标缺失/不可用时安全跳过
+
+文件：`src/uma_assistant/workflows/alarm_skill_reader.py`、`src/uma_assistant/workflows/task_page_adapters.py`、`src/uma_assistant/workflows/ending_skill.py`、`src/uma_assistant/workflows/alarm_retry.py`
+
+- 新增 `SkillAcquireReport` 与 `SkillSelectionPageAdapter.acquire_with_report()`：返回 `selected_ids`、`skipped`、`reached_edge`、`search_direction`；原 `acquire()` 作为兼容包装保留。
+- 可见目标“+”为灰色、点击后无法确认选中、完整搜索后仍找不到目标，均记入 `skipped` 并继续处理其他目标，不再直接抛 `PageActionError`。
+- 若本批选中了其他技能且“決定”变绿，继续正常提交；若本批没有选中任何技能且“決定”仍灰，则记录 `task.skill_selection.nothing_selected` 并安全返回，不点击灰色决定。
+- 跳过汇总记录 `task.skill_selection.targets_skipped`；`EndingSkillHandler` 最终结果新增 `skipped_skill_ids` 与 `skipped_reasons`，并在 `task.ending_skill` 事件中记录跳过原因。
+- `AlarmRetryHandler` 同样优先使用报告中的实际 `selected_ids`，跳过目标不再计入 `learned_skill_ids`。
+
+### 结局技能一次规划、合并批次并复用扫描位置
+
+文件：`src/uma_assistant/workflows/ending_skill.py`、`src/uma_assistant/workflows/task_page_adapters.py`
+
+- `EndingSkillHandler._plan_all_stages()` 用一份模拟的技能列表按原等级／类型顺序一次性计算所有批次的 `purchase_ids` 与 `upgrade_ids`，保持点数预算与升级来源依赖语义。
+- 实测点击不再按 level／kind 分成最多 8 次 `acquire`：所有新手技能合并为一次 `acquire_ending_purchases`，所有升级技能合并为一次 `acquire_ending_upgrades`；同一安全区内继续由 `_select_visible_targets()` 点完所有可见目标后再拖动。
+- `_scan_all_offers()` 到达底部后记录 `_scanned_at_bottom=True`；`EndingSkillHandler` 紧接着调用第一批时传 `start_from_current=True`，`acquire_with_report()` 直接在已扫描底部向上逐屏选择，省去一次完整回顶再向下的遍历。后续升级批次再按正常方向扫描。
+- 每个页面的稳定等待、安全纵向区间 `[0.395, 0.742]`、单点选中校验规则保持不变；报告仍可通过 `last_acquire_report` 获取本批结果。
+
+### 同步到闹钟技能
+
+文件：`src/uma_assistant/workflows/alarm_retry.py`
+
+- 闹钟技能原有优先级规则保持不变：仍按四级优先度及提示等级 Lv5／Lv4 规划，一次 `plan_retry_purchases()` 生成全部目标，因此本身就是单学习批次；
+- 在 `skill_page.offers` 完成整表扫描后，`acquire_with_report(selected_ids, start_from_current=True)` 直接从已扫描底部向上逐屏选择，省去回顶再向下的完整遍历；
+- 复用同一 `SkillAcquireReport`：缺失／灰色／未确认目标安全跳过，只把实际选中目标写入 `learned_skill_ids`；无选中且决定按钮仍灰时不点击决定；
+- 新增回归测试验证 `start_from_current=True` 以及跳过目标不计入学习结果。
+
 ## 本次修改文件
 
-本对话直接修改：
+已经包含在提交 `34867b2` 中的前序修复文件：
 
 - `src/uma_assistant/workflows/alarm_skill_reader.py`
-- `src/uma_assistant/workflows/task_page_adapters.py`（`SkillSelectionPageAdapter` 相关区域；同文件还包含另一对话的 `AlarmFailurePageAdapter` 奖励过渡页修复，提交时请一起审查）
+- `src/uma_assistant/workflows/task_page_adapters.py`（含 `SkillSelectionPageAdapter` 与 `AlarmFailurePageAdapter` 奖励过渡页修复）
 - `src/uma_assistant/workflows/alarm_retry.py`
 - `tests/test_alarm_skill_reader.py`
 - `tests/test_task_dynamic_adapters.py`
 - `tests/test_task_modules.py`
-- `docs/alarm-skill-test-fix-report.md`（本文）
+- `tests/test_task_page_adapters.py`
+- `docs/alarm-skill-test-fix-report.md`
+- 另含 `docs/source-repository-push-incremental-update.md`、`docs/multi-round-task-next-conversation-handoff.md`、`docs/testing-and-bugfix-handoff.md` 等交接文档。
 
-当前工作树同时存在但不属于本文修复范围的文件变更：
+当前工作树尚未提交的增量：
 
-- `docs/source-repository-push-incremental-update.md`（另一增量的推送说明）；
-- `docs/multi-round-task-next-conversation-handoff.md`（奖励过渡页说明更新）；
-- `tests/test_task_page_adapters.py`（奖励过渡页回归测试）；
-- `docs/testing-and-bugfix-handoff.md`（上一轮实机测试交接文档，工作树未跟踪）；
-- `src/uma_assistant/workflows/task_page_adapters.py` 中 `AlarmFailurePageAdapter.continue_without_rematch()` 的奖励过渡页第二次“次へ”点击修复。
+- `scripts/build_task_ui_pack.py`（温泉事件模板文字区域裁剪）；
+- `src/uma_assistant/workflows/task_page_classifier.py`（温泉 OCR 联合确认）；
+- `src/uma_assistant/workflows/task_page_source.py`（锚点未获 OCR 确认时忽略）；
+- `tests/test_task_page_classifier.py`、`tests/test_task_page_source.py`（联合判定回归测试）；
+- `src/uma_assistant/workflows/alarm_skill_reader.py`、`src/uma_assistant/workflows/task_page_adapters.py`（`SkillAcquireReport`、`acquire_with_report()`、缺失/灰色目标安全跳过、从已扫描底部反向选择）；
+- `src/uma_assistant/workflows/ending_skill.py`（一次规划全部等级、合并购买/升级批次、记录跳过结果）；
+- `src/uma_assistant/workflows/alarm_retry.py`（按报告中的实际选中目标记账）；
+- `tests/test_task_dynamic_adapters.py`、`tests/test_task_modules.py`（批次合并、反向扫描、可选目标跳过回归测试）；
+- `docs/alarm-skill-test-fix-report.md`（本文，追加当前未提交更新整理、温泉模板与结局技能修复说明）。
 
-没有新增数据库模型、schema migration 或素材包资源；`data/` 下的数据库、日志、截图和素材包仍为本地运行数据，不应提交。
+没有新增数据库模型、schema migration 或纳入版本控制的素材包二进制；本地忽略素材包 `uma-task-ui-2026.12.31.7` 已按新构建脚本重建。`data/` 下的数据库、日志、截图和素材包仍为本地运行数据，不应提交。
 
 ## 验证记录
 
@@ -154,7 +249,7 @@
 & '.\scripts\verify-fast.ps1' -Suite core
 ```
 
-结果：`Ran 222 tests ... OK`。
+结果：`Ran 230 tests ... OK`。
 
 新增或更新的回归测试覆盖：
 
@@ -170,6 +265,14 @@
 - 闹钟学习完成后从技能选择页返回闹钟确认框再重赛。
 - 底部工具栏遮挡区域内的行不会暴露为可点击目标，避免误触排序按钮；
 - 点击后目标行消失且决定按钮原本已亮时，不再误判为选中成功。
+- 温泉 OCR 联合确认必须同时包含“温泉旅行”和 `SKIP`，仅普通事件文字时返回不确认；
+- 温泉锚点命中但 OCR 无温泉特征时忽略命中并继续等待，有 OCR 特征时才返回 `HOT_SPRING_EVENT`。
+- 结局技能一次规划全部等级：同点数的多个购买目标合并到一次学习批次，升级目标合并到紧随其后的批次；
+- 扫描后在底部直接 `start_from_current=True` 向上选择，不先回顶再重新向下扫描；
+- 缺失目标、灰色不可点目标和未确认选中目标记入 `SkillAcquireReport.skipped`，不再因 40 页上限或灰色“+”暂停；
+- 本批没有任何可学目标且决定按钮仍灰时不点击决定，成功选中其他目标时仍正常提交；
+- 结局技能结果记录实际 `learned_skill_ids`、`upgraded_skill_ids`、`skipped_skill_ids` 与 `skipped_reasons`。
+- 闹钟技能扫描后以 `start_from_current=True` 直接从底部向上选择，缺失目标跳过且不计入 `learned_skill_ids`。
 
 本对话没有运行完整 `scripts/verify.ps1`；推送对话在提交前仍须按基础交接文档运行完整验证。
 
@@ -185,20 +288,25 @@
 - `126pt` 已获得技能与不可用按钮区域 `select_enabled=False`，灰色决定按钮 `decide_enabled=False`；
 - 用户提供的 `126pt` 参考图中，`140pt` 技能对应灰色“+”区亮绿色比例为 `0.0`，`54/81/72pt` 技能对应亮绿色比例为 `0.53～0.54`。
 - 21:02～21:07 的真实运行已确认技能点 OCR 回退、绿色“+”选择、选中证据、弹窗关闭、返回闹钟确认框和重赛恢复 Auto 均可工作；最新截图也确认安全区间已排除被底部工具栏遮挡的行。
+- 重建素材包后已用真实 `UiTemplateMatcher` 验证：温泉参考图 `Task.Stop.HotSpringEvent = 1.0000` 命中，普通事件“武者震い”得分 `0.6670` 不命中，`training_main` 视觉分类 `0.9967` 不再被温泉锚点覆盖；旧 55 张多轮参考截图该模板最高约 `0.4005`。
+- 温泉参考图 OCR 实际包含“温泉旅行”和“SKIPOFF”，满足联合确认；21:10 普通事件“武者震い”OCR 只有“育成ウマ娘イベント武者震いおまかせ中呼び止める”，不满足联合确认。
 
-21:02～21:07 的真实运行暴露了排序按钮误触，本文已完成安全区间和误判证据修复并补充单元测试，但该最后修复尚未经过新一轮重启后的真实 Steam 会话复测。
+21:02～21:07 的真实运行暴露了排序按钮误触，21:10 又暴露了温泉模板误命中普通事件；21:18～21:30 的两次结局技能运行又暴露了批次重复往返扫描与可选目标找不到导致暂停。本文已完成上述全部修复并补充回归测试，但这些最后修复尚未经过新一轮重启后的真实 Steam 会话复测。
 
 ## 已知边界与后续实机重点
 
 1. 安全区间修复后尚未完成真实 Steam 复测，需要确认列表滚到底部时最后一行可以完全进入 `select_y <= 0.742` 的安全区域；如果最后一行始终被工具栏覆盖而无法进入安全区，需要改为拖动后小幅回滚或调整列表滚动余量。
 2. “+”按钮坐标和亮绿色阈值基于当前横屏 `1888×1062` 客户区截图标定；若游戏 UI 缩放、主题或素材包变化，需要重新标定 `select_button_x`、`select_button_y_offset` 与 HSV/比例阈值。
 3. 列表稳定等待会增加长列表扫描耗时（每次拖动至少多一次 OCR 确认）；当前最大 40 页，真实会话需要确认耗时和底部判定。
-4. 其余多轮任务边界保持不变：`ALARM_REMATCH_FIRST` 独立分类、继承编成 `recall_slot()` 坐标与滚动、竖屏任务、接续育成未实现安全协议的页面、训练员 ID 仅 9 位、App 多轮任务界面重构等仍未完成。
+4. 温泉模板文字区域裁剪与 AutoEntryButton 内缩裁剪依赖本地参考截图重建素材包；未重建旧素材包的其他环境仍可能使用旧模板。后续会话需确认重启后实际加载的是重建后的 `.7` 素材包。
+5. 温泉停止点现在要求模板与 OCR 双确认；如果真实温泉画面在动画中暂时读不出“温泉旅行”或 `SKIP`，本次命中会被忽略并在后续探测继续重试，后续实机需确认动画/淡入帧不会持续漏判。
+6. 结局技能批次合并、闹钟技能从已扫描底部反向选择的改动均尚未真实会话复测；结局购买与升级仍分为最多两批，升级批次会重新按正常方向扫描。若同一级别技能总价超过当前技能点，结局 `plan_ending_stage` 与闹钟 `plan_retry_purchases` 仍使用确定性 tie-break；如需完全无顺序的预算分配策略，需另行明确规则。
+7. 其余多轮任务边界保持不变：`ALARM_REMATCH_FIRST` 独立分类、继承编成 `recall_slot()` 坐标与滚动、竖屏任务、接续育成未实现安全协议的页面、训练员 ID 仅 9 位、App 多轮任务界面重构等仍未完成。
 
 ## 推送给新对话的执行步骤
 
 1. 阅读 `AGENTS.md`、`docs/source-repository-push-handoff.md`、`docs/source-repository-push-incremental-update.md` 和本文。
-2. 执行并审阅 `git status --short --branch`、`git diff --stat`、`git diff --check`；确认工作树同时包含本报告修复与奖励过渡页增量，且 `task_page_adapters.py` 的改动没有被遗漏。
+2. 执行并审阅 `git status --short --branch`、`git diff --stat`、`git diff --check`；确认当前未提交的 12 个文件均在本报告清单中，`ending_skill.py`、`scripts/build_task_ui_pack.py`、`task_page_classifier.py`、`task_page_source.py` 与 `task_page_adapters.py` 的改动没有被遗漏。`34867b2` 已在 `origin/main`，无需重复提交。
 3. 审查源码、测试和文档中不含本地敏感信息；确认不暂存 `data/screenshots/`、`data/logs/`、`data/uma-assistant.sqlite3`、`data/shared/assets-pack/`、`data/reference-captures/`、`.tmp_tests/` 等被忽略运行数据。
 4. 运行完整验证：`& '.\scripts\verify.ps1'`（或 `powershell -ExecutionPolicy Bypass -File scripts\verify.ps1`，注意 Windows PowerShell 5.1 对无 BOM UTF-8 脚本的编码问题，当前环境可用 PowerShell 7）。若失败，先定位修复并只运行相关快速集回归，再重跑完整验证。
 5. 暂存并检查：
@@ -210,13 +318,13 @@ git diff --cached --stat
 git diff --cached --check
 ```
 
-6. 提交并推送，不要强制推送。若希望将两项增量写在同一提交中，可使用类似提交信息：
+6. 提交并推送，不要强制推送。当前未提交更新可合并为一个提交，建议提交信息：
 
 ```powershell
-git commit -m "fix: repair alarm skill OCR, scan and selection flow"
+git commit -m "fix: repair skill learning flow and hot spring event detection"
 git push origin main
 ```
 
 ## 建议给推送对话的提示词
 
-> 阅读 `AGENTS.md`、`docs/source-repository-push-handoff.md`、`docs/source-repository-push-incremental-update.md` 和 `docs/alarm-skill-test-fix-report.md`。当前工作树包含两项增量：放弃闹钟后奖励过渡页第二次“次へ”点击修复，以及闹钟技能页技能点 OCR、完整滚动扫描、绿色“+”学习按钮/决定按钮校验、学习后返回闹钟确认框、防止底部工具栏误触排序按钮与移除行消失误判修复。先审查全部改动和忽略文件边界，运行完整 `scripts/verify.ps1`，通过后提交并推送到 `origin/main`，不要强制推送，不要提交数据库、日志或实机截图。
+> 阅读 `AGENTS.md`、`docs/source-repository-push-handoff.md`、`docs/source-repository-push-incremental-update.md` 和 `docs/alarm-skill-test-fix-report.md`。当前工作树未提交增量包含：温泉事件模板文字裁剪与“温泉旅行 + SKIP”OCR 联合确认；AutoEntryButton 模板内缩排除季节背景以修复重启后接续育成无法识别 Auto 按钮；结局技能一次规划全部等级、合并购买/升级批次、扫描后从底部反向选择、缺失/灰色/未确认目标安全跳过并写入报告；闹钟技能同步使用扫描后从底部反向选择与同一跳过报告逻辑。先审查全部改动和忽略文件边界，运行完整 `scripts/verify.ps1`，通过后提交并推送到 `origin/main`，不要强制推送，不要提交数据库、日志、本地素材包或实机截图。

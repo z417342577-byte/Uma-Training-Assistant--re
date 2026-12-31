@@ -445,7 +445,7 @@ class DynamicAdapterTests(unittest.TestCase):
         self.assertAlmostEqual(select_clicks[0][1], 246 / 600 + 0.0195)
         self.assertNotAlmostEqual(select_clicks[0][1], 306 / 600 + 0.0195)
 
-    def test_skill_selection_refuses_disabled_plus_and_gray_decide(self) -> None:
+    def test_skill_selection_skips_disabled_plus_without_clicking_decide(self) -> None:
         actions: list[str] = []
         observation = _observation(
             [
@@ -468,10 +468,48 @@ class DynamicAdapterTests(unittest.TestCase):
             skill_ids_by_name={"Cascading Might": "skill_cascade"},
         )
 
-        with self.assertRaisesRegex(PageActionError, "\+ 按钮不可点击"):
-            adapter.acquire(["skill_cascade"])
+        page, report = adapter.acquire_with_report(["skill_cascade"])
 
+        self.assertIs(page, adapter)
+        self.assertEqual(report.selected_ids, ())
+        self.assertEqual(report.skipped, {"skill_cascade": "button_disabled"})
         self.assertEqual(clicker.clicks, [])
+
+    def test_skill_selection_skips_disabled_target_but_still_learns_others(self) -> None:
+        actions: list[str] = []
+        lines = [
+            _line("説明省略ON", 155, 455, 90),
+            _line("現在のスキルPt 126", 260, 190, 140),
+            _line("右回り○", 200, 260, 100),
+            _line("ヒントLv最大", 390, 258, 70, 10),
+            _line("54", 390, 278, 30),
+            _line("Cascading Might", 200, 360, 140),
+            _line("ヒントLv3", 390, 358, 60, 10),
+            _line("140", 390, 378, 30),
+        ]
+        observation = _observation(lines, bgr=_skill_bgr(plus_name_y=260))
+        selected = _observation(lines, bgr=_skill_bgr(plus_name_y=None, decide=True))
+        observer = FakeObserver(actions, refreshed=[selected, selected])
+        clicker = FakeClickExecutor(actions)
+        adapter = SkillSelectionPageAdapter(
+            observation,
+            PageClassification(PageKind.SKILL_SELECTION, 0.9, "ocr"),
+            FakeSource(actions, SimplePage(PageKind.ALARM_DIALOG)),
+            observer,
+            clicker,
+            _pack(),
+            skill_ids_by_name={"右回り○": "skill_right", "Cascading Might": "skill_cascade"},
+        )
+
+        page, report = adapter.acquire_with_report(["skill_right", "skill_cascade"])
+
+        self.assertEqual(page.page_kind, PageKind.ALARM_DIALOG)
+        self.assertEqual(report.selected_ids, ("skill_right",))
+        self.assertEqual(report.skipped, {"skill_cascade": "button_disabled"})
+        self.assertEqual(
+            [item[2] for item in clicker.clicks],
+            ["task.skill_selection.select", "task.skill_selection.decide"],
+        )
 
     def test_skill_selection_stops_before_gray_decide_button(self) -> None:
         actions: list[str] = []
@@ -517,7 +555,7 @@ class DynamicAdapterTests(unittest.TestCase):
                 _line("ヒントLv最大", 390, 428, 70, 10),
                 _line("108", 390, 448, 30),
             ],
-            bgr=_skill_bgr(plus_name_y=430, decide=True),
+            bgr=_skill_bgr(plus_name_y=430, decide=False),
         )
         clicker = FakeClickExecutor(actions)
         adapter = SkillSelectionPageAdapter(
@@ -530,9 +568,10 @@ class DynamicAdapterTests(unittest.TestCase):
             skill_ids_by_name={"真っ向勝員": "skill_head_on"},
         )
 
-        with self.assertRaisesRegex(PageActionError, "未找到可学习的指定技能"):
-            adapter.acquire(["skill_head_on"])
+        page, report = adapter.acquire_with_report(["skill_head_on"])
 
+        self.assertIs(page, adapter)
+        self.assertEqual(report.skipped, {"skill_head_on": "not_found"})
         self.assertEqual(clicker.clicks, [])
 
     def test_skill_selection_does_not_treat_disappeared_row_as_selected(self) -> None:
@@ -578,6 +617,126 @@ class DynamicAdapterTests(unittest.TestCase):
 
         self.assertFalse(verified)
         self.assertEqual(len(clicker.clicks), 1)
+
+    def test_skill_selection_acquire_with_report_skips_missing_targets(self) -> None:
+        actions: list[str] = []
+        pages = [
+            _observation(
+                [
+                    _line("説明省略ON", 155, 455, 90),
+                    _line("現在のスキルPt 126", 260, 190, 140),
+                    _line("技能A", 200, 260, 100),
+                    _line("ヒントLv4", 390, 258, 60, 10),
+                    _line("80", 390, 278, 30),
+                ],
+                bgr=_skill_bgr(),
+            )
+        ]
+
+        class SinglePageBackend(FakeBackend):
+            def drag(self, start, end, duration_ms: int = 300) -> None:
+                super().drag(start, end, duration_ms)
+
+        class StaticObserver(FakeObserver):
+            def observe(self):
+                self.actions.append("observe")
+                return pages[0]
+
+        backend = SinglePageBackend(actions)
+        clicker = FakeClickExecutor(actions, backend=backend)
+        adapter = SkillSelectionPageAdapter(
+            pages[0],
+            PageClassification(PageKind.SKILL_SELECTION, 0.9, "ocr"),
+            FakeSource(actions, SimplePage(PageKind.ALARM_DIALOG)),
+            StaticObserver(actions),
+            clicker,
+            _pack(),
+        )
+
+        page, report = adapter.acquire_with_report(["skill_missing"])
+
+        self.assertIs(page, adapter)
+        self.assertEqual(report.selected_ids, ())
+        self.assertEqual(report.skipped, {"skill_missing": "not_found"})
+        self.assertEqual(clicker.clicks, [])
+
+    def test_skill_selection_acquire_batch_starts_from_scanned_bottom(self) -> None:
+        actions: list[str] = []
+
+        def make_page(index: int, *, selected: bool = False):
+            return _observation(
+                [
+                    _line("説明省略ON", 155, 455, 90),
+                    _line("現在のスキルPt 792", 260, 190, 120),
+                    _line(f"技能{index}", 200, 260, 100),
+                    _line("ヒントLv4", 390, 258, 60, 10),
+                    _line("80", 390, 278, 30),
+                ],
+                bgr=_skill_bgr(
+                    plus_name_y=None if selected else 260,
+                    decide=selected,
+                ),
+            )
+
+        pages = [make_page(index) for index in range(3)]
+        selected_pages = [make_page(index, selected=True) for index in range(3)]
+        state = {"selected": False}
+
+        class BottomScanBackend(FakeBackend):
+            index = 0
+
+            def drag(self, start, end, duration_ms: int = 300) -> None:
+                super().drag(start, end, duration_ms)
+                if start.y > end.y:
+                    self.index = min(len(pages) - 1, self.index + 1)
+                else:
+                    self.index = max(0, self.index - 1)
+
+        class StatefulObserver(FakeObserver):
+            def observe(self):
+                self.actions.append("observe")
+                if state["selected"]:
+                    return selected_pages[backend.index]
+                return pages[backend.index]
+
+        class StatefulClicker(FakeClickExecutor):
+            def click(self, point, *, action_id, label, expected_page):
+                super().click(
+                    point,
+                    action_id=action_id,
+                    label=label,
+                    expected_page=expected_page,
+                )
+                if action_id == "task.skill_selection.select":
+                    state["selected"] = True
+
+        backend = BottomScanBackend(actions)
+        clicker = StatefulClicker(actions, backend=backend)
+        adapter = SkillSelectionPageAdapter(
+            pages[0],
+            PageClassification(PageKind.SKILL_SELECTION, 0.9, "ocr"),
+            FakeSource(actions, SimplePage(PageKind.ALARM_DIALOG)),
+            StatefulObserver(actions),
+            clicker,
+            _pack(),
+            skill_ids_by_name={"技能0": "skill_0", "技能1": "skill_1", "技能2": "skill_2"},
+        )
+
+        offers = adapter.offers
+        self.assertEqual(len(offers), 3)
+        self.assertEqual(backend.index, 2)
+        drags_before_batch = len(backend.drags)
+
+        page, report = adapter.acquire_with_report(["skill_2"], start_from_current=True)
+
+        self.assertEqual(page.page_kind, PageKind.ALARM_DIALOG)
+        self.assertEqual(report.selected_ids, ("skill_2",))
+        self.assertEqual(report.search_direction, "up")
+        self.assertEqual(len(backend.drags), drags_before_batch)
+        self.assertEqual(
+            [item[2] for item in clicker.clicks],
+            ["task.skill_selection.select", "task.skill_selection.decide"],
+        )
 
     def test_skill_selection_scan_reaches_bottom_beyond_ten_pages(self) -> None:
         actions: list[str] = []
