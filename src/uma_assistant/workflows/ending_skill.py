@@ -20,6 +20,8 @@ class EndingSkillHandler:
     """Handle ending-skill learning in simplified priority passes."""
 
     KIND_LABELS = {"purchase": "学习新技能", "upgrade": "进阶已有技能"}
+    SECOND_SCAN_MIN_POINTS = 50
+    MAX_PLAN_BATCHES = 8
 
     def __init__(
         self,
@@ -56,13 +58,20 @@ class EndingSkillHandler:
         offers,
         rules: list[SkillPresetRule],
         available_points: int,
-    ) -> tuple[list[str], list[str]]:
+        *,
+        completed_ids: set[str] | None = None,
+    ) -> tuple[list[str], list[str], int, dict[str, str]]:
         """Plan all priority levels in one simulation, splitting purchases and upgrades."""
 
-        simulated = [replace(offer) for offer in offers]
+        completed = {str(skill_id) for skill_id in (completed_ids or set())}
+        simulated = [
+            replace(offer, selected=bool(offer.selected or offer.skill_id in completed))
+            for offer in offers
+        ]
         remaining = int(available_points)
         purchase_ids: list[str] = []
         upgrade_ids: list[str] = []
+        skipped_reasons: dict[str, str] = {}
         for level in range(1, 5):
             level_rules = [
                 rule
@@ -83,6 +92,10 @@ class EndingSkillHandler:
                     higher_priority_reserve=0,
                 )
                 planned_ids = [offer.skill_id for offer in plan.selected]
+                for rule in kind_rules:
+                    reason = plan.skipped_reason.get(rule.skill_id)
+                    if reason:
+                        skipped_reasons[rule.skill_id] = reason
                 if not planned_ids:
                     continue
                 planned_set = set(planned_ids)
@@ -93,7 +106,7 @@ class EndingSkillHandler:
                 for skill_id in planned_ids:
                     if skill_id not in bucket:
                         bucket.append(skill_id)
-        return purchase_ids, upgrade_ids
+        return purchase_ids, upgrade_ids, remaining, skipped_reasons
 
     @staticmethod
     def _description_omission_state(page: TaskPage) -> DescriptionOmissionState | None:
@@ -194,15 +207,41 @@ class EndingSkillHandler:
                 self._event(reason, steps=steps)
                 return TaskModuleResult("paused", reason, steps=steps)
 
-            purchase_ids, upgrade_ids = self._plan_all_stages(
-                list(skill_page.offers),
+            initial_offers = list(skill_page.offers)
+            known_offers = initial_offers
+            purchase_ids, upgrade_ids, remaining_points, _plan_skipped = self._plan_all_stages(
+                initial_offers,
                 rules,
                 int(points),
             )
+            rescan_offers = getattr(skill_page, "rescan_offers", None)
+            if remaining_points >= self.SECOND_SCAN_MIN_POINTS and callable(rescan_offers):
+                first_planned = set(purchase_ids) | set(upgrade_ids)
+                rescanned_offers = list(rescan_offers())
+                purchase_ids, upgrade_ids, rescanned_remaining, _rescanned_skipped = self._plan_all_stages(
+                    rescanned_offers,
+                    rules,
+                    int(points),
+                )
+                rescanned_planned = set(purchase_ids) | set(upgrade_ids)
+                self._event(
+                    "剩余技能点较多，已反向复查技能列表",
+                    steps=list(steps),
+                    available_points=int(points),
+                    first_offer_count=len(initial_offers),
+                    rescanned_offer_count=len(rescanned_offers),
+                    first_remaining_points=int(remaining_points),
+                    remaining_points=int(rescanned_remaining),
+                    added_skill_ids=sorted(rescanned_planned - first_planned),
+                    removed_skill_ids=sorted(first_planned - rescanned_planned),
+                )
+                remaining_points = rescanned_remaining
+                known_offers = rescanned_offers
             first_batch = True
+            terminal_skipped_ids: set[str] = set()
 
             def run_batch(batch_ids: list[str], label: str):
-                nonlocal skill_page, first_batch
+                nonlocal skill_page, first_batch, terminal_skipped_ids
                 if not batch_ids:
                     return []
                 self._checkpoint(f"ending_skill:{label}")
@@ -224,6 +263,7 @@ class EndingSkillHandler:
                 steps.append(label)
                 if batch_skipped:
                     skipped_reasons.update(batch_skipped)
+                    terminal_skipped_ids.update(batch_skipped)
                     self._event(
                         "部分结局技能未出现或当前不可学习，已跳过",
                         steps=list(steps),
@@ -236,8 +276,89 @@ class EndingSkillHandler:
                     raise PageActionError(f"{label} 后未返回技能页：{skill_page.page_kind}")
                 return actual_ids
 
-            learned_ids.extend(run_batch(purchase_ids, "acquire_ending_purchases"))
-            upgraded_ids.extend(run_batch(upgrade_ids, "acquire_ending_upgrades"))
+            planned_purchase_ids = purchase_ids
+            planned_upgrade_ids = upgrade_ids
+            batch_count = 0
+            while True:
+                completed_ids = set(learned_ids) | set(upgraded_ids)
+                current_points = getattr(skill_page, "skill_points", None)
+                planned_points = int(
+                    current_points if current_points is not None else remaining_points
+                )
+                (
+                    planned_purchase_ids,
+                    planned_upgrade_ids,
+                    remaining_points,
+                    plan_skipped,
+                ) = self._plan_all_stages(
+                    known_offers,
+                    rules,
+                    planned_points,
+                    completed_ids=completed_ids,
+                )
+                planned_purchase_ids = [
+                    skill_id
+                    for skill_id in planned_purchase_ids
+                    if skill_id not in completed_ids
+                    and skill_id not in terminal_skipped_ids
+                ]
+                planned_upgrade_ids = [
+                    skill_id
+                    for skill_id in planned_upgrade_ids
+                    if skill_id not in completed_ids
+                    and skill_id not in terminal_skipped_ids
+                ]
+                if not planned_purchase_ids and not planned_upgrade_ids:
+                    for skill_id, reason in plan_skipped.items():
+                        if skill_id not in completed_ids:
+                            skipped_reasons.setdefault(skill_id, reason)
+                    break
+                if batch_count >= self.MAX_PLAN_BATCHES:
+                    for skill_id in [
+                        *planned_purchase_ids,
+                        *planned_upgrade_ids,
+                    ]:
+                        skipped_reasons[skill_id] = "batch_limit_reached"
+                    self._event(
+                        "结局技能批次达到安全上限",
+                        steps=list(steps),
+                        max_batches=self.MAX_PLAN_BATCHES,
+                        purchase_ids=list(planned_purchase_ids),
+                        upgrade_ids=list(planned_upgrade_ids),
+                    )
+                    break
+
+                if planned_purchase_ids:
+                    batch_kind = "purchase"
+                    batch_ids = list(planned_purchase_ids)
+                    batch_label = "acquire_ending_purchases"
+                else:
+                    batch_kind = "upgrade"
+                    batch_ids = list(planned_upgrade_ids)
+                    batch_label = "acquire_ending_upgrades"
+                actual_ids = run_batch(batch_ids, batch_label)
+                batch_count += 1
+                target_bucket = learned_ids if batch_kind == "purchase" else upgraded_ids
+                for skill_id in actual_ids:
+                    if skill_id not in target_bucket:
+                        target_bucket.append(skill_id)
+                    skipped_reasons.pop(skill_id, None)
+
+                refresh_offers = getattr(skill_page, "refresh_offers", None)
+                if callable(refresh_offers):
+                    known_offers = list(refresh_offers(list(known_offers)))
+                else:
+                    offers_attr = getattr(skill_page, "offers", None)
+                    if offers_attr is not None:
+                        known_offers = list(offers_attr)
+
+            completed_ids = set(learned_ids) | set(upgraded_ids)
+            rule_ids = {str(rule.skill_id) for rule in rules}
+            skipped_reasons = {
+                skill_id: reason
+                for skill_id, reason in skipped_reasons.items()
+                if skill_id in rule_ids and skill_id not in completed_ids
+            }
 
             self._checkpoint("ending_skill:back")
             returned = skill_page.back_to_completion_confirm()

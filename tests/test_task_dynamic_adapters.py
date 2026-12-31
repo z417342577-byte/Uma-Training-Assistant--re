@@ -225,6 +225,50 @@ class DynamicAdapterTests(unittest.TestCase):
         self.assertEqual(actions, ["before_action", "click", "observe"])
         self.assertEqual(clicker.clicks[0][2], "task.skill_selection.enable_description_omission")
 
+    def test_skill_selection_refresh_merges_new_double_circle_and_button_state(self) -> None:
+        actions: list[str] = []
+        initial = _observation(
+            [
+                _line("説明省略ON", 155, 455, 90),
+                _line("現在のスキルPt 250", 260, 190, 120),
+                _line("冬ウマ娘○", 200, 260, 110),
+                _line("ヒントLv5", 390, 258, 70, 10),
+                _line("100", 390, 278, 30),
+            ],
+            bgr=_skill_bgr(plus_name_y=260),
+        )
+        refreshed = _observation(
+            [
+                _line("説明省略ON", 155, 455, 90),
+                _line("現在のスキルPt 150", 260, 190, 120),
+                _line("冬ウマ娘◎", 200, 260, 110),
+                _line("ヒントLv5", 390, 258, 70, 10),
+                _line("100", 390, 278, 30),
+            ],
+            bgr=_skill_bgr(plus_name_y=None),
+        )
+        observer = FakeObserver(actions, refreshed=[refreshed])
+        adapter = SkillSelectionPageAdapter(
+            initial,
+            PageClassification(PageKind.SKILL_SELECTION, 0.9, "ocr"),
+            FakeSource(actions, SimplePage(PageKind.ALARM_DIALOG)),
+            observer,
+            FakeClickExecutor(actions),
+            _pack(),
+            skill_ids_by_name={
+                "冬ウマ娘○": "winter_single",
+                "冬ウマ娘◎": "winter_double",
+            },
+        )
+        previous = adapter.offers
+        merged = adapter.refresh_offers(previous)
+        by_id = {offer.skill_id: offer for offer in merged}
+
+        self.assertEqual(set(by_id), {"winter_single", "winter_double"})
+        self.assertTrue(by_id["winter_double"].available)
+        self.assertFalse(by_id["winter_double"].select_enabled)
+        self.assertEqual(adapter.skill_points, 150)
+
     def test_skill_selection_batch_acquire_selects_row_and_dismisses_popups(self) -> None:
         actions: list[str] = []
         calls: list[str] = []
@@ -876,6 +920,51 @@ class DynamicAdapterTests(unittest.TestCase):
                 "task.regained_factor.confirm",
                 "task.regained_factor.confirmation_confirm",
             ],
+        )
+
+    def test_regained_factor_adapter_scans_original_group_before_wrapping(self) -> None:
+        actions: list[str] = []
+        regained_one = _observation(
+            [
+                _line("再獲得因子1", 240, 70, 150, 16),
+                _line("0 スピード", 150, 110, 120, 14),
+            ],
+            text="再獲得因子1",
+        )
+        original = _observation(
+            [
+                _line("元因子", 240, 70, 100, 16),
+                _line("Joy to the World", 150, 110, 170, 14),
+            ],
+            text="元因子 獲得する因子を選択してください",
+        )
+        backend = FakeBackend(actions)
+        clicker = FakeClickExecutor(actions, backend=backend)
+        observer = FakeObserver(
+            actions,
+            [regained_one, original, original, regained_one],
+        )
+        adapter = RegainedFactorPageAdapter(
+            regained_one,
+            PageClassification(PageKind.REGAINED_FACTOR_SELECTION, 0.9, "ocr", substate="selection"),
+            FakeSource(actions, SimplePage(PageKind.UMA_DETAIL)),
+            observer,
+            clicker,
+            _pack(),
+            factor_ids_by_name={
+                "スピード": "blue_speed",
+                "Joy to the World": "skill_joy",
+            },
+        )
+
+        candidates = adapter.scan_candidates()
+
+        self.assertEqual([item.candidate_id for item in candidates], ["regained_1", "original"])
+        original_candidates = [item for item in candidates if item.candidate_id == "original"]
+        self.assertEqual(len(original_candidates), 1)
+        self.assertEqual(
+            [item.factor_id for item in original_candidates[0].factors],
+            ["skill_joy"],
         )
 
 

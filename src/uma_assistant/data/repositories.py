@@ -9,6 +9,7 @@ from uma_assistant.domain.enums import RunStatus, TaskSessionStatus
 from uma_assistant.domain.models import (
     AlarmSkillPreset,
     AssistantSettings,
+    ConfigurationScanSnapshot,
     CurrentConfigurationScan,
     DeviceProfile,
     EndingSkillPreset,
@@ -929,6 +930,91 @@ class ConfigurationScanRepository:
         if row is None:
             return None
         return dataclass_from_dict(CurrentConfigurationScan, json.loads(row["payload"]))
+
+    def list_all(self) -> list[CurrentConfigurationScan]:
+        with self.database.connection() as connection:
+            rows = connection.execute(
+                "SELECT payload FROM current_configuration_scans ORDER BY updated_at DESC"
+            ).fetchall()
+        return [
+            dataclass_from_dict(CurrentConfigurationScan, json.loads(row["payload"]))
+            for row in rows
+        ]
+
+
+class ConfigurationScanSnapshotRepository:
+    """Persist immutable scan history plus user-curated effective white factors."""
+
+    def __init__(self, database: Database) -> None:
+        self.database = database
+
+    def save(self, snapshot: ConfigurationScanSnapshot) -> None:
+        if not snapshot.snapshot_id or not snapshot.account_id or not snapshot.name.strip():
+            raise ValueError("配置扫描快照缺少必要字段")
+        snapshot.updated_at = utc_now()
+        with self.database.transaction() as connection:
+            connection.execute(
+                """
+                INSERT INTO configuration_scan_snapshots(
+                    snapshot_id, account_id, name, scenario_id, payload, scanned_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(snapshot_id) DO UPDATE SET
+                    name=excluded.name,
+                    scenario_id=excluded.scenario_id,
+                    payload=excluded.payload,
+                    scanned_at=excluded.scanned_at,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    snapshot.snapshot_id,
+                    snapshot.account_id,
+                    snapshot.name.strip(),
+                    snapshot.scenario_id,
+                    _json(snapshot),
+                    _iso(snapshot.scanned_at),
+                    _iso(snapshot.updated_at),
+                ),
+            )
+
+    def get(self, snapshot_id: str) -> ConfigurationScanSnapshot | None:
+        with self.database.connection() as connection:
+            row = connection.execute(
+                "SELECT payload FROM configuration_scan_snapshots WHERE snapshot_id = ?",
+                (snapshot_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return dataclass_from_dict(ConfigurationScanSnapshot, json.loads(row["payload"]))
+
+    def list(self, account_id: str | None = None) -> list[ConfigurationScanSnapshot]:
+        with self.database.connection() as connection:
+            if account_id:
+                rows = connection.execute(
+                    """
+                    SELECT payload FROM configuration_scan_snapshots
+                    WHERE account_id = ? ORDER BY scanned_at DESC, snapshot_id DESC
+                    """,
+                    (account_id,),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    """
+                    SELECT payload FROM configuration_scan_snapshots
+                    ORDER BY scanned_at DESC, snapshot_id DESC
+                    """
+                ).fetchall()
+        return [
+            dataclass_from_dict(ConfigurationScanSnapshot, json.loads(row["payload"]))
+            for row in rows
+        ]
+
+    def delete(self, snapshot_id: str) -> None:
+        with self.database.transaction() as connection:
+            connection.execute(
+                "DELETE FROM configuration_scan_snapshots WHERE snapshot_id = ?",
+                (snapshot_id,),
+            )
 
 
 class TrainerAbilityPresetRepository:

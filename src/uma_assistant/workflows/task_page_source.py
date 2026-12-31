@@ -5,6 +5,7 @@ from collections.abc import Collection, Mapping
 from pathlib import Path
 
 from uma_assistant.assets.ui_pack import UiPack
+from uma_assistant.devices.base import NormalizedPoint
 from uma_assistant.recognition.image_analysis import UiTemplateMatcher
 from uma_assistant.workflows.page_contracts import (
     PageActionError,
@@ -16,6 +17,7 @@ from uma_assistant.workflows.task_page_classifier import (
     PageClassification,
     TaskPageClassifier,
     hot_spring_ocr_confirmed,
+    match_key,
 )
 from uma_assistant.workflows.task_screen_observer import (
     AutoInterventionWatcher,
@@ -198,6 +200,7 @@ class ObservedTaskPageSource:
         previous_substate: str = "",
         *,
         accepted_page_kinds: Collection[str] | None = None,
+        allow_same_page_kind: bool = False,
     ) -> TaskPage:
         """Wait after an action until a different stable page is observed.
 
@@ -220,12 +223,18 @@ class ObservedTaskPageSource:
                 str(classification.page_kind or ""),
                 str(classification.substate or ""),
             )
+            same_kind_transition = bool(
+                allow_same_page_kind
+                and classification.known
+                and classification.page_kind == previous_page_kind
+                and waits >= 1
+            )
             if (
                 classification.known
-                and signature != previous_signature
+                and (signature != previous_signature or same_kind_transition)
                 and (not accepted or classification.page_kind in accepted)
             ):
-                if waits:
+                if waits or same_kind_transition:
                     self._event(
                         "task.page_source.page_change_resolved",
                         "动作后的过渡画面已结束并识别到新页面",
@@ -233,6 +242,7 @@ class ObservedTaskPageSource:
                         previous_page_kind=previous_page_kind,
                         page_kind=classification.page_kind,
                         substate=classification.substate,
+                        same_page_kind_transition=same_kind_transition,
                     )
                 return self.factory.create(observation, classification, self)
             if time.monotonic() >= deadline:
@@ -263,6 +273,177 @@ class ObservedTaskPageSource:
                 timeout_seconds=self.unknown_page_timeout_seconds,
                 poll_interval_seconds=self.unknown_page_poll_interval_seconds,
             )
+            self.sleep(self.unknown_page_poll_interval_seconds)
+
+    @staticmethod
+    def _progress_target_from_ocr(
+        observation,
+        labels: Collection[str],
+    ) -> tuple[float, float] | None:
+        ocr = getattr(observation, "ocr", None)
+        lines = getattr(ocr, "lines", ()) if ocr is not None else ()
+        if not lines:
+            return None
+        captured = getattr(observation, "captured", None)
+        width = float(
+            getattr(ocr, "image_width", 0)
+            or getattr(captured, "width", 0)
+            or 0
+        )
+        height = float(
+            getattr(ocr, "image_height", 0)
+            or getattr(captured, "height", 0)
+            or 0
+        )
+        if width <= 0 or height <= 0:
+            return None
+        wanted = {match_key(label) for label in labels if match_key(label)}
+        for line in lines:
+            key = match_key(getattr(line, "text", ""))
+            if not key or not any(label in key for label in wanted):
+                continue
+            words = getattr(line, "words", ()) or ()
+            if not words:
+                continue
+            left = min(float(getattr(word, "x", 0.0)) for word in words)
+            top = min(float(getattr(word, "y", 0.0)) for word in words)
+            right = max(
+                float(getattr(word, "x", 0.0)) + float(getattr(word, "width", 0.0))
+                for word in words
+            )
+            bottom = max(
+                float(getattr(word, "y", 0.0)) + float(getattr(word, "height", 0.0))
+                for word in words
+            )
+            x = min(0.98, max(0.02, (left + right) / 2 / width))
+            y = min(0.98, max(0.02, (top + bottom) / 2 / height))
+            if x <= 0.50:
+                return x, y
+        return None
+
+    @staticmethod
+    def _unsafe_progress_ocr(observation) -> bool:
+        key = match_key(getattr(observation, "ocr_text", ""))
+        return any(
+            marker in key
+            for marker in (
+                "キャンセル",
+                "戻る",
+                "購入",
+                "更新",
+                "終了",
+                "ホームへ",
+            )
+        )
+
+    def wait_for_post_evolution_progress(
+        self,
+        *,
+        previous_page_kind: str,
+        progress_point: tuple[float, float],
+        progress_labels: Collection[str] = ("次へ", "つぎへ", "TAP", "タップ"),
+        max_progress_clicks: int = 8,
+    ) -> TaskPage:
+        """Advance informational pages between evolution result and the next known page.
+
+        The game can require several TAP/次へ presses after the first evolution
+        result animation. Only this narrow post-evolution transition is allowed
+        to click unknown pages, and an explicit OCR progress control is preferred
+        over the calibrated fallback point.
+        """
+
+        previous_signature = (str(previous_page_kind or ""), "")
+        deadline = time.monotonic() + self.unknown_page_timeout_seconds
+        click_limit = max(0, int(max_progress_clicks))
+        waits = 0
+        clicks = 0
+        unknown_streak = 0
+        while True:
+            observation = self._observe_stable()
+            classification = self.classifier.classify(observation)
+            signature = (
+                str(classification.page_kind or ""),
+                str(classification.substate or ""),
+            )
+            if classification.known and signature != previous_signature:
+                if waits:
+                    self._event(
+                        "task.page_source.page_change_resolved",
+                        "动作后的过渡画面已结束并识别到新页面",
+                        attempts=waits + 1,
+                        previous_page_kind=previous_page_kind,
+                        page_kind=classification.page_kind,
+                        substate=classification.substate,
+                    )
+                return self.factory.create(observation, classification, self)
+            if time.monotonic() >= deadline:
+                reason = (
+                    f"页面动作后超时，仍停留在 {classification.page_kind or '未知过渡画面'}"
+                    if classification.known
+                    else "页面动作后持续显示无法识别的动画或过渡画面"
+                )
+                self._event(
+                    "task.page_source.page_change_timeout",
+                    reason,
+                    previous_page_kind=previous_page_kind,
+                    previous_substate="",
+                    page_kind=classification.page_kind,
+                    substate=classification.substate,
+                    timeout_seconds=self.unknown_page_timeout_seconds,
+                    post_evolution_clicks=clicks,
+                )
+                raise PageActionError(reason)
+
+            waits += 1
+            unknown_streak += 1
+            self._checkpoint("task_page_source:page_change_wait")
+            self._event(
+                "task.page_source.page_change_wait",
+                "等待页面动作后的新页面或动画结束",
+                attempt=waits,
+                previous_page_kind=previous_page_kind,
+                previous_substate="",
+                page_kind=classification.page_kind,
+                substate=classification.substate,
+                timeout_seconds=self.unknown_page_timeout_seconds,
+                poll_interval_seconds=self.unknown_page_poll_interval_seconds,
+                post_evolution_clicks=clicks,
+            )
+
+            if clicks < click_limit:
+                target = self._progress_target_from_ocr(observation, progress_labels)
+                target_source = "ocr"
+                if target is None:
+                    repeated_previous = signature == previous_signature and unknown_streak >= 2
+                    stable_unknown = not classification.known and unknown_streak >= 3
+                    if (
+                        (repeated_previous or stable_unknown)
+                        and not self._unsafe_progress_ocr(observation)
+                    ):
+                        target = (float(progress_point[0]), float(progress_point[1]))
+                        target_source = "calibrated"
+                if target is not None:
+                    before_action = getattr(self.observer, "before_action", None)
+                    if callable(before_action):
+                        before_action()
+                    clicks += 1
+                    self._checkpoint("task_page_source:post_evolution_advance")
+                    self._event(
+                        "task.page_source.post_evolution_advance",
+                        "技能进化后仍有过渡页面，继续点击下一步",
+                        click_count=clicks,
+                        target_source=target_source,
+                        point=[round(target[0], 6), round(target[1], 6)],
+                        page_kind=classification.page_kind,
+                        ocr_excerpt=str(getattr(observation, "ocr_text", "") or "")[:200],
+                    )
+                    self.click_executor.click(
+                        NormalizedPoint(float(target[0]), float(target[1])),
+                        action_id="task.evolution.post_result_next",
+                        label="推进技能进化后的过渡页面",
+                        expected_page=previous_page_kind,
+                    )
+                    unknown_streak = 0
             self.sleep(self.unknown_page_poll_interval_seconds)
 
     def wait_for_actionable_page(

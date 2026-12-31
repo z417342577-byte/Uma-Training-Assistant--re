@@ -55,6 +55,7 @@ from uma_assistant.ui.theme import COLORS, configure_styles
 from uma_assistant.ui.support_deck import SupportCardChoice, SupportDeckPanel
 from uma_assistant.ui.training_presets import (
     AlarmSkillPresetDialog,
+    ConfigurationScanSnapshotDialog,
     EndingSkillPresetDialog,
     InheritanceFactorPresetDialog,
 )
@@ -1907,6 +1908,9 @@ class FormationPage(BasePage):
         self._ending_skill_label_by_id: dict[str, str] = {}
         self._inheritance_factor_preset_map: dict[str, str] = {}
         self._inheritance_factor_label_by_id: dict[str, str] = {}
+        self._white_factor_snapshot_map: dict[str, str] = {}
+        self._white_factor_snapshot_label_by_id: dict[str, str] = {}
+        self._selected_white_factor_snapshot_id = ""
         self._race_schedule_map: dict[str, str] = {}
         self._race_schedule_by_id: dict[str, RaceSchedulePreset] = {}
         self._race_definitions_by_id: dict[str, RaceDefinition] = {}
@@ -2742,7 +2746,7 @@ class FormationPage(BasePage):
         self.skill_character_dropdown.grid(row=0, column=0, sticky="ew", padx=(0, 8))
         self.skill_scenario_dropdown = SelectionDropdown(
             selector_bar,
-            "育成剧本（用于筛选剧本事件技能）",
+            "育成剧本（用于筛选剧本提供技能）",
             on_change=self._on_skill_scenario_changed,
             empty_text="未选择育成剧本",
         )
@@ -2784,6 +2788,15 @@ class FormationPage(BasePage):
                 style="Compact.TButton",
                 command=command,
             ).grid(row=row, column=2, sticky="e", padx=(4, 12), pady=4)
+        self.white_factor_snapshot_button = ttk.Button(
+            management,
+            text="选择白因子快照…",
+            style="Compact.TButton",
+            command=self._manage_white_factor_snapshots,
+        )
+        self.white_factor_snapshot_button.grid(
+            row=4, column=3, sticky="e", padx=(4, 12), pady=4
+        )
         ttk.Button(
             management,
             text="保存技能与继承因子预设",
@@ -2809,15 +2822,6 @@ class FormationPage(BasePage):
         self.tab_support = tk.Frame(self.tab_skill_presets, bg=COLORS["background"])
         self.tab_support.pack(fill="x")
         self._build_support_tab()
-
-        ttk.Label(
-            self.tab_skill_presets,
-            text="种马编成",
-            style="Section.TLabel",
-        ).pack(anchor="w", pady=(14, 4))
-        self.tab_inheritance = tk.Frame(self.tab_skill_presets, bg=COLORS["background"])
-        self.tab_inheritance.pack(fill="x")
-        self._build_inheritance_tab()
 
     def _build_presets_tab(self) -> None:
         task_bar = tk.Frame(self.tab_presets, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
@@ -2935,6 +2939,7 @@ class FormationPage(BasePage):
             scenario_id=scenario_id,
             character_id=character_id,
             support_preset_id=support_preset_id,
+            white_factor_snapshot_id=self._selected_white_factor_snapshot_id,
         )
         return scenario_id, scope
 
@@ -3007,6 +3012,59 @@ class FormationPage(BasePage):
             self.service.inheritance_factor_presets,
             account_id,
         )
+        self._refresh_white_factor_snapshots(account_id)
+
+    def _refresh_white_factor_snapshots(
+        self,
+        account_id: str | None,
+        *,
+        preferred_id: str | None = None,
+    ) -> None:
+        snapshots = (
+            self.service.list_configuration_scan_snapshots(account_id)
+            if account_id
+            else []
+        )
+        self._white_factor_snapshot_map = {
+            f"{item.name} · {len(item.effective_white_factor_ids)} 白因子": item.snapshot_id
+            for item in snapshots
+        }
+        self._white_factor_snapshot_label_by_id = {
+            snapshot_id: label
+            for label, snapshot_id in self._white_factor_snapshot_map.items()
+        }
+        if preferred_id is not None:
+            self._selected_white_factor_snapshot_id = str(preferred_id or "").strip()
+        elif self._selected_white_factor_snapshot_id not in self._white_factor_snapshot_map:
+            self._selected_white_factor_snapshot_id = next(
+                iter(self._white_factor_snapshot_map.values()),
+                "",
+            )
+        if hasattr(self, "white_factor_snapshot_button"):
+            count = len(snapshots)
+            self.white_factor_snapshot_button.configure(
+                text=f"白因子快照（{count}）…" if count else "选择白因子快照…"
+            )
+
+    def _manage_white_factor_snapshots(self) -> None:
+        account_id = self._account_id()
+        if not account_id:
+            messagebox.showwarning(
+                "没有账号",
+                "请先选择账号，再管理白因子扫描快照。",
+                parent=self,
+            )
+            return
+        dialog = ConfigurationScanSnapshotDialog(
+            self,
+            self.service,
+            account_id,
+            selected_id=self._selected_white_factor_snapshot_id,
+        )
+        self.wait_window(dialog)
+        preferred = dialog.result or self._selected_white_factor_snapshot_id
+        self._refresh_white_factor_snapshots(account_id, preferred_id=preferred)
+        self._update_skill_scope_status(account_id)
 
     def _skill_character_options(self, account_id: str | None) -> list[DropdownOption]:
         options_by_id: dict[str, DropdownOption] = {}
@@ -3183,6 +3241,11 @@ class FormationPage(BasePage):
         }
         for key, value in mapping.items():
             self.preset_vars[key].set(value)
+        account_id = task.account_id or self._account_id() or ""
+        snapshot_id = str(task.white_factor_snapshot_id or "").strip()
+        if not snapshot_id:
+            snapshot_id = next(iter(self._white_factor_snapshot_map.values()), "")
+        self._refresh_white_factor_snapshots(account_id, preferred_id=snapshot_id)
         preset = task.stamina_recovery_preset
         self.preset_vars["stamina_enabled"].set(preset.enabled)
         self.preset_vars["allow_stop_auto"].set(preset.allow_temporarily_stop_auto)
@@ -3236,6 +3299,7 @@ class FormationPage(BasePage):
                 selected_inheritance_factor,
                 selected_inheritance_factor,
             )
+            task.white_factor_snapshot_id = self._selected_white_factor_snapshot_id
             task.max_alarm_per_run = max(0, int(self.preset_vars["max_alarm_per_run"].get() or "0"))
             task.max_rounds = max(1, int(self.preset_vars["max_rounds"].get() or "1"))
             task.stamina_recovery_preset = preset
@@ -3580,7 +3644,7 @@ class FormationPage(BasePage):
             self.support_saved_status.configure(text="")
             self._last_support_account_id = account_id
         if not account_id:
-            for key in ("hall_of_fame", "inheritance_formations", "characters"):
+            for key in ("characters",):
                 self._clear_and_fill(key, [], lambda _item: ())
             self._support_owned_view_items = []
             self.support_grid.set_items([])
@@ -3590,8 +3654,6 @@ class FormationPage(BasePage):
             support_cards = self.service.account_library.list_support_cards(account_id)
             self._support_owned_view_items = self._support_card_view_items(support_cards)
             self._refresh_support_formations(account_id)
-            self._clear_and_fill("hall_of_fame", self.service.account_library.list_hall_of_fame(account_id), lambda item: (item.entry_id, item.display_name, item.rank, item.rating, item.scenario))
-            self._clear_and_fill("inheritance_formations", self.service.formations.list_inheritance(account_id), lambda item: (item.preset_id, item.name, ",".join(item.parent_entry_ids), f"セット{item.game_set_index} / 第{item.slot_index}栏"))
             self._clear_and_fill("characters", self.service.account_library.list_characters(account_id), lambda item: (item.item_id, item.display_name, item.rarity, item.variant, item.limit_break))
         self._support_catalog_view_items()
         self._update_support_library_buttons()
@@ -3621,7 +3683,6 @@ class FormationPage(BasePage):
         if self.preset_task_combo.get():
             self._load_advanced_preset()
         self._update_skill_scope_status(account_id)
-        self._render_inherit_parent_avatars()
 
     @staticmethod
     def _task_label_for_id(mapping: dict[str, str], task_id: str) -> str:
@@ -4296,11 +4357,13 @@ class FormationPage(BasePage):
                 scenario_id=scenario_id,
                 character_id=character_id,
                 support_preset_id=support_preset_id,
+                white_factor_snapshot_id=self._selected_white_factor_snapshot_id,
             )
             if account_id
             else None
         )
         support_count = int((scope or {}).get("support_card_count") or 0)
+        scope_white_factor_count = len((scope or {}).get("white_factor_ids") or [])
         white_factor_count = 0
         grandparent_total = 0
         if scan is not None:
@@ -4333,6 +4396,12 @@ class FormationPage(BasePage):
         else:
             self.configuration_scan_status_label.configure(text="尚未扫描当前配置")
             factor_label = "白色因子（待扫描）"
+        factor_source = str((scope or {}).get("white_factor_source") or "")
+        if factor_source == "saved_snapshot":
+            snapshot_name = str((scope or {}).get("white_factor_snapshot_name") or "历史快照")
+            factor_label = f"白因子 {scope_white_factor_count} 个（{snapshot_name}）"
+        elif factor_source == "missing_snapshot":
+            factor_label = f"白因子 {scope_white_factor_count} 个（快照缺失，已回退）"
         if support_count or support_preset_id or scan is not None:
             support_label = f"支援卡 {support_count} 张"
         else:
@@ -4423,14 +4492,21 @@ class FormationPage(BasePage):
             return
         self._latest_configuration_scan = result
         self.refresh()
-        self._render_inherit_parent_avatars()
+        snapshots = self.service.list_configuration_scan_snapshots(result.account_id)
+        if snapshots:
+            self._refresh_white_factor_snapshots(
+                result.account_id,
+                preferred_id=snapshots[0].snapshot_id,
+            )
+            self._update_skill_scope_status(result.account_id)
         warnings = list((result.metadata or {}).get("warnings") or [])
         summary = (
             f"当前账号已确认：{result.account_id}\n"
             f"支援卡：{len(result.support_cards)} / 6\n"
             f"亲本种马：{len(result.parents)} / 2\n"
             f"祖亲继承因子：{sum(len(item.get('grandparents') or []) for item in result.parents)} / 4\n"
-            f"参考剧本：{result.scenario_id or '未选择'}"
+            f"参考剧本：{result.scenario_id or '未选择'}\n"
+            f"白因子快照：{len(self.service.configuration_scan_white_factors(result))} 个（已保存）"
         )
         if warnings:
             summary += "\n\n警告：\n" + "\n".join(f"· {item}" for item in warnings[:5])

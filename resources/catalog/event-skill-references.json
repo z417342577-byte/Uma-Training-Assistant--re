@@ -1,8 +1,8 @@
 {
   "schema": "uma.event_skill_references.v1",
-  "version": "2026.12.30.2",
-  "source": "gametora.com",
-  "notes": "离线补充支援卡练习提示/事件技能，以及各育成剧本事件可提供的技能。由 scripts/fetch_event_skill_references.py 从 GameTora 公开 JSON 数据生成。",
+  "version": "2026.12.31.1",
+  "source": "gametora.com+umamusume.wikiru.jp",
+  "notes": "离线补充支援卡练习提示/事件技能，以及各育成剧本事件和剧本专属技能。GameTora 数据由 scripts/fetch_event_skill_references.py 抓取，剧本专属技能由 resources/catalog/scenario-exclusive-skills.json 人工核验并合并。",
   "scenario_id_map": {
     "1": "ura_finals",
     "2": "aoharu",
@@ -20,7 +20,7 @@
     "14": "tresen_ken",
     "15": "shundai_sai"
   },
-  "scenarios": {
+  "scenario_event_skills": {
     "ura_finals": [
       "skill_200142",
       "skill_200302",
@@ -148,6 +148,264 @@
       "skill_204901"
     ],
     "shundai_sai": []
+  },
+  "scenario_exclusive_skills": {
+    "ura_finals": [
+      "skill_210091",
+      "skill_210101",
+      "skill_210111",
+      "skill_210121",
+      "skill_210131",
+      "skill_210141",
+      "skill_210082",
+      "skill_210081"
+    ],
+    "aoharu": [
+      "skill_210012",
+      "skill_210011",
+      "skill_210022",
+      "skill_210021",
+      "skill_210032",
+      "skill_210031",
+      "skill_210042",
+      "skill_210041",
+      "skill_210052",
+      "skill_210051"
+    ],
+    "climax": [
+      "skill_210062",
+      "skill_210061"
+    ],
+    "grand_live": [
+      "skill_210072",
+      "skill_210071"
+    ],
+    "grand_masters": [
+      "skill_210262",
+      "skill_210261",
+      "skill_210272",
+      "skill_210271",
+      "skill_210282",
+      "skill_210281"
+    ],
+    "project_l_arc": [
+      "skill_210292",
+      "skill_210291"
+    ],
+    "uaf": [
+      "skill_210302",
+      "skill_210301"
+    ],
+    "harvest_festival": [
+      "skill_210322",
+      "skill_210321"
+    ],
+    "mecha_uma": [
+      "skill_210342",
+      "skill_210341"
+    ],
+    "twinkle_legends": [
+      "skill_210352",
+      "skill_210351"
+    ],
+    "island": [
+      "skill_210362",
+      "skill_210361"
+    ],
+    "onsen": [
+      "skill_210372",
+      "skill_210371"
+    ],
+    "beyond_dreams": [
+      "skill_210382",
+      "skill_210381"
+    ],
+    "tresen_ken": [
+      "skill_210392",
+      "skill_210391"
+    ],
+    "shundai_sai": [
+      "skill_210402",
+      "skill_210401"
+    ]
+  },
+  "scenarios": {
+    "ura_finals": [
+      "skill_200142",
+      "skill_200302",
+      "skill_200501",
+      "skill_200741",
+      "skill_200752",
+      "skill_201372",
+      "skill_201592",
+      "skill_202992",
+      "skill_210081",
+      "skill_210082",
+      "skill_210091",
+      "skill_210101",
+      "skill_210111",
+      "skill_210121",
+      "skill_210131",
+      "skill_210141"
+    ],
+    "aoharu": [
+      "skill_200142",
+      "skill_202992",
+      "skill_210011",
+      "skill_210012",
+      "skill_210021",
+      "skill_210022",
+      "skill_210031",
+      "skill_210032",
+      "skill_210041",
+      "skill_210042",
+      "skill_210051",
+      "skill_210052",
+      "skill_210071"
+    ],
+    "climax": [
+      "skill_200012",
+      "skill_200352",
+      "skill_200382",
+      "skill_200461",
+      "skill_200562",
+      "skill_200652",
+      "skill_200731",
+      "skill_200941",
+      "skill_200972",
+      "skill_201382",
+      "skill_201501",
+      "skill_201512",
+      "skill_202042",
+      "skill_202061",
+      "skill_202262",
+      "skill_204532",
+      "skill_210061",
+      "skill_210062",
+      "skill_210281",
+      "skill_210282"
+    ],
+    "grand_live": [
+      "skill_200142",
+      "skill_201182",
+      "skill_201561",
+      "skill_201901",
+      "skill_202531",
+      "skill_202711",
+      "skill_210071",
+      "skill_210072"
+    ],
+    "grand_masters": [
+      "skill_200142",
+      "skill_202832",
+      "skill_210261",
+      "skill_210262",
+      "skill_210271",
+      "skill_210272",
+      "skill_210281",
+      "skill_210282"
+    ],
+    "project_l_arc": [
+      "skill_200142",
+      "skill_200762",
+      "skill_201261",
+      "skill_201351",
+      "skill_202734",
+      "skill_202992",
+      "skill_203011",
+      "skill_203012",
+      "skill_203021",
+      "skill_203022",
+      "skill_210291",
+      "skill_210292"
+    ],
+    "uaf": [
+      "skill_200212",
+      "skill_201192",
+      "skill_210301",
+      "skill_210302"
+    ],
+    "harvest_festival": [
+      "skill_200142",
+      "skill_200482",
+      "skill_201173",
+      "skill_201272",
+      "skill_201501",
+      "skill_201592",
+      "skill_202152",
+      "skill_202951",
+      "skill_204111",
+      "skill_210272",
+      "skill_210321",
+      "skill_210322"
+    ],
+    "mecha_uma": [
+      "skill_200142",
+      "skill_200601",
+      "skill_201162",
+      "skill_201191",
+      "skill_201431",
+      "skill_202031",
+      "skill_202952",
+      "skill_203871",
+      "skill_203911",
+      "skill_210341",
+      "skill_210342"
+    ],
+    "twinkle_legends": [
+      "skill_200142",
+      "skill_202452",
+      "skill_204001",
+      "skill_204042",
+      "skill_210351",
+      "skill_210352"
+    ],
+    "island": [
+      "skill_200142",
+      "skill_200641",
+      "skill_200652",
+      "skill_201242",
+      "skill_201522",
+      "skill_201611",
+      "skill_202792",
+      "skill_210361",
+      "skill_210362"
+    ],
+    "onsen": [
+      "skill_200142",
+      "skill_200371",
+      "skill_201561",
+      "skill_202742",
+      "skill_203632",
+      "skill_210371",
+      "skill_210372"
+    ],
+    "beyond_dreams": [
+      "skill_200142",
+      "skill_201681",
+      "skill_202041",
+      "skill_203642",
+      "skill_204472",
+      "skill_204901",
+      "skill_210381",
+      "skill_210382"
+    ],
+    "tresen_ken": [
+      "skill_200142",
+      "skill_201422",
+      "skill_202081",
+      "skill_202151",
+      "skill_202452",
+      "skill_203652",
+      "skill_204841",
+      "skill_204901",
+      "skill_210391",
+      "skill_210392"
+    ],
+    "shundai_sai": [
+      "skill_210401",
+      "skill_210402"
+    ]
   },
   "support_cards": {
     "support_card_10001": {
@@ -36470,8 +36728,10 @@
     }
   },
   "counts": {
-    "scenario": 14,
-    "scenario_skill_link": 98,
+    "scenario": 15,
+    "scenario_skill_link": 146,
+    "scenario_event_skill_link": 98,
+    "scenario_exclusive_skill_link": 48,
     "support_card": 575,
     "support_skill_link": 5600,
     "character_card": 278,

@@ -3,6 +3,7 @@ from __future__ import annotations
 import shutil
 import unittest
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -77,6 +78,49 @@ class CurrentConfigurationScanTests(unittest.TestCase):
             [factor.metadata["related_skill_internal_id"]],
         )
         self.assertEqual(factor_candidates[0].metadata["learnable_sources"], ["white_factor"])
+
+    def test_tresen_ken_exclusive_skills_are_in_learnable_scope(self) -> None:
+        scope = {
+            "support_card_ids": [],
+            "white_factor_ids": [],
+            "scenario_id": "tresen_ken",
+        }
+        candidates = self.service.preset_catalog.list_candidates(
+            "ending_skill",
+            filters={"learnable_scope": scope},
+        )
+        by_id = {candidate.internal_id: candidate for candidate in candidates}
+        for skill_id in ("skill_210392", "skill_210391"):
+            self.assertIn(skill_id, by_id)
+            self.assertEqual(by_id[skill_id].metadata["learnable_sources"], ["scenario_event"])
+            self.assertIn("剧本提供：トレセン軒", by_id[skill_id].metadata["learnable_source_labels"])
+
+        searched = self.service.preset_catalog.list_candidates(
+            "ending_skill",
+            query="恩返し",
+            filters={"learnable_scope": scope},
+        )
+        self.assertIn("skill_210392", {candidate.internal_id for candidate in searched})
+
+        exclusive = self.service.event_skill_references.scenario_exclusive_skills_for(
+            "tresen_ken"
+        )
+        self.assertIn("skill_210392", exclusive)
+        self.assertIn("skill_210391", exclusive)
+
+    def test_scenario_exclusive_mapping_references_known_skills(self) -> None:
+        references = self.service.event_skill_references
+        exclusive = references.scenario_exclusive_skills
+        self.assertEqual(len(exclusive), 15)
+        self.assertEqual(sum(len(skill_ids) for skill_ids in exclusive.values()), 48)
+        known_skill_ids = {
+            item.internal_id for item in self.service.catalog.list_models("skill")
+        }
+        for scenario_id, skill_ids in exclusive.items():
+            self.assertTrue(skill_ids, scenario_id)
+            for skill_id in skill_ids:
+                self.assertIn(skill_id, known_skill_ids)
+                self.assertIn(skill_id, references.scenario_skills(scenario_id))
 
     def test_selected_character_and_scenario_supply_scope_without_scan(self) -> None:
         account_id = self.service.accounts.create("仅选择范围账号")
@@ -392,19 +436,12 @@ class CurrentConfigurationScanTests(unittest.TestCase):
         persisted = self.service.latest_configuration_scan(result.account_id)
         self.assertIsNotNone(persisted)
         self.assertEqual(len(persisted.parents), 2)
-        hall_entries = self.service.account_library.list_hall_of_fame(result.account_id)
-        self.assertEqual(len(hall_entries), 2)
-        self.assertTrue(
-            all(
-                (entry.metadata or {}).get("source") == "current_configuration_scan"
-                for entry in hall_entries
-            )
-        )
-        self.assertTrue(
-            all(
-                (parent.get("metadata") or {}).get("hall_entry_id")
-                for parent in persisted.parents
-            )
+        self.assertEqual(self.service.account_library.list_hall_of_fame(result.account_id), [])
+        snapshots = self.service.list_configuration_scan_snapshots(result.account_id)
+        self.assertEqual(len(snapshots), 1)
+        self.assertEqual(
+            set(snapshots[0].effective_white_factor_ids),
+            {item.internal_id for item in factor_models},
         )
         scope = self.service.configuration_learnable_scope(result.account_id)
         self.assertIn("support_card_30241", scope["support_card_ids"])
@@ -418,6 +455,115 @@ class CurrentConfigurationScanTests(unittest.TestCase):
         )
         self.assertEqual(character_scope["character_card_id"], "100101")
         self.assertIn("スペシャルウィーク", character_scope["character_name"])
+
+    def test_configuration_scan_snapshots_preserve_history_and_feed_skill_scope(self) -> None:
+        account_id = self.service.accounts.create("快照范围账号")
+        factors = [
+            item
+            for item in self.service.catalog.list_models("white_factor")
+            if item.metadata.get("factor_type") == "common_skill"
+            and item.metadata.get("related_skill_internal_id")
+        ][:2]
+        first_time = datetime(2026, 1, 2, 8, 0, tzinfo=timezone.utc)
+        first_scan = CurrentConfigurationScan(
+            account_id=account_id,
+            scenario_id="onsen",
+            parents=[
+                {
+                    "display_name": "父本一",
+                    "factors": [
+                        {
+                            "factor_id": factors[0].internal_id,
+                            "name": factors[0].canonical_name,
+                            "kind": "white",
+                            "stars": 3,
+                        }
+                    ],
+                }
+            ],
+            scanned_at=first_time,
+        )
+        second_scan = CurrentConfigurationScan(
+            account_id=account_id,
+            scenario_id="onsen",
+            parents=[
+                {
+                    "display_name": "父本二",
+                    "factors": [
+                        {
+                            "factor_id": factors[1].internal_id,
+                            "name": factors[1].canonical_name,
+                            "kind": "white",
+                            "stars": 2,
+                        }
+                    ],
+                }
+            ],
+            scanned_at=first_time + timedelta(hours=1),
+        )
+        first_snapshot = self.service.save_configuration_scan_snapshot(first_scan)
+        second_snapshot = self.service.save_configuration_scan_snapshot(second_scan)
+        self.service.configuration_scans.save(second_scan)
+
+        snapshots = self.service.list_configuration_scan_snapshots(account_id)
+        self.assertEqual(
+            [item.snapshot_id for item in snapshots],
+            [second_snapshot.snapshot_id, first_snapshot.snapshot_id],
+        )
+        updated = self.service.update_configuration_scan_snapshot(
+            first_snapshot.snapshot_id,
+            name="自定义白因子快照",
+            white_factor_ids=[factors[1].internal_id, factors[0].internal_id],
+        )
+        self.assertEqual(updated.name, "自定义白因子快照")
+
+        scope = self.service.configuration_learnable_scope(
+            account_id,
+            white_factor_snapshot_id=first_snapshot.snapshot_id,
+        )
+        assert scope is not None
+        self.assertEqual(
+            scope["white_factor_ids"],
+            [factors[1].internal_id, factors[0].internal_id],
+        )
+        self.assertEqual(scope["white_factor_source"], "saved_snapshot")
+        self.assertEqual(scope["white_factor_snapshot_name"], "自定义白因子快照")
+
+        self.service.delete_configuration_scan_snapshot(first_snapshot.snapshot_id)
+        fallback_scope = self.service.configuration_learnable_scope(
+            account_id,
+            white_factor_snapshot_id=first_snapshot.snapshot_id,
+        )
+        assert fallback_scope is not None
+        self.assertEqual(fallback_scope["white_factor_ids"], [factors[1].internal_id])
+        self.assertEqual(fallback_scope["white_factor_source"], "missing_snapshot")
+
+    def test_legacy_latest_scan_is_migrated_once_to_snapshot_history(self) -> None:
+        account_id = self.service.accounts.create("迁移快照账号")
+        scan = CurrentConfigurationScan(
+            account_id=account_id,
+            scenario_id="onsen",
+            parents=[{"display_name": "旧亲本", "factors": []}],
+        )
+        self.service.configuration_scans.save(scan)
+        settings = self.service.settings()
+        settings.configuration_snapshot_migration_done = False
+        self.service.save_settings(settings)
+
+        migrated_service = AppService(self.service.paths)
+        try:
+            snapshots = migrated_service.list_configuration_scan_snapshots(account_id)
+            self.assertEqual(len(snapshots), 1)
+            self.assertTrue(snapshots[0].metadata.get("migrated_from_latest_scan"))
+            migrated_service.delete_configuration_scan_snapshot(snapshots[0].snapshot_id)
+        finally:
+            migrated_service.close()
+
+        reopened_service = AppService(self.service.paths)
+        try:
+            self.assertEqual(reopened_service.list_configuration_scan_snapshots(account_id), [])
+        finally:
+            reopened_service.close()
 
 
 if __name__ == "__main__":

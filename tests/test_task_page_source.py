@@ -24,6 +24,14 @@ class FakeBackend:
         return ViewportGeometry(1000, 562)
 
 
+class FakeClickExecutor:
+    def __init__(self) -> None:
+        self.clicks: list[tuple[object, str, str]] = []
+
+    def click(self, point, *, action_id, label, expected_page):
+        self.clicks.append((point, action_id, label))
+
+
 class FakeObserver:
     def __init__(self, observations) -> None:
         self.observations = list(observations)
@@ -83,6 +91,7 @@ class ObservedTaskPageSourceTests(unittest.TestCase):
         probes=None,
         classifications,
         factory=None,
+        click_executor=None,
         unknown_page_timeout_seconds=0.0,
         unknown_page_poll_interval_seconds=0.0,
         sleep=None,
@@ -96,7 +105,7 @@ class ObservedTaskPageSourceTests(unittest.TestCase):
         source = ObservedTaskPageSource(
             backend,
             self.ui_pack,
-            SimpleNamespace(),
+            click_executor or SimpleNamespace(),
             screenshots_dir=self.root,
             viewport_guard=SimpleNamespace(),
             observer=observer,
@@ -149,6 +158,44 @@ class ObservedTaskPageSourceTests(unittest.TestCase):
         self.assertEqual(len(observer.calls), 2)
         self.assertIs(observer.calls[0]["captured"], captured)
         self.assertEqual(len(factory.calls), 1)
+
+    def test_post_evolution_progress_clicks_visible_next_button(self) -> None:
+        next_ocr = SimpleNamespace(
+            image_width=1000,
+            image_height=562,
+            lines=[
+                SimpleNamespace(
+                    text="次へ",
+                    words=[SimpleNamespace(x=420, y=500, width=80, height=20)],
+                )
+            ],
+        )
+        observation = SimpleNamespace(ocr_text="次へ", ocr=next_ocr)
+        clicker = FakeClickExecutor()
+        source, observer, _watcher, factory = self._source(
+            observations=[observation, SimpleNamespace(ocr_text="評価点 RANK", ocr=None)],
+            classifications=[
+                PageClassification("", 0.0, "unknown"),
+                PageClassification(PageKind.RESULT_REWARD, 0.95, "ocr"),
+            ],
+            click_executor=clicker,
+            unknown_page_timeout_seconds=5.0,
+            unknown_page_poll_interval_seconds=0.0,
+        )
+
+        page = source.wait_for_post_evolution_progress(
+            previous_page_kind=PageKind.EVOLUTION_RESULT_ANIMATION,
+            progress_point=(0.288, 0.912),
+        )
+
+        self.assertEqual(page.page_kind, PageKind.RESULT_REWARD)
+        self.assertEqual(len(observer.calls), 2)
+        self.assertEqual(len(factory.calls), 1)
+        self.assertEqual(len(clicker.clicks), 1)
+        point, action_id, _label = clicker.clicks[0]
+        self.assertEqual(action_id, "task.evolution.post_result_next")
+        self.assertAlmostEqual(point.x, 0.46)
+        self.assertAlmostEqual(point.y, 510 / 562)
 
     def test_false_hot_spring_anchor_without_ocr_evidence_is_ignored(self) -> None:
         captured = CapturedViewport(16, 9, 64, "BGRA", bytes(16 * 9 * 4))
@@ -408,6 +455,28 @@ class ObservedTaskPageSourceTests(unittest.TestCase):
                 stable_seconds=1.0,
                 timeout_seconds=3.0,
             )
+
+    def test_settlement_wait_accepts_consecutive_same_kind_pages(self) -> None:
+        observation = SimpleNamespace(ocr_text="")
+        source, observer, _watcher, factory = self._source(
+            observations=[observation, observation],
+            classifications=[
+                PageClassification(PageKind.RESULT_REWARD, 0.95, "ocr", substate="fans"),
+                PageClassification(PageKind.RESULT_REWARD, 0.95, "ocr", substate="fans"),
+            ],
+            unknown_page_timeout_seconds=5.0,
+            unknown_page_poll_interval_seconds=0.0,
+        )
+
+        page = source.wait_for_page_change(
+            PageKind.RESULT_REWARD,
+            "fans",
+            allow_same_page_kind=True,
+        )
+
+        self.assertEqual(page.page_kind, PageKind.RESULT_REWARD)
+        self.assertEqual(len(observer.calls), 2)
+        self.assertEqual(len(factory.calls), 1)
 
 
 if __name__ == "__main__":

@@ -239,6 +239,6 @@ class CatalogPresetProvider:
             scenario_id = str(scope.get("scenario_id") or "").strip()
             scenario_label = SCENARIO_LABELS.get(scenario_id, scenario_id or "未选择")
             for skill_id in self.event_references.scenario_skills(scenario_id):
-                add(skill_id, "scenario_event", f"剧本事件：{scenario_label}")
+                add(skill_id, "scenario_event", f"剧本提供：{scenario_label}")
 
         return availability

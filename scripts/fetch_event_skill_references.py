@@ -11,6 +11,10 @@ from typing import Any
 GAMETORA_BASE = "https://gametora.com"
 GAMETORA_MANIFEST = f"{GAMETORA_BASE}/data/manifests/umamusume.json"
 USER_AGENT = "UmaTrainingAssistantDataBot/0.1 (+https://github.com/z417342577-byte/uma-training-assistant)"
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_SCENARIO_EXCLUSIVE_SKILLS_PATH = (
+    ROOT / "resources" / "catalog" / "scenario-exclusive-skills.json"
+)
 
 # GameTora uses internal scenario ids; the app uses stable task scenario ids.
 SCENARIO_ID_MAP = {
@@ -47,6 +51,59 @@ def _data_url(manifest: dict[str, str], key: str) -> str:
 
 def _skill_internal_id(value: Any) -> str:
     return f"skill_{int(value)}"
+
+
+def load_scenario_exclusive_mapping(path: str | Path) -> dict[str, list[str]]:
+    """Load manually reviewed scenario-exclusive skills from the bundled mapping."""
+
+    file_path = Path(path)
+    data = json.loads(file_path.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict) or data.get("schema") != "uma.scenario_exclusive_skills.v1":
+        raise ValueError(f"剧本专属技能映射格式无效：{file_path}")
+    raw_scenarios = data.get("scenarios")
+    if not isinstance(raw_scenarios, dict):
+        raise ValueError("剧本专属技能映射缺少 scenarios 对象")
+    result: dict[str, list[str]] = {}
+    for raw_scenario_id, raw_entries in raw_scenarios.items():
+        scenario_id = str(raw_scenario_id or "").strip()
+        if not scenario_id or not isinstance(raw_entries, list):
+            raise ValueError(f"剧本专属技能映射无效：{raw_scenario_id}")
+        skills: list[str] = []
+        for index, entry in enumerate(raw_entries):
+            if isinstance(entry, dict):
+                skill_id = str(entry.get("skill_id") or "").strip()
+            else:
+                skill_id = str(entry or "").strip()
+            if not skill_id:
+                raise ValueError(f"{scenario_id} 的第 {index + 1} 条专属技能缺少 skill_id")
+            if skill_id in skills:
+                raise ValueError(f"{scenario_id} 的专属技能重复：{skill_id}")
+            skills.append(skill_id)
+        result[scenario_id] = skills
+    return result
+
+
+def _validate_scenario_exclusive_skills(
+    scenario_exclusive_skills: dict[str, list[str]],
+    skills: list[dict[str, Any]],
+) -> None:
+    row_by_id = {
+        int(row["id"]): row
+        for row in skills
+        if isinstance(row, dict) and row.get("id") is not None
+    }
+    valid_scenarios = set(SCENARIO_ID_MAP.values())
+    for scenario_id, skill_ids in scenario_exclusive_skills.items():
+        if scenario_id not in valid_scenarios:
+            raise ValueError(f"剧本专属技能映射包含未知剧本：{scenario_id}")
+        for internal_id in skill_ids:
+            text = str(internal_id or "").strip()
+            if not text.startswith("skill_") or not text[6:].isdigit():
+                raise ValueError(f"剧本专属技能 ID 无效：{text}")
+            numeric_id = int(text[6:])
+            row = row_by_id.get(numeric_id)
+            if row is None:
+                raise ValueError(f"剧本专属技能不存在于技能表：{text}")
 
 
 def _decode_scenario_skills(
@@ -157,12 +214,27 @@ def build_reference_package(
     character_card_events: list[Any],
     skills: list[dict[str, Any]],
     version: str,
+    scenario_exclusive_skills: dict[str, list[str]] | None = None,
 ) -> dict[str, Any]:
     known_skill_ids = {int(item["id"]) for item in skills if item.get("id") is not None}
-    scenarios = {
+    event_scenarios = {
         scenario_id: [] for scenario_id in SCENARIO_ID_MAP.values()
     }
-    scenarios.update(_decode_scenario_skills(scenario_events, reward_dictionary, known_skill_ids))
+    event_scenarios.update(
+        _decode_scenario_skills(scenario_events, reward_dictionary, known_skill_ids)
+    )
+    exclusive_scenarios = {
+        scenario_id: list(skill_ids)
+        for scenario_id, skill_ids in (scenario_exclusive_skills or {}).items()
+    }
+    _validate_scenario_exclusive_skills(exclusive_scenarios, skills)
+    scenarios = {
+        scenario_id: sorted(
+            set(event_scenarios.get(scenario_id, ()))
+            | set(exclusive_scenarios.get(scenario_id, ()))
+        )
+        for scenario_id in SCENARIO_ID_MAP.values()
+    }
     supports: dict[str, dict[str, list[str]]] = {}
     for card in support_cards:
         support_id = int(card["support_id"])
@@ -222,18 +294,25 @@ def build_reference_package(
     return {
         "schema": "uma.event_skill_references.v1",
         "version": version,
-        "source": "gametora.com",
+        "source": "gametora.com+umamusume.wikiru.jp",
         "notes": (
-            "离线补充支援卡练习提示/事件技能，以及各育成剧本事件可提供的技能。"
-            "由 scripts/fetch_event_skill_references.py 从 GameTora 公开 JSON 数据生成。"
+            "离线补充支援卡练习提示/事件技能，以及各育成剧本事件和剧本专属技能。"
+            "GameTora 数据由 scripts/fetch_event_skill_references.py 抓取，剧本专属技能"
+            "由 resources/catalog/scenario-exclusive-skills.json 人工核验并合并。"
         ),
         "scenario_id_map": {str(key): value for key, value in SCENARIO_ID_MAP.items()},
+        "scenario_event_skills": event_scenarios,
+        "scenario_exclusive_skills": exclusive_scenarios,
         "scenarios": scenarios,
         "support_cards": supports,
         "character_cards": characters,
         "counts": {
             "scenario": len([value for value in scenarios.values() if value]),
             "scenario_skill_link": sum(len(value) for value in scenarios.values()),
+            "scenario_event_skill_link": sum(len(value) for value in event_scenarios.values()),
+            "scenario_exclusive_skill_link": sum(
+                len(value) for value in exclusive_scenarios.values()
+            ),
             "support_card": len(supports),
             "support_skill_link": sum(
                 len(item["learnable_skills"]) for item in supports.values()
@@ -255,6 +334,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--output",
         default="resources/catalog/event-skill-references.json",
     )
+    parser.add_argument(
+        "--scenario-exclusive",
+        default=str(DEFAULT_SCENARIO_EXCLUSIVE_SKILLS_PATH),
+    )
     parser.add_argument("--version", default=datetime.now(timezone.utc).strftime("%Y.%m.%d.1"))
     return parser
 
@@ -269,6 +352,7 @@ def main(argv: list[str] | None = None) -> int:
     character_events = _urlopen_json(_data_url(manifest, "training_events/char"))
     character_card_events = _urlopen_json(_data_url(manifest, "training_events/char_card"))
     skills = _urlopen_json(_data_url(manifest, "skills"))
+    scenario_exclusive_skills = load_scenario_exclusive_mapping(args.scenario_exclusive)
     package = build_reference_package(
         scenario_events=scenario_events,
         reward_dictionary=reward_dictionary,
@@ -278,6 +362,7 @@ def main(argv: list[str] | None = None) -> int:
         character_card_events=character_card_events,
         skills=skills,
         version=args.version,
+        scenario_exclusive_skills=scenario_exclusive_skills,
     )
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)

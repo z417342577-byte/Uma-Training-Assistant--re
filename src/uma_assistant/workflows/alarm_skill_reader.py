@@ -24,7 +24,28 @@ from uma_assistant.workflows.page_contracts import (
     SkillSelectionPage,
 )
 from uma_assistant.workflows.task_module import normalize_task_text
+from uma_assistant.workflows.task_page_classifier import match_key
 from uma_assistant.workflows.task_screen_observer import TaskScreenObservation
+
+
+_OCR_CHARACTER_NORMALIZATION = str.maketrans(
+    {
+        "〇": "○",
+        "●": "○",
+        "◯": "○",
+        "カ": "力",
+    }
+)
+_OCR_PHRASE_NORMALIZATION = (("各ウマ娘", "冬ウマ娘"),)
+
+
+def _skill_name_key(value: object) -> str:
+    """Fold common OCR variants before exact or fuzzy skill matching."""
+
+    key = match_key(value).translate(_OCR_CHARACTER_NORMALIZATION)
+    for source, target in _OCR_PHRASE_NORMALIZATION:
+        key = key.replace(source, target)
+    return key
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +78,18 @@ class AlarmSkillListLayout:
     decide_green_ratio_threshold: float = 0.22
     name_x_max: float = 0.34
     row_band_ratio: float = 0.055
+    row_price_left: float = 0.335
+    row_price_center_y_offset: float = -0.026
+    row_price_width: float = 0.100
+    row_price_height: float = 0.075
+    row_price_ocr_scale: float = 3.0
+    max_row_price_fallbacks: int = 1
+    row_name_left: float = 0.18
+    row_name_center_y_offset: float = 0.0
+    row_name_width: float = 0.17
+    row_name_height: float = 0.046
+    row_name_ocr_scale: float = 3.0
+    max_row_name_fallbacks: int = 1
     green_ratio_threshold: float = 0.24
     off_green_ratio_max: float = 0.05
     neutral_ratio_threshold: float = 0.65
@@ -124,12 +157,21 @@ class AlarmSkillCompactReader:
         layout: AlarmSkillListLayout = DEFAULT_ALARM_SKILL_LAYOUT,
         skill_ids_by_name: Mapping[str, str] | None = None,
         fuzzy_name_threshold: float = 0.78,
+        fuzzy_name_margin: float = 0.05,
+        relaxed_fuzzy_name_threshold: float = 0.58,
+        relaxed_fuzzy_margin: float = 0.15,
         ocr_engine: Any | None = None,
         ocr_work_dir: str | Path | None = None,
         event_log: Any | None = None,
     ) -> None:
         self.layout = layout
         self.fuzzy_name_threshold = max(0.0, min(1.0, float(fuzzy_name_threshold)))
+        self.fuzzy_name_margin = max(0.0, min(1.0, float(fuzzy_name_margin)))
+        self.relaxed_fuzzy_name_threshold = max(
+            0.0,
+            min(1.0, float(relaxed_fuzzy_name_threshold)),
+        )
+        self.relaxed_fuzzy_margin = max(0.0, min(1.0, float(relaxed_fuzzy_margin)))
         self.ocr_engine = ocr_engine
         self.ocr_work_dir = Path(ocr_work_dir) if ocr_work_dir else None
         self.event_log = event_log
@@ -137,10 +179,15 @@ class AlarmSkillCompactReader:
         self._focused_attempted = False
         self._focused_points: int | None = None
         self._skill_ids_by_name = {
-            normalize_task_text(name): str(skill_id)
+            _skill_name_key(name): str(skill_id)
             for name, skill_id in (skill_ids_by_name or {}).items()
-            if normalize_task_text(name) and str(skill_id or "").strip()
+            if _skill_name_key(name) and str(skill_id or "").strip()
         }
+        self._row_price_fallbacks = 0
+        self._row_price_cache: dict[str, int] = {}
+        self._row_name_fallbacks = 0
+        self._focused_row_name_cache: dict[str, str] = {}
+        self._focused_row_name_failures: dict[str, int] = {}
 
     @staticmethod
     def _box_contains(box: tuple[float, float, float, float], x: float, y: float) -> bool:
@@ -175,8 +222,13 @@ class AlarmSkillCompactReader:
             )
         return positioned
 
-    def _resolve_skill_id(self, display_name: str) -> str:
-        key = normalize_task_text(display_name)
+    def _resolve_skill_id(
+        self,
+        display_name: str,
+        *,
+        allow_relaxed: bool = True,
+    ) -> str:
+        key = _skill_name_key(display_name)
         if not key:
             return ""
         exact = self._skill_ids_by_name.get(key)
@@ -184,14 +236,210 @@ class AlarmSkillCompactReader:
             return exact
         best_id = ""
         best_ratio = 0.0
+        second_ratio = 0.0
         for candidate_name, candidate_id in self._skill_ids_by_name.items():
-            ratio = difflib.SequenceMatcher(None, key, candidate_name).ratio()
+            ratio = difflib.SequenceMatcher(None, key, candidate_name, autojunk=False).ratio()
             if ratio > best_ratio:
+                if best_id and candidate_id != best_id:
+                    second_ratio = best_ratio
                 best_ratio = ratio
                 best_id = candidate_id
-        if best_id and best_ratio >= self.fuzzy_name_threshold:
+            elif candidate_id != best_id and ratio > second_ratio:
+                second_ratio = ratio
+        margin = best_ratio - second_ratio
+        if (
+            best_id
+            and best_ratio >= self.fuzzy_name_threshold
+            and margin >= self.fuzzy_name_margin
+        ):
+            return best_id
+        if (
+            allow_relaxed
+            and best_id
+            and len(key) >= 3
+            and best_ratio >= self.relaxed_fuzzy_name_threshold
+            and margin >= self.relaxed_fuzzy_margin
+        ):
             return best_id
         return key
+
+    @staticmethod
+    def _row_name_from_ocr(result: OcrResult) -> str:
+        parts: list[str] = []
+        for line in result.lines:
+            compact = re.sub(
+                r"\s+",
+                "",
+                unicodedata.normalize("NFKC", str(line.text or "")),
+            )
+            if not compact:
+                continue
+            if any(
+                marker in compact
+                for marker in ("デフォルト", "昇順", "説明省略", "ヒント", "獲得")
+            ):
+                continue
+            parts.append(compact)
+        return "".join(parts)
+
+    def _focused_row_name(
+        self,
+        observation: TaskScreenObservation,
+        row_center_y: float,
+        width: float,
+        height: float,
+    ) -> str:
+        if self.ocr_engine is None or self._row_name_fallbacks >= self.layout.max_row_name_fallbacks:
+            return ""
+        bgr = observation.bgr
+        if bgr is not None:
+            image_height, image_width = int(bgr.shape[0]), int(bgr.shape[1])
+        else:
+            image_width, image_height = int(width), int(height)
+        crop = self._pixel_box(
+            (
+                self.layout.row_name_left,
+                row_center_y + self.layout.row_name_center_y_offset - self.layout.row_name_height / 2,
+                self.layout.row_name_width,
+                self.layout.row_name_height,
+            ),
+            image_width,
+            image_height,
+        )
+        if crop is None:
+            return ""
+        temp_paths: list[Path] = []
+        self._row_name_fallbacks += 1
+        try:
+            source_path = (
+                Path(observation.image_path)
+                if observation.image_path and Path(observation.image_path).is_file()
+                else None
+            )
+            if source_path is None:
+                if bgr is None:
+                    return ""
+                source_path = self._write_working_image(bgr)
+                temp_paths.append(source_path)
+            result = self.ocr_engine.recognize(
+                source_path,
+                language="ja",
+                crop=crop,
+                scale=float(self.layout.row_name_ocr_scale),
+            )
+            candidate = self._row_name_from_ocr(result)
+            resolved = self._resolve_skill_id(candidate, allow_relaxed=False) if candidate else ""
+            if resolved == _skill_name_key(candidate):
+                resolved = ""
+            self._emit_focus_event(
+                "task.skill_reader.row_name_ocr_fallback",
+                "技能行整图 OCR 名称未匹配，已局部放大重试",
+                success=bool(resolved),
+                skill_id=resolved,
+                candidate_text=candidate,
+                crop=list(crop),
+                scale=round(float(self.layout.row_name_ocr_scale), 3),
+                row_center_y=round(float(row_center_y), 6),
+                focused_lines=[line.text for line in result.lines],
+            )
+            return resolved
+        except Exception as exc:
+            self._emit_focus_event(
+                "task.skill_reader.row_name_ocr_fallback_failed",
+                "技能行名称局部 OCR 回退失败",
+                error=str(exc) or type(exc).__name__,
+                row_center_y=round(float(row_center_y), 6),
+            )
+            return ""
+        finally:
+            for path in temp_paths:
+                path.unlink(missing_ok=True)
+
+    @staticmethod
+    def _row_price_from_ocr(result: OcrResult) -> int | None:
+        for line in result.lines:
+            compact = re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(line.text or "")))
+            if not compact:
+                continue
+            lowered = compact.casefold()
+            if any(
+                marker in lowered
+                for marker in ("ヒント", "lv", "獲得", "選択", "習得", "決定", "戻る")
+            ):
+                continue
+            match = re.search(r"(?<!\d)(\d{1,4})(?!\d)", compact)
+            if match:
+                return int(match.group(1))
+        return None
+
+    def _focused_row_price(
+        self,
+        observation: TaskScreenObservation,
+        row_center_y: float,
+        width: float,
+        height: float,
+    ) -> int | None:
+        if self.ocr_engine is None or self._row_price_fallbacks >= self.layout.max_row_price_fallbacks:
+            return None
+        bgr = observation.bgr
+        if bgr is not None:
+            image_height, image_width = int(bgr.shape[0]), int(bgr.shape[1])
+        else:
+            image_width, image_height = int(width), int(height)
+        crop = self._pixel_box(
+            (
+                self.layout.row_price_left,
+                row_center_y + self.layout.row_price_center_y_offset,
+                self.layout.row_price_width,
+                self.layout.row_price_height,
+            ),
+            image_width,
+            image_height,
+        )
+        if crop is None:
+            return None
+        temp_paths: list[Path] = []
+        self._row_price_fallbacks += 1
+        try:
+            source_path = (
+                Path(observation.image_path)
+                if observation.image_path and Path(observation.image_path).is_file()
+                else None
+            )
+            if source_path is None:
+                if bgr is None:
+                    return None
+                source_path = self._write_working_image(bgr)
+                temp_paths.append(source_path)
+            result = self.ocr_engine.recognize(
+                source_path,
+                language="ja",
+                crop=crop,
+                scale=float(self.layout.row_price_ocr_scale),
+            )
+            price = self._row_price_from_ocr(result)
+            self._emit_focus_event(
+                "task.skill_reader.row_price_ocr_fallback",
+                "技能行整图 OCR 未读出价格，已局部放大重试",
+                success=price is not None,
+                price=price,
+                crop=list(crop),
+                scale=round(float(self.layout.row_price_ocr_scale), 3),
+                row_center_y=round(float(row_center_y), 6),
+                focused_lines=[line.text for line in result.lines],
+            )
+            return price
+        except Exception as exc:
+            self._emit_focus_event(
+                "task.skill_reader.row_price_ocr_fallback_failed",
+                "技能行价格局部 OCR 回退失败",
+                error=str(exc) or type(exc).__name__,
+                row_center_y=round(float(row_center_y), 6),
+            )
+            return None
+        finally:
+            for path in temp_paths:
+                path.unlink(missing_ok=True)
 
     def _description_omission_state(
         self,
@@ -646,6 +894,7 @@ class AlarmSkillCompactReader:
         height: float,
         *,
         bgr: Any | None = None,
+        observation: TaskScreenObservation | None = None,
     ) -> tuple[SkillOfferRow, ...]:
         in_list = [
             line
@@ -702,7 +951,6 @@ class AlarmSkillCompactReader:
             owned = self._owned(cluster)
             selected = self._selected(cluster)
             price = self._price(cluster)
-            available = bool(not owned and price is not None)
             select_point = (
                 self.layout.select_button_x,
                 min(1.0, name_line.cy / height + self.layout.select_button_y_offset),
@@ -713,6 +961,49 @@ class AlarmSkillCompactReader:
                 <= self.layout.select_max_y
             ):
                 continue
+            select_enabled = bool(
+                not owned
+                and self._select_button_enabled(bgr, select_point)
+            )
+            if price is None and select_enabled and observation is not None:
+                cache_key = f"{skill_id or _skill_name_key(display_name)}:{hint_level}"
+                cached_price = self._row_price_cache.get(cache_key)
+                if cached_price is not None:
+                    price = cached_price
+                else:
+                    price = self._focused_row_price(
+                        observation,
+                        name_line.cy / height,
+                        width,
+                        height,
+                    )
+                    if price is not None:
+                        self._row_price_cache[cache_key] = int(price)
+            available = bool(not owned and price is not None)
+            raw_name_key = _skill_name_key(display_name)
+            if (
+                available
+                and select_enabled
+                and observation is not None
+                and (not skill_id or skill_id == raw_name_key)
+            ):
+                cached_name_id = self._focused_row_name_cache.get(raw_name_key)
+                if cached_name_id:
+                    skill_id = cached_name_id
+                elif self._focused_row_name_failures.get(raw_name_key, 0) < 2:
+                    focused_name_id = self._focused_row_name(
+                        observation,
+                        name_line.cy / height,
+                        width,
+                        height,
+                    )
+                    if focused_name_id:
+                        self._focused_row_name_cache[raw_name_key] = focused_name_id
+                        skill_id = focused_name_id
+                    else:
+                        self._focused_row_name_failures[raw_name_key] = (
+                            self._focused_row_name_failures.get(raw_name_key, 0) + 1
+                        )
             rows.append(
                 SkillOfferRow(
                     offer=SkillOffer(
@@ -723,16 +1014,14 @@ class AlarmSkillCompactReader:
                         available=available,
                         owned=owned,
                         selected=selected,
+                        select_enabled=select_enabled,
                     ),
                     click_point=(
                         name_line.cx / width,
                         name_line.cy / height,
                     ),
                     select_point=select_point,
-                    select_enabled=bool(
-                        not owned
-                        and self._select_button_enabled(bgr, select_point)
-                    ),
+                    select_enabled=select_enabled,
                 )
             )
         return tuple(rows)
@@ -763,7 +1052,15 @@ class AlarmSkillCompactReader:
                 skill_points=points,
                 offers=(),
             )
-        offer_rows = self._offer_rows(lines, width, height, bgr=observation.bgr)
+        self._row_price_fallbacks = 0
+        self._row_name_fallbacks = 0
+        offer_rows = self._offer_rows(
+            lines,
+            width,
+            height,
+            bgr=observation.bgr,
+            observation=observation,
+        )
         return AlarmSkillPageSnapshot(
             description_omission=omission,
             skill_points=points,

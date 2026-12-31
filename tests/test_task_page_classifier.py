@@ -168,6 +168,22 @@ class TaskPageClassifierTests(unittest.TestCase):
             "character",
         )
 
+    def test_reward_pages_get_distinct_substates_for_sequential_advance(self) -> None:
+        classifier = TaskPageClassifier()
+        cases = [
+            ("育成ランク評価点50,701RANK", PageKind.RESULT_REWARD, "rank_reveal"),
+            ("主な優勝評価点50701次へ", PageKind.RESULT_REWARD, "summary"),
+            ("親愛度ランク総獲得ファン数", PageKind.RESULT_REWARD, "fans"),
+            ("獲得アイテム次へ", PageKind.RESULT_REWARD, "items"),
+            ("獲得イベントPt報酬すべての報酬を獲得しました", PageKind.EVENT_REWARD, "event_points"),
+            ("イベント追加報酬x525次へ", PageKind.EVENT_REWARD, "reward_popup"),
+        ]
+        for text, expected_kind, expected_substate in cases:
+            with self.subTest(text=text):
+                result = classifier.classify(_observation(text))
+                self.assertEqual(result.page_kind, expected_kind)
+                self.assertEqual(result.substate, expected_substate)
+
     def test_unknown_page_is_not_guessed(self) -> None:
         result = TaskPageClassifier().classify(_observation("未知の画面"))
         self.assertFalse(result.known)

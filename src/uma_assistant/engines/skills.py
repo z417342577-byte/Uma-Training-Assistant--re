@@ -13,6 +13,7 @@ class SkillOffer:
     available: bool = True
     owned: bool = False
     selected: bool = False
+    select_enabled: bool | None = None
 
 
 @dataclass(slots=True)
@@ -161,11 +162,14 @@ def plan_ending_stage(
         if not offer.available:
             skipped[rule.skill_id] = "unavailable"
             continue
-        if offer.price <= remaining:
-            selected.append(offer)
-            remaining -= offer.price
-        else:
+        if offer.price > remaining:
             skipped[rule.skill_id] = "insufficient_points"
+            continue
+        if offer.select_enabled is False:
+            skipped[rule.skill_id] = "button_disabled"
+            continue
+        selected.append(offer)
+        remaining -= offer.price
 
     # Upgrades may only use points left after protecting still-unbought higher-tier skills.
     spendable_for_upgrade = max(0, remaining - min(protected, remaining))
@@ -179,18 +183,25 @@ def plan_ending_stage(
         if target.owned or target.selected:
             skipped[rule.skill_id] = "already_owned"
             continue
-        if source is None or (not source.owned and not source.selected):
+        visible_double_circle = str(target.name or "").strip().endswith("◎")
+        if source is None and not visible_double_circle:
+            skipped[rule.skill_id] = "upgrade_source_missing"
+            continue
+        if source is not None and not source.owned and not source.selected:
             skipped[rule.skill_id] = "upgrade_source_missing"
             continue
         if not target.available:
             skipped[rule.skill_id] = "unavailable"
             continue
-        if target.price <= spendable_for_upgrade:
-            selected.append(target)
-            remaining -= target.price
-            spendable_for_upgrade = max(0, remaining - min(protected, remaining))
-        else:
+        if target.price > spendable_for_upgrade:
             skipped[rule.skill_id] = "reserved_or_insufficient_points"
+            continue
+        if target.select_enabled is False:
+            skipped[rule.skill_id] = "button_disabled"
+            continue
+        selected.append(target)
+        remaining -= target.price
+        spendable_for_upgrade = max(0, remaining - min(protected, remaining))
 
     for offer in offers:
         if offer.skill_id not in handled:

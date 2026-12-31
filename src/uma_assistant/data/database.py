@@ -272,6 +272,20 @@ CREATE TABLE IF NOT EXISTS current_configuration_scans (
     FOREIGN KEY (account_id) REFERENCES accounts(account_id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS configuration_scan_snapshots (
+    snapshot_id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    scenario_id TEXT NOT NULL DEFAULT '',
+    payload TEXT NOT NULL,
+    scanned_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (account_id) REFERENCES accounts(account_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_configuration_scan_snapshots_account
+    ON configuration_scan_snapshots(account_id, scanned_at DESC);
+
 CREATE TABLE IF NOT EXISTS audit_events (
     event_id INTEGER PRIMARY KEY AUTOINCREMENT,
     timestamp TEXT NOT NULL,

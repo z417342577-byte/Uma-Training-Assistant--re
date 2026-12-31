@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from collections.abc import Sequence
 from typing import Mapping, cast
 
@@ -7,6 +8,7 @@ from uma_assistant.assets.ui_pack import UiPack
 from uma_assistant.data.factor_options import specified_factor_option
 from uma_assistant.devices.base import NormalizedPoint
 from uma_assistant.engines.factors import FactorCandidate
+from uma_assistant.recognition.image_analysis import color_ratio
 from uma_assistant.workflows.alarm_skill_reader import (
     AlarmSkillCompactReader,
     SkillAcquireReport,
@@ -88,6 +90,7 @@ class TaskPageAdapterBase:
         label: str,
         *,
         accepted_page_kinds: Sequence[str] | None = None,
+        allow_same_page_kind: bool = False,
     ) -> TaskPage:
         try:
             x, y = self.ui_pack.points[point_name]
@@ -99,6 +102,7 @@ class TaskPageAdapterBase:
             action_id=action_id,
             label=label,
             accepted_page_kinds=accepted_page_kinds,
+            allow_same_page_kind=allow_same_page_kind,
         )
 
     def _click_pack_or_default(
@@ -111,13 +115,23 @@ class TaskPageAdapterBase:
         x, y = self.ui_pack.point(point_name, default_point)
         return self._click_normalized(x, y, action_id=action_id, label=label)
 
-    def _page_after_action(self, *, accepted_page_kinds: Sequence[str] | None = None) -> TaskPage:
+    def _page_after_action(
+        self,
+        *,
+        accepted_page_kinds: Sequence[str] | None = None,
+        allow_same_page_kind: bool = False,
+    ) -> TaskPage:
         waiter = getattr(self.source, "wait_for_page_change", None)
         if callable(waiter):
+            kwargs = {}
+            if accepted_page_kinds:
+                kwargs["accepted_page_kinds"] = accepted_page_kinds
+            if allow_same_page_kind:
+                kwargs["allow_same_page_kind"] = True
             return waiter(
                 self.page_kind,
                 self.classification.substate,
-                accepted_page_kinds=accepted_page_kinds,
+                **kwargs,
             )
         return self.source.current_page()
 
@@ -144,6 +158,7 @@ class TaskPageAdapterBase:
         action_id: str,
         label: str,
         accepted_page_kinds: Sequence[str] | None = None,
+        allow_same_page_kind: bool = False,
     ) -> TaskPage:
         self._before_action()
         self.click_executor.click(
@@ -152,7 +167,10 @@ class TaskPageAdapterBase:
             label=label,
             expected_page=self.page_kind,
         )
-        return self._page_after_action(accepted_page_kinds=accepted_page_kinds)
+        return self._page_after_action(
+            accepted_page_kinds=accepted_page_kinds,
+            allow_same_page_kind=allow_same_page_kind,
+        )
 
     def _click_normalized_in_place(
         self,
@@ -834,18 +852,23 @@ class SkillSelectionPageAdapter(
         raise PageActionError("技能列表向上滚动达到上限，仍未到达顶部")
 
     @staticmethod
-    def _offer_quality(offer) -> tuple[int, int, int, int]:
+    def _offer_quality(offer) -> tuple[int, int, int, int, int]:
         return (
             int(bool(offer.available)),
+            int(offer.select_enabled is True),
             int(int(offer.price or 0) > 0),
             int(int(offer.hint_level or 0)),
             int(bool(offer.owned)),
         )
 
+    @staticmethod
+    def _offer_key(offer) -> str:
+        return str(offer.skill_id or match_key(offer.name) or "")
+
     def _merge_offers(self, merged: dict, snapshot) -> None:
         for row in snapshot.offer_rows:
             offer = row.offer
-            key = offer.skill_id or match_key(offer.name)
+            key = self._offer_key(offer)
             if not key:
                 continue
             existing = merged.get(key)
@@ -891,6 +914,87 @@ class SkillSelectionPageAdapter(
             pages=pages,
             offer_count=len(self._all_offers),
             reached_bottom=True,
+        )
+        return self._all_offers
+
+    def rescan_offers(self):
+        """Revisit the list in the opposite direction and merge new OCR results."""
+
+        if self.description_omission is not DescriptionOmissionState.ON:
+            return ()
+        if not self._can_drag():
+            return self.offers
+        base_offers = (
+            self._all_offers
+            if self._all_offers is not None
+            else self._scan_all_offers()
+        )
+        merged: dict = {}
+        for offer in base_offers:
+            key = self._offer_key(offer)
+            if not key:
+                continue
+            existing = merged.get(key)
+            if existing is None or self._offer_quality(offer) > self._offer_quality(existing):
+                merged[key] = offer
+
+        reached_top = False
+        pages = 0
+        for _page in range(self.max_scroll_pages):
+            pages += 1
+            snapshot = self._current_snapshot()
+            self._merge_offers(merged, snapshot)
+            self._drag_box(
+                "task.alarm_skill.list",
+                self.EDITABLE_LIST_BOX,
+                direction="up",
+            )
+            after = self._wait_for_stable_view()
+            self._merge_offers(merged, after)
+            if self._views_match(snapshot, after):
+                reached_top = True
+                break
+        if not reached_top:
+            raise PageActionError(
+                f"技能列表反向复查达到 {self.max_scroll_pages} 页上限，仍未到达顶部"
+            )
+        self._all_offers = tuple(merged.values())
+        self._scanned_at_bottom = False
+        self._event(
+            "task.skill_selection.rescan_completed",
+            "结局技能反向复查完成",
+            pages=pages,
+            offer_count=len(self._all_offers),
+            reached_top=True,
+            search_direction="up",
+        )
+        return self._all_offers
+
+    def refresh_offers(self, previous_offers=()):
+        """Re-read the current page and merge it over the last known offers."""
+
+        if self.description_omission is not DescriptionOmissionState.ON:
+            return ()
+        self._refresh_observation()
+        snapshot = self._current_snapshot()
+        self._offers_before_scan = snapshot.offers
+        merged = {}
+        for offer in previous_offers or ():
+            key = self._offer_key(offer)
+            if key:
+                merged[key] = offer
+        for row in snapshot.offer_rows:
+            key = self._offer_key(row.offer)
+            if key:
+                merged[key] = row.offer
+        self._all_offers = tuple(merged.values())
+        self._scanned_at_bottom = False
+        self._event(
+            "task.skill_selection.refreshed",
+            "已刷新当前技能页状态",
+            visible_offer_count=len(snapshot.offer_rows),
+            merged_offer_count=len(self._all_offers),
+            skill_points=snapshot.skill_points,
         )
         return self._all_offers
 
@@ -1622,11 +1726,23 @@ class EvolutionResultAnimationPageAdapter(
     EvolutionResultAnimationPage,
 ):
     def advance(self) -> TaskPage:
-        return self._click_pack(
-            "task.evolution.tap",
-            "task.evolution.tap",
-            "点击推进技能进化结果",
+        try:
+            x, y = self.ui_pack.points["task.evolution.tap"]
+        except KeyError as exc:
+            raise PageActionError("多轮任务素材包缺少点击点位：task.evolution.tap") from exc
+        self._click_normalized_without_refresh(
+            x,
+            y,
+            action_id="task.evolution.tap",
+            label="点击推进技能进化结果",
         )
+        waiter = getattr(self.source, "wait_for_post_evolution_progress", None)
+        if callable(waiter):
+            return waiter(
+                previous_page_kind=self.page_kind,
+                progress_point=(float(x), float(y)),
+            )
+        return self._page_after_action()
 
 
 class CompletionPopupPageAdapter(TaskPageAdapterBase, CompletionPopupPage):
@@ -1654,19 +1770,80 @@ class CompletionPopupPageAdapter(TaskPageAdapterBase, CompletionPopupPage):
 
 
 class SettlementAdvancePageAdapter(TaskPageAdapterBase, AdvanceableSettlementPage):
+    ACTION_POINT_NAME = "task.settlement.next"
+    ACTION_READY_BOX_HALF_WIDTH = 0.030
+    ACTION_READY_BOX_HALF_HEIGHT = 0.025
+    ACTION_READY_GREEN_RATIO = 0.25
+
     def action_kind(self) -> str:
         if self.page_kind in {PageKind.UMA_DETAIL, PageKind.TITLE_POPUP}:
             return "decide"
         return "next"
 
     def wait_until_action_ready(self) -> bool:
-        return "task.settlement.next" in self.ui_pack.points
+        if self.ACTION_POINT_NAME not in self.ui_pack.points:
+            return False
+        if self.page_kind == PageKind.UMA_DETAIL:
+            return True
+        timeout = max(
+            1.0,
+            float(getattr(self.source, "unknown_page_timeout_seconds", 30.0) or 30.0),
+        )
+        poll_interval = max(
+            0.2,
+            min(
+                1.0,
+                float(
+                    getattr(
+                        self.source,
+                        "unknown_page_poll_interval_seconds",
+                        0.5,
+                    )
+                    or 0.5
+                ),
+            ),
+        )
+        deadline = time.monotonic() + timeout
+        sleeper = getattr(self.source, "sleep", None)
+        while True:
+            bgr = self.observation.bgr
+            if bgr is None:
+                return True
+            x, y = self.ui_pack.point(self.ACTION_POINT_NAME, (0.288, 0.920))
+            box = (
+                max(0.0, x - self.ACTION_READY_BOX_HALF_WIDTH),
+                max(0.0, y - self.ACTION_READY_BOX_HALF_HEIGHT),
+                self.ACTION_READY_BOX_HALF_WIDTH * 2,
+                self.ACTION_READY_BOX_HALF_HEIGHT * 2,
+            )
+            try:
+                green_ratio = color_ratio(
+                    bgr,
+                    box,
+                    (30, 80, 140),
+                    (85, 255, 255),
+                )
+            except Exception:
+                green_ratio = 0.0
+            if green_ratio >= self.ACTION_READY_GREEN_RATIO:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            checkpoint = getattr(self.source, "_checkpoint", None)
+            if callable(checkpoint):
+                checkpoint("task_page_source:settlement_action_ready")
+            if callable(sleeper):
+                sleeper(poll_interval)
+            else:
+                time.sleep(poll_interval)
+            self._refresh_observation()
 
     def advance(self) -> TaskPage:
         return self._click_pack(
-            "task.settlement.next",
+            self.ACTION_POINT_NAME,
             "task.settlement.advance",
             "推进结算页面",
+            allow_same_page_kind=True,
         )
 
 

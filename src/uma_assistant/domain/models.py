@@ -228,6 +228,7 @@ class MultiRoundTask:
     alarm_skill_preset_id: str = ""
     ending_skill_preset_id: str = ""
     inheritance_factor_preset_id: str = ""
+    white_factor_snapshot_id: str = ""
     max_alarm_per_run: int = 5
     alarm_failure_policy: str = "pause"
     max_rounds: int = 1
@@ -264,6 +265,7 @@ class AssistantSettings:
     active_task_id: str = ""
     current_account_id: str = ""
     bundled_race_catalog_version: str = ""
+    configuration_snapshot_migration_done: bool = False
     llm_scan_enabled: bool = False
     llm_provider: str = "openai_compatible"
     llm_base_url: str = ""
@@ -403,3 +405,20 @@ class CurrentConfigurationScan:
     parents: list[dict[str, Any]] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
     scanned_at: datetime = field(default_factory=utc_now)
+
+
+@dataclass(slots=True)
+class ConfigurationScanSnapshot:
+    """Persistent history entry built from one current-configuration scan."""
+
+    snapshot_id: str
+    account_id: str
+    name: str
+    scenario_id: str = ""
+    support_cards: list[dict[str, Any]] = field(default_factory=list)
+    parents: list[dict[str, Any]] = field(default_factory=list)
+    effective_white_factor_ids: list[str] = field(default_factory=list)
+    metadata: dict[str, Any] = field(default_factory=dict)
+    scanned_at: datetime = field(default_factory=utc_now)
+    created_at: datetime = field(default_factory=utc_now)
+    updated_at: datetime = field(default_factory=utc_now)

@@ -41,26 +41,21 @@ def classify_uma_page(raw_text: str) -> str:
     if not text:
         return "unknown"
 
-    if re.search(r"(?<!\d)\d{9}(?!\d)", text) and "プロフィール" in text:
-        return "profile"
     if (
         "シナリオ選択" in text
         or ("シナリオ選" in text and "シナリオレコード" in text)
     ) and any(mark in text for mark in ("次へ", "次を", "シナリオ一覧", "シナリオー覧", "シナリオ-覧", "戻る")):
         return "scenario_select"
-    if (
-        "育成ウマ娘選" in text
-        and any(mark in text for mark in ("次へ", "次を", "戻る", "育成情報", "詳細"))
-    ) or (
-        "育成ウマ" in text
-        and any(mark in text for mark in ("次へ", "次を"))
-        and any(mark in text for mark in ("育成情報", "絞り込み", "詳細"))
-    ):
+    if "育成ウマ娘選" in text:
         return "training_character_select"
     if "継承ウマ娘選" in text or (
         "継承ウマ" in text and "1人目" in text and "2人目" in text
     ):
         return "inheritance_formation"
+    # Persistent side-menu labels and currency counters remain OCR-visible on many
+    # training pages. Classify explicit training flow pages before profile.
+    if re.search(r"(?<!\d)\d{9}(?!\d)", text) and "プロフィール" in text:
+        return "profile"
     if is_uma_detail_text(text):
         return "uma_detail"
     if is_support_detail_text(text) or "解放結晶交換" in text or "解放結贔交換" in text:

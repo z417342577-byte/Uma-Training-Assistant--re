@@ -32,6 +32,7 @@ class EventSkillReferences:
     version: str = ""
     source: str = ""
     scenarios: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    scenario_exclusive_skills: dict[str, tuple[str, ...]] = field(default_factory=dict)
     support_cards: dict[str, tuple[str, ...]] = field(default_factory=dict)
     character_owned_skills: dict[str, tuple[str, ...]] = field(default_factory=dict)
     character_event_skills: dict[str, tuple[str, ...]] = field(default_factory=dict)
@@ -59,6 +60,17 @@ class EventSkillReferences:
             scenarios[str(scenario_id)] = tuple(
                 dict.fromkeys(str(item) for item in values if str(item).strip())
             )
+        scenario_exclusive_skills: dict[str, tuple[str, ...]] = {}
+        for scenario_id, values in (data.get("scenario_exclusive_skills") or {}).items():
+            scenario_exclusive_skills[str(scenario_id)] = tuple(
+                dict.fromkeys(str(item) for item in values if str(item).strip())
+            )
+        for scenario_id, values in scenario_exclusive_skills.items():
+            combined = list(scenarios.get(scenario_id, ()))
+            for skill_id in values:
+                if skill_id not in combined:
+                    combined.append(skill_id)
+            scenarios[scenario_id] = tuple(combined)
         support_cards: dict[str, tuple[str, ...]] = {}
         for support_id, entry in (data.get("support_cards") or {}).items():
             values: Any = entry
@@ -95,6 +107,7 @@ class EventSkillReferences:
             version=str(data.get("version") or ""),
             source=str(data.get("source") or ""),
             scenarios=scenarios,
+            scenario_exclusive_skills=scenario_exclusive_skills,
             support_cards=support_cards,
             character_owned_skills=character_owned,
             character_event_skills=character_events,
@@ -103,6 +116,9 @@ class EventSkillReferences:
 
     def scenario_skills(self, scenario_id: str) -> tuple[str, ...]:
         return self.scenarios.get(str(scenario_id or "").strip(), ())
+
+    def scenario_exclusive_skills_for(self, scenario_id: str) -> tuple[str, ...]:
+        return self.scenario_exclusive_skills.get(str(scenario_id or "").strip(), ())
 
     def support_skills(self, support_internal_id: str) -> tuple[str, ...]:
         return self.support_cards.get(str(support_internal_id or "").strip(), ())

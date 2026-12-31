@@ -444,6 +444,8 @@ class RegainedFactorReader:
             if match:
                 number = match.group(1)
                 return f"regained_{number}", compact
+            if "元因子" in compact:
+                return "original", compact
         return "", ""
 
     def _factor_id(self, name: str, normalized_key: str) -> str:

@@ -1151,6 +1151,279 @@ class EndingSkillTests(unittest.TestCase):
             ],
         )
 
+    def test_rescans_once_when_remaining_points_can_buy_more_rules(self) -> None:
+        events: list[tuple[str, str, dict]] = []
+        actions: list[tuple] = []
+
+        class EventLog:
+            def write(self, kind: str, message: str, **details) -> None:
+                events.append((kind, message, details))
+
+        class SkillPage:
+            page_kind = PageKind.SKILL_SELECTION
+            skill_points = 500
+
+            def __init__(self) -> None:
+                self._offers = [SkillOffer("base", "base", 1, 100)]
+                self.rescans = 0
+
+            @property
+            def offers(self):
+                return tuple(self._offers)
+
+            def rescan_offers(self):
+                self.rescans += 1
+                actions.append(("rescan",))
+                self._offers.append(SkillOffer("late", "late", 1, 100))
+                return tuple(self._offers)
+
+            def acquire_with_report(self, skill_ids, *, start_from_current=False):
+                ids = tuple(skill_ids)
+                actions.append(("acquire_batch", ids, bool(start_from_current)))
+                return self, SkillAcquireReport(requested_ids=ids, selected_ids=ids)
+
+            def back_to_completion_confirm(self):
+                actions.append(("back",))
+                return SimplePage(PageKind.COMPLETION_CONFIRM)
+
+        skill_page = SkillPage()
+
+        class CompletionPage:
+            page_kind = PageKind.COMPLETION_CONFIRM
+
+            def open_ending_skills(self):
+                return skill_page
+
+        preset = EndingSkillPreset(
+            preset_id="p",
+            account_id="account",
+            name="结局技能",
+            enabled=True,
+            rules=[
+                SkillPresetRule("base", "base", priority=1, stage_level=1, kind="purchase"),
+                SkillPresetRule("late", "late", priority=1, stage_level=1, kind="purchase"),
+            ],
+        )
+
+        result = EndingSkillHandler(preset, event_log=EventLog()).run(CompletionPage())
+
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.details["learned_skill_ids"], ["base", "late"])
+        self.assertEqual(skill_page.rescans, 1)
+        self.assertEqual(
+            actions,
+            [
+                ("rescan",),
+                ("acquire_batch", ("base", "late"), True),
+                ("back",),
+            ],
+        )
+        rescans = [
+            item for item in events
+            if item[0] == "task.ending_skill" and "反向复查" in item[1]
+        ]
+        self.assertEqual(len(rescans), 1)
+        self.assertEqual(rescans[0][2]["added_skill_ids"], ["late"])
+
+    def test_purchase_refreshes_same_page_and_then_upgrades_double_circle(self) -> None:
+        actions: list[tuple] = []
+
+        class SkillPage:
+            page_kind = PageKind.SKILL_SELECTION
+
+            def __init__(self) -> None:
+                self.skill_points = 250
+                self.owned: set[str] = set()
+                self.refresh_count = 0
+
+            @property
+            def offers(self):
+                if "single" in self.owned:
+                    return (
+                        SkillOffer("single", "冬ウマ娘○", 5, 100, owned=True),
+                        SkillOffer(
+                            "double",
+                            "冬ウマ娘◎",
+                            5,
+                            100,
+                            select_enabled=self.skill_points >= 100,
+                        ),
+                    )
+                return (
+                    SkillOffer(
+                        "single",
+                        "冬ウマ娘○",
+                        5,
+                        100,
+                        select_enabled=True,
+                    ),
+                )
+
+            def refresh_offers(self, previous_offers=()):
+                self.refresh_count += 1
+                actions.append(("refresh", self.refresh_count))
+                return self.offers
+
+            def acquire_with_report(self, skill_ids, *, start_from_current=False):
+                ids = tuple(skill_ids)
+                actions.append(("acquire", ids))
+                prices = {"single": 100, "double": 100}
+                self.owned.update(ids)
+                self.skill_points -= sum(prices[item] for item in ids)
+                return self, SkillAcquireReport(
+                    requested_ids=ids,
+                    selected_ids=ids,
+                )
+
+            def back_to_completion_confirm(self):
+                return SimplePage(PageKind.COMPLETION_CONFIRM)
+
+        skill_page = SkillPage()
+
+        class CompletionPage:
+            page_kind = PageKind.COMPLETION_CONFIRM
+
+            def open_ending_skills(self):
+                return skill_page
+
+        preset = EndingSkillPreset(
+            preset_id="p",
+            account_id="account",
+            name="双圈",
+            enabled=True,
+            rules=[
+                SkillPresetRule(
+                    "single",
+                    "冬ウマ娘○",
+                    priority=1,
+                    stage_level=1,
+                    kind="purchase",
+                ),
+                SkillPresetRule(
+                    "double",
+                    "冬ウマ娘◎",
+                    priority=1,
+                    stage_level=1,
+                    kind="upgrade",
+                    upgrade_from_id="single",
+                ),
+            ],
+        )
+        result = EndingSkillHandler(preset).run(CompletionPage())
+
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.details["learned_skill_ids"], ["single"])
+        self.assertEqual(result.details["upgraded_skill_ids"], ["double"])
+        self.assertEqual(skill_page.skill_points, 50)
+        self.assertGreaterEqual(skill_page.refresh_count, 2)
+        self.assertEqual(
+            actions[:3],
+            [
+                ("acquire", ("single",)),
+                ("refresh", 1),
+                ("acquire", ("double",)),
+            ],
+        )
+
+    def test_purchase_refresh_does_not_retry_unaffordable_or_owned_double_circle(self) -> None:
+        for owned, points, expected_reason in (
+            (False, 150, "reserved_or_insufficient_points"),
+            (True, 250, "already_owned"),
+        ):
+            with self.subTest(owned=owned, points=points):
+                actions: list[tuple] = []
+
+                class SkillPage:
+                    page_kind = PageKind.SKILL_SELECTION
+
+                    def __init__(self) -> None:
+                        self.skill_points = points
+                        self.initial_double_owned = owned
+                        self.single_owned = False
+
+                    @property
+                    def offers(self):
+                        if self.single_owned:
+                            return (
+                                SkillOffer("single", "冬ウマ娘○", 5, 100, owned=True),
+                                SkillOffer(
+                                    "double",
+                                    "冬ウマ娘◎",
+                                    5,
+                                    100,
+                                    owned=self.initial_double_owned,
+                                    select_enabled=(
+                                        not self.initial_double_owned
+                                        and self.skill_points >= 100
+                                    ),
+                                ),
+                            )
+                        return (
+                            SkillOffer(
+                                "single",
+                                "冬ウマ娘○",
+                                5,
+                                100,
+                                select_enabled=True,
+                            ),
+                        )
+
+                    def refresh_offers(self, previous_offers=()):
+                        return self.offers
+
+                    def acquire_with_report(self, skill_ids, *, start_from_current=False):
+                        ids = tuple(skill_ids)
+                        actions.append(("acquire", ids))
+                        if "single" in ids:
+                            self.single_owned = True
+                            self.skill_points -= 100
+                        return self, SkillAcquireReport(
+                            requested_ids=ids,
+                            selected_ids=ids,
+                        )
+
+                    def back_to_completion_confirm(self):
+                        return SimplePage(PageKind.COMPLETION_CONFIRM)
+
+                skill_page = SkillPage()
+
+                class CompletionPage:
+                    page_kind = PageKind.COMPLETION_CONFIRM
+
+                    def open_ending_skills(self):
+                        return skill_page
+
+                preset = EndingSkillPreset(
+                    preset_id="p",
+                    account_id="account",
+                    name="双圈",
+                    enabled=True,
+                    rules=[
+                        SkillPresetRule(
+                            "single",
+                            "冬ウマ娘○",
+                            priority=1,
+                            stage_level=1,
+                            kind="purchase",
+                        ),
+                        SkillPresetRule(
+                            "double",
+                            "冬ウマ娘◎",
+                            priority=1,
+                            stage_level=1,
+                            kind="upgrade",
+                            upgrade_from_id="single",
+                        ),
+                    ],
+                )
+                result = EndingSkillHandler(preset).run(CompletionPage())
+
+                self.assertEqual(result.status, "completed")
+                self.assertEqual(result.details["learned_skill_ids"], ["single"])
+                self.assertEqual(result.details["upgraded_skill_ids"], [])
+                self.assertEqual(result.details["skipped_reasons"].get("double"), expected_reason)
+                self.assertEqual(actions, [("acquire", ("single",))])
+
     def test_skips_missing_optional_targets_without_pausing(self) -> None:
         actions: list[tuple] = []
 

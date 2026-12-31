@@ -174,6 +174,27 @@ class DynamicReaderTests(unittest.TestCase):
         self.assertEqual(snapshot.mode, "entry")
         self.assertEqual(snapshot.factors, ())
 
+    def test_regained_factor_reader_treats_original_group_as_selectable(self) -> None:
+        observation = _observation(
+            [
+                _line("元因子", 240, 70, 100, 16),
+                _line("0 スピード", 150, 105, 120, 14),
+                _line("Joy to the World", 150, 155, 170, 14),
+            ],
+            text="因子選択 元因子 獲得する因子を選択してください",
+        )
+
+        snapshot = RegainedFactorReader(
+            factor_ids_by_name={"スピード": "blue_speed", "Joy to the World": "skill_joy"}
+        ).read(observation)
+
+        self.assertEqual(snapshot.mode, "selection")
+        self.assertEqual(snapshot.candidate_id, "original")
+        self.assertEqual(
+            [item.factor_id for item in snapshot.factors],
+            ["blue_speed", "skill_joy"],
+        )
+
     def test_skill_reader_exposes_row_click_points_for_batch_selection(self) -> None:
         observation = _observation(
             [

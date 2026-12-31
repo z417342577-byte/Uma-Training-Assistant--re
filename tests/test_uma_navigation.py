@@ -81,6 +81,29 @@ class UmaPageClassifierTests(unittest.TestCase):
             "training_character_select",
         )
         self.assertEqual(
+            classify_uma_page(
+                "育成ウマ娘選析1ナリタトップロード おすすめ シナリオリンク "
+                "絞り込み:OFF オプション 育成プランシート トレーナーアビリティ "
+                "ウマ娘名鑑 アイテムリクエスト 強化編成 ストーリー ホーム レース ガチャ"
+            ),
+            "training_character_select",
+        )
+        self.assertEqual(
+            classify_uma_page(
+                "育成ウマ娘選析1ナリタトップロード おすすめ 絞り込み:OFF "
+                "114808263,470,050 プロフィール/トレーナー名刺 "
+                "トレーニングバス ウマ娘名鑑 ストーリー ホーム レース ガチャ"
+            ),
+            "training_character_select",
+        )
+        self.assertEqual(
+            classify_uma_page(
+                "シナリオ選択 シナリオレコード 114808263,470,050 "
+                "プロフィール/トレーナー名刺 シナリオ一覧 次へ 戻る"
+            ),
+            "scenario_select",
+        )
+        self.assertEqual(
             classify_uma_page("継承ウマ娘選択 1人目 2人目 因子一覧 次へ"),
             "inheritance_formation",
         )
@@ -124,6 +147,14 @@ class GamePageNavigatorTests(unittest.TestCase):
         self.assertEqual(
             GamePageNavigator.combine_page_evidence("character_list", "home_menu", 0.98),
             "character_list",
+        )
+        self.assertEqual(
+            GamePageNavigator.combine_page_evidence(
+                "training_character_select",
+                "home_menu",
+                0.9486,
+            ),
+            "training_character_select",
         )
 
     def _navigator(self, pages: list[str], clicks: FakeNavigationExecutor):

@@ -155,13 +155,29 @@ class TaskPageClassifier:
             )
 
         if "イベント" in key and "追加報酬" in key:
-            return self._result(PageKind.EVENT_REWARD, "イベント追加報酬")
+            return self._result(
+                PageKind.EVENT_REWARD,
+                "イベント追加報酬",
+                substate="reward_popup",
+            )
         if "イベント報" in key and "報酬" in key:
-            return self._result(PageKind.EVENT_REWARD, "イベント報酬")
+            return self._result(
+                PageKind.EVENT_REWARD,
+                "イベント報酬",
+                substate=(
+                    "event_points"
+                    if "獲得イベントpt" in key or "すべての報酬" in key
+                    else "reward_popup"
+                ),
+            )
         if "獲得イベントpt" in key or (
             "イベント" in key and "報酬" in key and "報酬一覧" in key
         ):
-            return self._result(PageKind.EVENT_REWARD, "獲得イベントpt")
+            return self._result(
+                PageKind.EVENT_REWARD,
+                "獲得イベントpt",
+                substate="event_points",
+            )
 
         if "ウマ娘詳細" in key:
             return self._result(PageKind.UMA_DETAIL, "ウマ娘詳細")
@@ -178,7 +194,25 @@ class TaskPageClassifier:
             or ("評価点" in key and "rank" in key)
             or ("評価点" in key and "主な優勝" in key)
         ):
-            return self._result(PageKind.RESULT_REWARD, "result_reward")
+            if "親愛度ランク" in key or "総獲得ファン数" in key:
+                substate = "fans"
+            elif "獲得アイテム" in key:
+                substate = "items"
+            elif (
+                "クラシック三冠" in key
+                or "シニア三冠" in key
+                or "主な優勝" in key
+            ):
+                substate = "summary"
+            elif "評価点" in key and "rank" in key:
+                substate = "rank_reveal"
+            else:
+                substate = ""
+            return self._result(
+                PageKind.RESULT_REWARD,
+                "result_reward",
+                substate=substate,
+            )
 
         if "育成を完了してよろしいですか" in key or "因子を指定して完了" in key:
             return self._result(

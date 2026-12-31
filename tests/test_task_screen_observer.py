@@ -4,6 +4,7 @@ import shutil
 import unittest
 import uuid
 from pathlib import Path
+from unittest import mock
 
 from uma_assistant.assets.ui_pack import UiPack, UiTemplate
 from uma_assistant.devices.base import CapturedViewport, ViewportGeometry
@@ -227,6 +228,33 @@ class AutoInterventionWatcherTests(unittest.TestCase):
         self.assertEqual(sleeps, [4.5])
         self.assertIn("task_observer:anchor_probe", control.checkpoints)
         self.assertIn("task_observer:anchor_wait", control.checkpoints)
+
+    def test_slow_anchor_captures_increase_next_probe_interval(self) -> None:
+        backend = FakeBackend()
+        matcher = FakeTemplateMatcher(_templates())
+        sleeps: list[float] = []
+        events = FakeEventLog()
+        watcher = AutoInterventionWatcher(
+            backend,
+            matcher,
+            event_log=events,
+            probe_interval_seconds=3.0,
+            max_probe_interval_seconds=15.0,
+            sleep=sleeps.append,
+        )
+
+        with mock.patch(
+            "uma_assistant.workflows.task_screen_observer.time.perf_counter",
+            side_effect=[0.0, 0.01, 1.0, 2.2, 3.0, 4.1],
+        ):
+            result = watcher.wait_for_intervention(max_probes=3)
+
+        self.assertIsNone(result)
+        self.assertEqual(sleeps, [3.0, 4.5])
+        backoff = [event for event in events.events if event[0] == "task.observer.anchor_probe_backoff"]
+        self.assertEqual(len(backoff), 1)
+        self.assertEqual(backoff[0][2]["slow_streak"], 1)
+        self.assertEqual(backoff[0][2]["next_interval_seconds"], 4.5)
 
     def test_miss_logs_best_anchor_score_below_threshold(self) -> None:
         backend = FakeBackend()

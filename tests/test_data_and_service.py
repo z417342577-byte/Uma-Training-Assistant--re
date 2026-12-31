@@ -446,14 +446,14 @@ class DataAndServiceTests(unittest.TestCase):
             name="结局学习顺序",
             enabled=True,
             rules=[
-                SkillPresetRule("skill_2001", "春ウマ娘", priority=1, stage_level=1, kind="purchase"),
+                SkillPresetRule("skill_200202", "冬ウマ娘○", priority=1, stage_level=1, kind="purchase"),
                 SkillPresetRule(
-                    "skill_2002",
-                    "春ウマ娘○",
+                    "skill_200201",
+                    "冬ウマ娘◎",
                     priority=1,
                     stage_level=2,
                     kind="upgrade",
-                    upgrade_from_id="skill_2001",
+                    upgrade_from_id="skill_200202",
                     reserve_first=True,
                 ),
             ],
@@ -488,7 +488,7 @@ class DataAndServiceTests(unittest.TestCase):
         loaded_factors = self.service.inheritance_factor_presets.get("factor_1")
         self.assertEqual([rule.skill_id for rule in loaded_alarm.rules], ["skill_1001", "skill_1002"])
         self.assertEqual(loaded_alarm.no_match_policy, "continue_retry")
-        self.assertEqual(loaded_ending.rules[1].upgrade_from_id, "skill_2001")
+        self.assertEqual(loaded_ending.rules[1].upgrade_from_id, "skill_200202")
         self.assertTrue(loaded_ending.rules[1].reserve_first)
         self.assertEqual((loaded_factors.targets[0].min_count, loaded_factors.targets[0].min_level), (2, 4))
         self.assertEqual(loaded_factors.star_requirements[0].factor_type, FactorType.PINK)
@@ -497,6 +497,13 @@ class DataAndServiceTests(unittest.TestCase):
         self.assertEqual(self.service.validate_alarm_skill_preset(loaded_alarm), [])
         self.assertEqual(self.service.validate_ending_skill_preset(loaded_ending), [])
         self.assertEqual(self.service.validate_inheritance_factor_preset(loaded_factors), [])
+
+        loaded_ending.rules[1].upgrade_from_id = "skill_200012"
+        self.assertIn(
+            "不匹配",
+            "；".join(self.service.validate_ending_skill_preset(loaded_ending)),
+        )
+        loaded_ending.rules[1].upgrade_from_id = "skill_200202"
 
         loaded_alarm.rules[1].priority = 1
         loaded_ending.rules[1].priority = 1

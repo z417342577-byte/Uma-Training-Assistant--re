@@ -83,6 +83,109 @@ class SkillEngineTests(unittest.TestCase):
         self.assertEqual(plan.remaining_points, 40)
         self.assertEqual(plan.reserved_points, 30)
 
+    def test_visible_double_circle_allows_upgrade_when_base_is_not_listed(self) -> None:
+        rules = [
+            SkillRule(
+                "winter_double",
+                priority=1,
+                stage_level=2,
+                kind="upgrade",
+                upgrade_from_id="winter_single",
+            )
+        ]
+
+        enough = plan_ending_stage(
+            [SkillOffer("winter_double", "各ウマ娘◎", 5, 66)],
+            rules,
+            89,
+            stage_level=2,
+        )
+        insufficient = plan_ending_stage(
+            [SkillOffer("winter_double", "各ウマ娘◎", 5, 66)],
+            rules,
+            2,
+            stage_level=2,
+        )
+        completed = plan_ending_stage(
+            [SkillOffer("winter_double", "各ウマ娘◎", 5, 66, owned=True)],
+            rules,
+            89,
+            stage_level=2,
+        )
+
+        self.assertEqual([item.skill_id for item in enough.selected], ["winter_double"])
+        self.assertEqual(enough.remaining_points, 23)
+        self.assertEqual(insufficient.selected, [])
+        self.assertEqual(
+            insufficient.skipped_reason["winter_double"],
+            "reserved_or_insufficient_points",
+        )
+        self.assertEqual(completed.selected, [])
+        self.assertEqual(completed.skipped_reason["winter_double"], "already_owned")
+
+    def test_ending_stage_separates_insufficient_points_from_disabled_button(self) -> None:
+        purchase_rules = [
+            SkillRule("purchase", priority=1, stage_level=1, kind="purchase")
+        ]
+        insufficient = plan_ending_stage(
+            [
+                SkillOffer(
+                    "purchase",
+                    "冬ウマ娘○",
+                    5,
+                    120,
+                    select_enabled=False,
+                )
+            ],
+            purchase_rules,
+            89,
+            stage_level=1,
+        )
+        disabled = plan_ending_stage(
+            [
+                SkillOffer(
+                    "purchase",
+                    "冬ウマ娘○",
+                    5,
+                    66,
+                    select_enabled=False,
+                )
+            ],
+            purchase_rules,
+            89,
+            stage_level=1,
+        )
+        upgrade_rules = [
+            SkillRule(
+                "winter_double",
+                priority=1,
+                stage_level=1,
+                kind="upgrade",
+                upgrade_from_id="winter_single",
+            )
+        ]
+        upgrade_disabled = plan_ending_stage(
+            [
+                SkillOffer(
+                    "winter_double",
+                    "冬ウマ娘◎",
+                    5,
+                    66,
+                    select_enabled=False,
+                )
+            ],
+            upgrade_rules,
+            89,
+            stage_level=1,
+        )
+
+        self.assertEqual(insufficient.skipped_reason["purchase"], "insufficient_points")
+        self.assertEqual(disabled.skipped_reason["purchase"], "button_disabled")
+        self.assertEqual(
+            upgrade_disabled.skipped_reason["winter_double"],
+            "button_disabled",
+        )
+
     def test_specified_factor_falls_back_when_primary_aptitude_is_below_a(self) -> None:
         fallback = select_specified_factor(
             "pink_turf",

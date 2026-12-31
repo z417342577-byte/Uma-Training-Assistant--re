@@ -481,6 +481,76 @@ class SkillPresetUiTests(unittest.TestCase):
             app.destroy()
             shutil.rmtree(root, ignore_errors=True)
 
+    def test_ending_editor_generates_and_matches_double_circle_upgrade_pair(self) -> None:
+        from uma_assistant.data.preset_catalog import PresetCatalogCandidate
+        from uma_assistant.ui import DesktopApp
+        from uma_assistant.ui.training_presets import (
+            EndingSkillPresetDialog,
+            SkillRuleEditDialog,
+        )
+
+        root = Path.cwd() / ".tmp_tests" / uuid.uuid4().hex
+        root.mkdir(parents=True)
+        service = AppService(AppPaths(root))
+        account_id = service.accounts.create("双圈配对账号")
+        service.set_current_account(account_id)
+        app = DesktopApp(service)
+        app.attributes("-alpha", 0.0)
+        try:
+            app.show_page("formations")
+            app.update()
+            dialog = EndingSkillPresetDialog(app, service, account_id)
+            try:
+                dialog.name_var.set("双圈方案")
+                dialog.enabled_var.set(True)
+                dialog.add_priority_var.set("第二级")
+                dialog._add_candidates(
+                    [
+                        PresetCatalogCandidate(
+                            "skill_200202",
+                            "冬ウマ娘○",
+                            "skill",
+                        )
+                    ]
+                )
+                dialog._generate_upgrade_rules()
+                by_id = {rule.skill_id: rule for rule in dialog._rules}
+                self.assertEqual(set(by_id), {"skill_200202", "skill_200201"})
+                upgrade = by_id["skill_200201"]
+                self.assertEqual(upgrade.kind, "upgrade")
+                self.assertEqual(upgrade.upgrade_from_id, "skill_200202")
+                self.assertEqual(upgrade.priority, 2)
+
+                editor = SkillRuleEditDialog(dialog, upgrade, ending=True)
+                try:
+                    editor.kind_var.set("从已有技能进阶")
+                    editor.upgrade_from_var.set("")
+                    editor._match_upgrade_source()
+                    self.assertEqual(editor.upgrade_from_var.get(), "skill_200202")
+                    editor._confirm()
+                finally:
+                    if editor.result is None:
+                        editor._cancel()
+                self.assertEqual(editor.result.upgrade_from_id, "skill_200202")
+                dialog._save()
+            finally:
+                dialog._close()
+
+            saved = service.ending_skill_presets.list(account_id)[0]
+            self.assertEqual(
+                {
+                    (rule.skill_id, rule.kind, rule.upgrade_from_id)
+                    for rule in saved.rules
+                },
+                {
+                    ("skill_200202", "purchase", ""),
+                    ("skill_200201", "upgrade", "skill_200202"),
+                },
+            )
+        finally:
+            app.destroy()
+            shutil.rmtree(root, ignore_errors=True)
+
     def test_inheritance_editor_uses_two_dropdowns_for_blue_and_pink_factors(self) -> None:
         from uma_assistant.data.factor_options import SPECIFIED_FACTOR_OPTIONS
         from uma_assistant.ui import DesktopApp
@@ -543,8 +613,110 @@ class SkillPresetUiTests(unittest.TestCase):
             app.destroy()
             shutil.rmtree(root, ignore_errors=True)
 
+    def test_configuration_scan_snapshot_dialog_curates_and_applies_white_factors(self) -> None:
+        from uma_assistant.domain.models import CurrentConfigurationScan
+        from uma_assistant.ui import DesktopApp
+        from uma_assistant.ui.training_presets import ConfigurationScanSnapshotDialog
+
+        root = Path.cwd() / ".tmp_tests" / uuid.uuid4().hex
+        root.mkdir(parents=True)
+        service = AppService(AppPaths(root))
+        account_id = service.accounts.create("白因子快照账号")
+        service.set_current_account(account_id)
+        factors = [
+            item
+            for item in service.catalog.list_models("white_factor")
+            if item.metadata.get("factor_type") == "common_skill"
+            and item.metadata.get("related_skill_internal_id")
+        ][:3]
+        scan = CurrentConfigurationScan(
+            account_id=account_id,
+            scenario_id="onsen",
+            parents=[
+                {
+                    "display_name": "亲本甲",
+                    "factors": [
+                        {
+                            "factor_id": factors[0].internal_id,
+                            "name": factors[0].canonical_name,
+                            "kind": "white",
+                            "stars": 3,
+                        },
+                        {
+                            "factor_id": factors[1].internal_id,
+                            "name": factors[1].canonical_name,
+                            "kind": "white",
+                            "stars": 2,
+                        },
+                    ],
+                }
+            ],
+        )
+        snapshot = service.save_configuration_scan_snapshot(scan)
+        task = service.create_task(
+            "快照绑定任务",
+            account_id=account_id,
+            character_id="100101",
+            scenario_id="onsen",
+        )
+        app = DesktopApp(service)
+        app.attributes("-alpha", 0.0)
+        try:
+            app.show_page("formations")
+            app.update()
+            page = app.pages["formations"]
+            dialog = ConfigurationScanSnapshotDialog(
+                page,
+                service,
+                account_id,
+                selected_id=snapshot.snapshot_id,
+            )
+            try:
+                self.assertEqual(dialog._loaded_id, snapshot.snapshot_id)
+                self.assertEqual(
+                    dialog._factor_ids,
+                    [factors[0].internal_id, factors[1].internal_id],
+                )
+                dialog.name_var.set("修正后的白因子快照")
+                dialog.factor_tree.selection_set("0")
+                dialog._remove_selected_factor()
+                dialog._factor_ids.append(factors[2].internal_id)
+                dialog._refresh_factor_tree()
+                dialog._apply_selected()
+                self.assertEqual(dialog.result, snapshot.snapshot_id)
+            finally:
+                if dialog.result is None:
+                    dialog._close()
+
+            updated = service.get_configuration_scan_snapshot(snapshot.snapshot_id)
+            assert updated is not None
+            self.assertEqual(updated.name, "修正后的白因子快照")
+            self.assertEqual(
+                updated.effective_white_factor_ids,
+                [factors[1].internal_id, factors[2].internal_id],
+            )
+            page._refresh_white_factor_snapshots(
+                account_id,
+                preferred_id=updated.snapshot_id,
+            )
+            page._update_skill_scope_status(account_id)
+            self.assertEqual(page._selected_white_factor_snapshot_id, updated.snapshot_id)
+            self.assertIn("修正后的白因子快照", page.skill_scope_status_label.cget("text"))
+            from unittest.mock import patch
+
+            with patch("uma_assistant.ui.app.messagebox.showinfo"):
+                page._save_advanced_preset()
+            stored_task = service.tasks.get(task.task_id)
+            self.assertEqual(stored_task.white_factor_snapshot_id, updated.snapshot_id)
+            page._selected_white_factor_snapshot_id = ""
+            page._load_advanced_preset(task=stored_task)
+            self.assertEqual(page._selected_white_factor_snapshot_id, updated.snapshot_id)
+        finally:
+            app.destroy()
+            shutil.rmtree(root, ignore_errors=True)
+
     def test_new_tab_merges_formation_editors_and_picker_filters_learnable_scope(self) -> None:
-        from uma_assistant.domain.models import CurrentConfigurationScan, HallOfFameEntry
+        from uma_assistant.domain.models import CurrentConfigurationScan
         from uma_assistant.ui import DesktopApp
         from uma_assistant.ui.training_presets import PresetCatalogPickerDialog
 
@@ -612,15 +784,8 @@ class SkillPresetUiTests(unittest.TestCase):
                 ],
             )
         )
-        service.account_library.upsert_hall_of_fame(
-            HallOfFameEntry(
-                account_id=account_id,
-                entry_id="scan_parent_1",
-                display_name="メジロラモーヌ",
-                variant="[Untouchable Eden]",
-                scenario="当前配置扫描",
-                metadata={"source": "current_configuration_scan", "scan_slot": 1},
-            )
+        snapshot = service.save_configuration_scan_snapshot(
+            service.latest_configuration_scan(account_id)
         )
         service.create_task(
             "马娘技能范围",
@@ -641,22 +806,21 @@ class SkillPresetUiTests(unittest.TestCase):
             page.notebook.select(page.tab_skill_presets)
             app.update()
             self.assertEqual(page.scan_configuration_button.cget("text"), "扫描当前配置")
-            self.assertEqual(len(page.inherit_parent_avatar_frames), 2)
             self.assertEqual(len(page.support_deck._frames), 6)
-            self.assertTrue(page.inherit_parent_avatar_images[0].cget("image"))
-            self.assertEqual(
-                page.inherit_parent_avatar_frames[0].winfo_height(),
-                page.inherit_parent_avatar_frames[1].winfo_height(),
-            )
-            self.assertEqual(page.inherit_parent_avatar_images[0].winfo_height(), 78)
+            self.assertFalse(hasattr(page, "tab_inheritance"))
+            self.assertFalse(hasattr(page, "inherit_parent_avatar_frames"))
+            self.assertIn("白因子快照", page.white_factor_snapshot_button.cget("text"))
+            self.assertEqual(page._selected_white_factor_snapshot_id, snapshot.snapshot_id)
             self.assertIn("剧本", page.skill_scope_status_label.cget("text"))
-            self.assertIn("白色因子 2 个", page.skill_scope_status_label.cget("text"))
+            self.assertIn("白因子 2 个", page.skill_scope_status_label.cget("text"))
+            self.assertIn(snapshot.name, page.skill_scope_status_label.cget("text"))
             self.assertIn("スペシャルウィーク", page.skill_scope_status_label.cget("text"))
 
             scope = service.configuration_learnable_scope(
                 account_id,
                 scenario_id="onsen",
                 character_id="100101",
+                white_factor_snapshot_id=snapshot.snapshot_id,
             )
             dialog = PresetCatalogPickerDialog(
                 app,
@@ -710,12 +874,6 @@ class SkillPresetUiTests(unittest.TestCase):
                 self.assertGreater(len(dialog._all_candidates), len(ids))
             finally:
                 dialog._cancel()
-
-            page._select_scanned_parent(0)
-            self.assertEqual(len(page.trees["hall_of_fame"].selection()), 1)
-            page._delete_hall()
-            self.assertEqual(service.account_library.list_hall_of_fame(account_id), [])
-            self.assertEqual(page.inherit_parent_name_labels[0].cget("text"), "亲本 1 未设置")
         finally:
             app.destroy()
             shutil.rmtree(root, ignore_errors=True)

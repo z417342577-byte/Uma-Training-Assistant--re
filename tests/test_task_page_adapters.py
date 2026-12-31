@@ -3,6 +3,8 @@ from __future__ import annotations
 import unittest
 from pathlib import Path
 
+import numpy as np
+
 from uma_assistant.assets.ui_pack import UiPack
 from uma_assistant.devices.base import CapturedViewport
 from uma_assistant.recognition.windows_ocr import OcrLine, OcrResult, OcrWord
@@ -16,6 +18,7 @@ from uma_assistant.workflows.task_page_adapters import (
     CompletionConfirmPageAdapter,
     SkillAcquireCompletePageAdapter,
     SkillAcquireConfirmPageAdapter,
+    SettlementAdvancePageAdapter,
     TaskPageFactory,
     TpRecoveryListPageAdapter,
     TrainingMainPageAdapter,
@@ -52,6 +55,9 @@ class FakeSource:
         self.actions = actions
         self.next_page = next_page
         self.current_calls = 0
+        self.sleep = lambda _seconds: None
+        self.unknown_page_timeout_seconds = 2.0
+        self.unknown_page_poll_interval_seconds = 0.2
 
     def current_page(self):
         self.actions.append("current_page")
@@ -545,6 +551,47 @@ class TaskPageAdapterTests(unittest.TestCase):
 
         self.assertIs(adapter.close(), next_page)
         self.assertEqual(clicker.clicks[0][2], "task.skill_acquire.close")
+
+    def test_settlement_action_waits_for_visible_green_next_button(self) -> None:
+        actions: list[str] = []
+        initial = _observation(text="獲得報酬")
+        initial.bgr = np.zeros((600, 1000, 3), dtype=np.uint8)
+        ready = _observation(text="獲得報酬 次へ")
+        ready.bgr = np.zeros((600, 1000, 3), dtype=np.uint8)
+        ready.bgr[537:567, 258:318] = (45, 200, 130)
+
+        class RefreshingObserver:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def before_action(self, *, observed_layout_key=None):
+                actions.append("before_action")
+
+            def observe(self):
+                self.calls += 1
+                return ready
+
+        next_page = SimplePage(PageKind.EVENT_REWARD)
+        observer = RefreshingObserver()
+        clicker = FakeClickExecutor(actions)
+        source = FakeSource(actions, next_page)
+        adapter = SettlementAdvancePageAdapter(
+            initial,
+            PageClassification(PageKind.RESULT_REWARD, 0.9, "ocr", substate="fans"),
+            source,
+            observer,
+            clicker,
+            _pack(),
+        )
+
+        self.assertTrue(adapter.wait_until_action_ready())
+        self.assertEqual(observer.calls, 1)
+        result = adapter.advance()
+
+        self.assertIs(result, next_page)
+        self.assertEqual(clicker.clicks[0][2], "task.settlement.advance")
+        self.assertAlmostEqual(clicker.clicks[0][0], 0.29)
+        self.assertAlmostEqual(clicker.clicks[0][1], 0.92)
 
     def test_factory_builds_known_static_and_dynamic_pages(self) -> None:
         observer = FakeObserver([])

@@ -220,6 +220,221 @@ class AlarmSkillCompactReaderTests(unittest.TestCase):
         self.assertEqual(snapshot.description_omission, DescriptionOmissionState.UNKNOWN)
         self.assertEqual(snapshot.offers, ())
 
+    def test_double_circle_and_single_circle_map_to_distinct_skills(self) -> None:
+        observation = _observation(
+            [
+                _line("現在のスキルPt", 270, 175, 110),
+                _line("792", 380, 180, 35),
+                _line("説明省略ON", 155, 430, 90),
+                _line("冬ウマ娘◎", 200, 225, 100),
+                _line("ヒントLv最大", 380, 218, 90),
+                _line("110", 390, 238, 35),
+                _line("冬ウマ娘○", 200, 275, 100),
+                _line("ヒントLv4", 380, 267, 75),
+                _line("78", 390, 287, 25),
+            ]
+        )
+        reader = AlarmSkillCompactReader(
+            skill_ids_by_name={
+                "冬ウマ娘◎": "skill_200201",
+                "冬ウマ娘○": "skill_200202",
+            }
+        )
+
+        snapshot = reader.read(observation)
+
+        by_name = {offer.name: offer.skill_id for offer in snapshot.offers}
+        self.assertEqual(by_name["冬ウマ娘◎"], "skill_200201")
+        self.assertEqual(by_name["冬ウマ娘○"], "skill_200202")
+
+    def test_double_circle_completion_requires_acquired_marker(self) -> None:
+        image = np.zeros((562, 1000, 3), dtype=np.uint8)
+        image[280:307, 403:428] = (45, 200, 130)
+        observation = _observation(
+            [
+                _line("現在のスキルPt", 270, 175, 110),
+                _line("89", 380, 180, 35),
+                _line("説明省略ON", 155, 430, 90),
+                _line("秋ウマ娘◎", 200, 275, 100),
+                _line("ヒントLv最大", 380, 267, 90),
+                _line("66", 390, 287, 25),
+                _line("冬ウマ娘◎", 200, 330, 100),
+                _line("ヒントLv最大", 380, 322, 90),
+                _line("獲得済", 380, 340, 55),
+            ],
+            bgr=image,
+        )
+        reader = AlarmSkillCompactReader(
+            skill_ids_by_name={
+                "秋ウマ娘◎": "skill_200191",
+                "冬ウマ娘◎": "skill_200201",
+            }
+        )
+
+        snapshot = reader.read(observation)
+
+        by_name = {row.offer.name: row for row in snapshot.offer_rows}
+        autumn = by_name["秋ウマ娘◎"]
+        winter = by_name["冬ウマ娘◎"]
+        self.assertFalse(autumn.offer.owned)
+        self.assertTrue(autumn.offer.available)
+        self.assertTrue(autumn.select_enabled)
+        self.assertEqual(autumn.offer.price, 66)
+        self.assertTrue(winter.offer.owned)
+        self.assertFalse(winter.offer.available)
+        self.assertFalse(winter.select_enabled)
+
+    def test_focused_name_ocr_recovers_winter_from_kaku_confusion(self) -> None:
+        image = np.zeros((562, 1000, 3), dtype=np.uint8)
+        image[335:362, 403:428] = (45, 200, 130)
+        observation = _observation(
+            [
+                _line("現在のスキルPt", 270, 175, 110),
+                _line("89", 380, 180, 35),
+                _line("説明省略ON", 155, 430, 90),
+                _line("各ウマ始◎", 200, 330, 110),
+                _line("ヒントLv最大", 380, 322, 90),
+                _line("66", 390, 342, 25),
+            ],
+            bgr=image,
+        )
+        engine = _FocusedOcrEngine(["各ウマ娘◎"])
+        reader = AlarmSkillCompactReader(
+            skill_ids_by_name={
+                "冬ウマ娘◎": "skill_200201",
+                "夏ウマ娘◎": "skill_200181",
+                "秋ウマ娘◎": "skill_200191",
+            },
+            ocr_engine=engine,
+            ocr_work_dir=self.work_dir,
+        )
+
+        snapshot = reader.read(observation)
+
+        self.assertEqual(snapshot.offers[0].skill_id, "skill_200201")
+        self.assertEqual(snapshot.offers[0].price, 66)
+
+    def test_relaxed_fuzzy_match_maps_clear_ocr_name_errors(self) -> None:
+        observation = _observation(
+            [
+                _line("現在のスキルPt", 270, 175, 110),
+                _line("792", 380, 180, 35),
+                _line("説明省略ON", 155, 430, 90),
+                _line("破方の評び声", 200, 275, 100),
+                _line("ヒントLv3", 380, 267, 75),
+                _line("140", 390, 287, 25),
+            ]
+        )
+        reader = AlarmSkillCompactReader(
+            skill_ids_by_name={
+                "彼方の呼び声": "skill_210402",
+                "破竹の筋肉": "skill_407051",
+                "破竹の勢い": "skill_202111",
+            }
+        )
+
+        snapshot = reader.read(observation)
+
+        self.assertEqual(snapshot.offers[0].skill_id, "skill_210402")
+        self.assertEqual(snapshot.offers[0].price, 140)
+
+    def test_relaxed_fuzzy_match_rejects_ambiguous_candidates(self) -> None:
+        observation = _observation(
+            [
+                _line("現在のスキルPt", 270, 175, 110),
+                _line("792", 380, 180, 35),
+                _line("説明省略ON", 155, 430, 90),
+                _line("ABCX", 200, 275, 60),
+                _line("ヒントLv3", 380, 267, 75),
+                _line("140", 390, 287, 25),
+            ]
+        )
+        reader = AlarmSkillCompactReader(
+            skill_ids_by_name={
+                "ABCD": "skill_a",
+                "ABCY": "skill_b",
+            }
+        )
+
+        snapshot = reader.read(observation)
+
+        self.assertEqual(snapshot.offers[0].skill_id, "abcx")
+
+    def test_skill_name_normalization_folds_katakana_ka_to_chikara(self) -> None:
+        observation = _observation(
+            [
+                _line("現在のスキルPt", 270, 175, 110),
+                _line("792", 380, 180, 35),
+                _line("説明省略ON", 155, 430, 90),
+                _line("レースの真髄・カ", 190, 275, 150),
+                _line("ヒントLv3", 380, 267, 75),
+                _line("180", 390, 287, 25),
+            ]
+        )
+        reader = AlarmSkillCompactReader(
+            skill_ids_by_name={
+                "レースの真髄・力": "skill_210111",
+                "レースの真髄・体": "skill_210101",
+                "レースの真髄・賢": "skill_210131",
+            }
+        )
+
+        snapshot = reader.read(observation)
+
+        self.assertEqual(snapshot.offers[0].skill_id, "skill_210111")
+
+    def test_relaxed_fuzzy_match_accepts_unique_distant_ocr_variant(self) -> None:
+        observation = _observation(
+            [
+                _line("現在のスキルPt", 270, 175, 110),
+                _line("792", 380, 180, 35),
+                _line("説明省略ON", 155, 430, 90),
+                _line("岡吽の評吸", 200, 275, 110),
+                _line("ヒントLv3", 380, 267, 75),
+                _line("108", 390, 287, 25),
+            ]
+        )
+        reader = AlarmSkillCompactReader(
+            skill_ids_by_name={
+                "阿吽の呼吸": "skill_204322",
+                "奥の手": "skill_204552",
+                "後の先": "skill_203371",
+            }
+        )
+
+        snapshot = reader.read(observation)
+
+        self.assertEqual(snapshot.offers[0].skill_id, "skill_204322")
+
+    def test_focused_name_ocr_resolves_ambiguous_truncated_name(self) -> None:
+        image = np.zeros((562, 1000, 3), dtype=np.uint8)
+        image[280:307, 403:428] = (45, 200, 130)
+        observation = _observation(
+            [
+                _line("現在のスキルPt", 270, 175, 110),
+                _line("792", 380, 180, 35),
+                _line("説明省略ON", 155, 430, 90),
+                _line("ためらい", 200, 275, 80),
+                _line("ヒントLv3", 380, 267, 75),
+                _line("78", 390, 287, 25),
+            ],
+            bgr=image,
+        )
+        engine = _FocusedOcrEngine(["先行ためらい"])
+        reader = AlarmSkillCompactReader(
+            skill_ids_by_name={
+                "先行ためらい": "skill_200881",
+                "差しためらい": "skill_200911",
+            },
+            ocr_engine=engine,
+            ocr_work_dir=self.work_dir,
+        )
+
+        snapshot = reader.read(observation)
+
+        self.assertEqual(snapshot.offers[0].skill_id, "skill_200881")
+        self.assertEqual(len(engine.calls), 1)
+
     def test_focused_ocr_recovers_skill_points_when_full_ocr_drops_digits(self) -> None:
         observation = _observation(
             [
@@ -360,6 +575,87 @@ class AlarmSkillCompactReaderTests(unittest.TestCase):
         self.assertAlmostEqual(active.select_point[1], 282 / 562 + 0.0195)
         self.assertTrue(active.select_enabled)
         self.assertFalse(by_name["品行方正"].select_enabled)
+
+    def test_row_price_fallback_resolves_ocr_name_variants(self) -> None:
+        image = np.zeros((562, 1000, 3), dtype=np.uint8)
+        image[280:307, 403:428] = (45, 200, 130)
+        observation = _observation(
+            [
+                _line("現在のスキルPt", 270, 175, 110),
+                _line("792", 380, 180, 35),
+                _line("説明省略ON", 155, 430, 90),
+                _line("東京レ-ス場〇", 200, 275, 120),
+                _line("ヒントLv1", 380, 267, 75),
+            ],
+            bgr=image,
+        )
+        engine = _FocusedOcrEngine(["81 朝"])
+        reader = AlarmSkillCompactReader(
+            skill_ids_by_name={"東京レース場○": "skill_200032"},
+            ocr_engine=engine,
+            ocr_work_dir=self.work_dir,
+        )
+
+        snapshot = reader.read(observation)
+
+        self.assertEqual(len(snapshot.offers), 1)
+        offer = snapshot.offers[0]
+        self.assertEqual(offer.skill_id, "skill_200032")
+        self.assertEqual(offer.name, "東京レ-ス場〇")
+        self.assertEqual(offer.hint_level, 1)
+        self.assertEqual(offer.price, 81)
+        self.assertTrue(offer.available)
+        self.assertEqual(len(engine.calls), 1)
+        self.assertAlmostEqual(float(engine.calls[0]["scale"]), 3.0)
+        self.assertEqual(list(self.work_dir.iterdir()), [])
+
+        second_observation = _observation(
+            [
+                _line("現在のスキルPt", 270, 175, 110),
+                _line("792", 380, 180, 35),
+                _line("説明省略ON", 155, 430, 90),
+                _line("東京レ-ス場〇", 200, 275, 120),
+                _line("ヒントLv1", 380, 267, 75),
+            ],
+            bgr=image,
+        )
+        second_snapshot = reader.read(second_observation)
+
+        self.assertEqual(second_snapshot.offers[0].price, 81)
+        self.assertEqual(len(engine.calls), 1)
+
+    def test_row_price_fallback_is_limited_to_one_ocr_call_per_frame(self) -> None:
+        image = np.zeros((562, 1000, 3), dtype=np.uint8)
+        image[280:307, 403:428] = (45, 200, 130)
+        image[335:362, 403:428] = (45, 200, 130)
+        observation = _observation(
+            [
+                _line("現在のスキルPt", 270, 175, 110),
+                _line("792", 380, 180, 35),
+                _line("説明省略ON", 155, 430, 90),
+                _line("東京レース場○", 200, 275, 120),
+                _line("ヒントLv1", 380, 267, 75),
+                _line("リヨンレース場○", 200, 330, 120),
+                _line("ヒントLv1", 380, 322, 75),
+            ],
+            bgr=image,
+        )
+        engine = _FocusedOcrEngine(["81"])
+        reader = AlarmSkillCompactReader(
+            skill_ids_by_name={
+                "東京レース場○": "skill_200032",
+                "リヨンレース場○": "skill_200042",
+            },
+            ocr_engine=engine,
+            ocr_work_dir=self.work_dir,
+        )
+
+        snapshot = reader.read(observation)
+
+        self.assertEqual(len(engine.calls), 1)
+        offers = {offer.skill_id: offer for offer in snapshot.offers}
+        self.assertEqual(offers["skill_200032"].price, 81)
+        self.assertFalse(offers["skill_200042"].available)
 
     def test_rows_overlapped_by_bottom_toolbar_are_not_exposed_as_selectable(self) -> None:
         image = np.zeros((562, 1000, 3), dtype=np.uint8)

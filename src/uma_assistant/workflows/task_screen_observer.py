@@ -164,6 +164,7 @@ class AutoInterventionWatcher:
         *,
         registry: StopPointRegistry | None = None,
         probe_interval_seconds: float = 3.0,
+        max_probe_interval_seconds: float = 15.0,
         viewport_guard: ViewportGuard | None = None,
         screenshots_dir: str | Path | None = None,
         aspect_ratio_tolerance: float = 0.05,
@@ -178,6 +179,10 @@ class AutoInterventionWatcher:
         self.registry = registry or StopPointRegistry.default()
         self.ui_pack: UiPack = template_matcher.ui_pack
         self.probe_interval_seconds = max(0.0, float(probe_interval_seconds))
+        self.max_probe_interval_seconds = max(
+            self.probe_interval_seconds,
+            float(max_probe_interval_seconds),
+        )
         self.control = control
         self.event_log = event_log
         self.sleep = sleep
@@ -319,6 +324,7 @@ class AutoInterventionWatcher:
         self._ensure_ready()
         probe_limit = max(1, int(max_probes)) if max_probes is not None else None
         probes = 0
+        slow_streak = 0
         while probe_limit is None or probes < probe_limit:
             result = self.probe_once()
             probes += 1
@@ -327,7 +333,28 @@ class AutoInterventionWatcher:
             if probe_limit is not None and probes >= probe_limit:
                 return None
             self._checkpoint("task_observer:anchor_wait")
-            self.sleep(self.probe_interval_seconds)
+            if result.duration_ms >= 1500:
+                slow_streak += 3
+            elif result.duration_ms >= 500:
+                slow_streak += 1
+            elif result.duration_ms < 250:
+                slow_streak = 0
+            next_interval = self.probe_interval_seconds
+            if slow_streak > 0 and self.probe_interval_seconds > 0:
+                multiplier = min(5.0, 1.5 ** slow_streak)
+                next_interval = min(
+                    self.max_probe_interval_seconds,
+                    self.probe_interval_seconds * multiplier,
+                )
+                self._event(
+                    "task.observer.anchor_probe_backoff",
+                    "Auto 锚点探测耗时偏高，已降低探测频率",
+                    probe_duration_ms=result.duration_ms,
+                    slow_streak=slow_streak,
+                    next_interval_seconds=round(next_interval, 3),
+                    max_probe_interval_seconds=self.max_probe_interval_seconds,
+                )
+            self.sleep(next_interval)
         return None
 
 
@@ -448,7 +475,11 @@ class TaskScreenObserver:
                 else:
                     filename = self.working_image_name
                 work_path = self.screenshots_dir / filename
-                save_bgra_png(work_path, captured)
+                save_bgra_png(
+                    work_path,
+                    captured,
+                    compress_level=6 if retain_image else 1,
+                )
                 image_bytes = work_path.stat().st_size
                 if retain_image:
                     image_path = str(work_path)

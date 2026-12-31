@@ -33,6 +33,7 @@ from uma_assistant.data.repositories import (
     AccountPresetRepository,
     AccountRepository,
     AccountLibraryRepository,
+    ConfigurationScanSnapshotRepository,
     ConfigurationScanRepository,
     DeviceProfileRepository,
     FormationRepository,
@@ -61,6 +62,7 @@ from uma_assistant.domain.layout import display_mode_label, normalize_display_mo
 from uma_assistant.domain.models import (
     AlarmSkillPreset,
     AssistantSettings,
+    ConfigurationScanSnapshot,
     CurrentConfigurationScan,
     DeviceDescriptor,
     DeviceProfile,
@@ -187,6 +189,7 @@ class AppService:
         self.races = RaceRepository(self.database)
         self.formations = FormationRepository(self.database)
         self.configuration_scans = ConfigurationScanRepository(self.database)
+        self.configuration_scan_snapshots = ConfigurationScanSnapshotRepository(self.database)
         self.trainer_ability_presets = TrainerAbilityPresetRepository(self.database)
         self.alarm_skill_presets = AccountPresetRepository(self.database, "alarm_skill_presets", AlarmSkillPreset)
         self.ending_skill_presets = AccountPresetRepository(self.database, "ending_skill_presets", EndingSkillPreset)
@@ -239,6 +242,205 @@ class AppService:
             self.cleanup_expired_artifacts()
         except Exception as exc:
             self.event_log.write("maintenance.retention_failed", "启动时自动清理过期日志或截图失败", error=str(exc))
+        try:
+            self._migrate_legacy_configuration_scan_snapshots()
+        except Exception as exc:
+            self.event_log.write(
+                "configuration_snapshot.migration_failed",
+                "旧当前配置扫描迁移为历史快照失败",
+                error=str(exc),
+            )
+
+    @staticmethod
+    def configuration_scan_white_factors(scan: CurrentConfigurationScan) -> list[dict[str, Any]]:
+        """Return unique white factors found in the parent and grandparent groups."""
+
+        factors_by_id: dict[str, dict[str, Any]] = {}
+        for parent_index, parent in enumerate(scan.parents, start=1):
+            if not isinstance(parent, dict):
+                continue
+            parent_name = str(
+                parent.get("display_name") or parent.get("avatar_hint") or f"亲本 {parent_index}"
+            ).strip()
+            groups: list[tuple[str, Any]] = [(parent_name, parent.get("factors") or [])]
+            for grandparent_index, grandparent in enumerate(
+                parent.get("grandparents") or [], start=1
+            ):
+                if not isinstance(grandparent, dict):
+                    continue
+                grandparent_name = str(
+                    grandparent.get("display_name")
+                    or grandparent.get("avatar_hint")
+                    or f"祖亲 {grandparent_index}"
+                ).strip()
+                groups.append((grandparent_name, grandparent.get("factors") or []))
+            for source_name, raw_factors in groups:
+                for raw_factor in raw_factors:
+                    if not isinstance(raw_factor, dict):
+                        continue
+                    factor_id = str(raw_factor.get("factor_id") or "").strip()
+                    kind = str(raw_factor.get("kind") or "white").strip().casefold()
+                    if not factor_id or kind not in {"", "white"}:
+                        continue
+                    name = str(raw_factor.get("name") or factor_id).strip()
+                    stars = max(0, int(raw_factor.get("stars") or 0))
+                    existing = factors_by_id.get(factor_id)
+                    if existing is None:
+                        existing = {
+                            "factor_id": factor_id,
+                            "name": name,
+                            "stars": stars,
+                            "sources": [],
+                        }
+                        factors_by_id[factor_id] = existing
+                    else:
+                        existing["stars"] = max(int(existing.get("stars") or 0), stars)
+                        if not str(existing.get("name") or "").strip():
+                            existing["name"] = name
+                    sources = existing.setdefault("sources", [])
+                    if source_name and source_name not in sources:
+                        sources.append(source_name)
+        return list(factors_by_id.values())
+
+    def _default_configuration_snapshot_name(self, scan: CurrentConfigurationScan, factor_count: int) -> str:
+        scanned_at = scan.scanned_at.astimezone().strftime("%Y-%m-%d %H:%M")
+        parent_names = [
+            str(parent.get("display_name") or parent.get("avatar_hint") or "").strip()
+            for parent in scan.parents[:2]
+            if isinstance(parent, dict)
+        ]
+        parent_names = [name for name in parent_names if name]
+        parent_text = " × ".join(parent_names)
+        suffix = f" · {parent_text}" if parent_text else ""
+        return f"{scanned_at}{suffix} · {factor_count} 白因子"
+
+    def save_configuration_scan_snapshot(
+        self,
+        scan: CurrentConfigurationScan,
+        *,
+        name: str = "",
+        metadata: dict[str, Any] | None = None,
+        emit_event: bool = True,
+    ) -> ConfigurationScanSnapshot:
+        if not scan.account_id or not self._account_exists(scan.account_id):
+            raise ValueError("扫描快照所属账号不存在")
+        factors = self.configuration_scan_white_factors(scan)
+        snapshot = ConfigurationScanSnapshot(
+            snapshot_id=f"scan_snapshot_{uuid.uuid4().hex[:16]}",
+            account_id=scan.account_id,
+            name=str(name or "").strip()
+            or self._default_configuration_snapshot_name(scan, len(factors)),
+            scenario_id=scan.scenario_id,
+            support_cards=[dict(item) for item in scan.support_cards],
+            parents=[dict(item) for item in scan.parents],
+            effective_white_factor_ids=[str(item["factor_id"]) for item in factors],
+            metadata={
+                **dict(scan.metadata or {}),
+                "white_factors": factors,
+                **dict(metadata or {}),
+            },
+            scanned_at=scan.scanned_at,
+        )
+        self.configuration_scan_snapshots.save(snapshot)
+        if emit_event:
+            self.event_log.write(
+                "configuration_snapshot.saved",
+                "当前配置扫描结果已保存为历史快照",
+                snapshot_id=snapshot.snapshot_id,
+                account_id=snapshot.account_id,
+                white_factors=len(snapshot.effective_white_factor_ids),
+            )
+        return snapshot
+
+    def list_configuration_scan_snapshots(
+        self,
+        account_id: str,
+    ) -> list[ConfigurationScanSnapshot]:
+        if not account_id or not self._account_exists(account_id):
+            return []
+        return self.configuration_scan_snapshots.list(account_id)
+
+    def get_configuration_scan_snapshot(
+        self,
+        snapshot_id: str,
+    ) -> ConfigurationScanSnapshot | None:
+        key = str(snapshot_id or "").strip()
+        return self.configuration_scan_snapshots.get(key) if key else None
+
+    def update_configuration_scan_snapshot(
+        self,
+        snapshot_id: str,
+        *,
+        name: str | None = None,
+        white_factor_ids: list[str] | None = None,
+    ) -> ConfigurationScanSnapshot:
+        snapshot = self.get_configuration_scan_snapshot(snapshot_id)
+        if snapshot is None:
+            raise KeyError(snapshot_id)
+        if name is not None:
+            normalized_name = str(name or "").strip()
+            if not normalized_name:
+                raise ValueError("快照名称不能为空")
+            snapshot.name = normalized_name
+        if white_factor_ids is not None:
+            valid_ids = {item.internal_id for item in self.catalog.list_models("white_factor")}
+            normalized_ids: list[str] = []
+            unknown_ids: list[str] = []
+            for raw_factor_id in white_factor_ids:
+                factor_id = str(raw_factor_id or "").strip()
+                if not factor_id or factor_id in normalized_ids:
+                    continue
+                if factor_id not in valid_ids:
+                    unknown_ids.append(factor_id)
+                    continue
+                normalized_ids.append(factor_id)
+            if unknown_ids:
+                raise ValueError(f"白因子不存在于本地资料库：{'、'.join(unknown_ids[:3])}")
+            snapshot.effective_white_factor_ids = normalized_ids
+        snapshot.metadata["manually_curated"] = True
+        self.configuration_scan_snapshots.save(snapshot)
+        self.event_log.write(
+            "configuration_snapshot.updated",
+            "已更新扫描快照白因子",
+            snapshot_id=snapshot.snapshot_id,
+            white_factors=len(snapshot.effective_white_factor_ids),
+        )
+        return snapshot
+
+    def delete_configuration_scan_snapshot(self, snapshot_id: str) -> None:
+        snapshot = self.get_configuration_scan_snapshot(snapshot_id)
+        if snapshot is None:
+            return
+        self.configuration_scan_snapshots.delete(snapshot.snapshot_id)
+        self.event_log.write(
+            "configuration_snapshot.deleted",
+            "已删除扫描快照",
+            snapshot_id=snapshot.snapshot_id,
+            account_id=snapshot.account_id,
+        )
+
+    def _migrate_legacy_configuration_scan_snapshots(self) -> None:
+        settings = self.settings()
+        if settings.configuration_snapshot_migration_done:
+            return
+        migrated = 0
+        for scan in self.configuration_scans.list_all():
+            if self.configuration_scan_snapshots.list(scan.account_id):
+                continue
+            self.save_configuration_scan_snapshot(
+                scan,
+                metadata={"migrated_from_latest_scan": True},
+                emit_event=False,
+            )
+            migrated += 1
+        settings.configuration_snapshot_migration_done = True
+        self.settings_repo.save(settings)
+        if migrated:
+            self.event_log.write(
+                "configuration_snapshot.migrated",
+                "已将旧版最近一次扫描迁移为历史快照",
+                accounts=migrated,
+            )
 
     def begin_scan_control(self, scan_type: str) -> ExecutionControl:
         with self._scan_control_lock:
@@ -1668,10 +1870,12 @@ class AppService:
         preset_id = str(task.trainer_ability_preset_id or "").strip()
         return self.trainer_ability_presets.get(preset_id) if preset_id else None
 
-    @staticmethod
-    def _validate_skill_preset_rules(rules, *, ending: bool) -> list[str]:
+    def _validate_skill_preset_rules(self, rules, *, ending: bool) -> list[str]:
         errors: list[str] = []
         seen: set[str] = set()
+        skill_models = {
+            item.internal_id: item for item in self.catalog.list_models("skill")
+        } if ending else {}
         for index, rule in enumerate(rules, start=1):
             skill_id = str(rule.skill_id or "").strip()
             if not skill_id:
@@ -1689,8 +1893,34 @@ class AppService:
                 errors.append(f"结局技能阶段必须在 1～4 之间：{skill_id}")
             if rule.kind not in {"purchase", "upgrade"}:
                 errors.append(f"结局技能规则类型无效：{skill_id}")
-            if rule.kind == "upgrade" and not str(rule.upgrade_from_id or "").strip():
-                errors.append(f"技能进阶规则缺少原技能 ID：{skill_id}")
+            if rule.kind == "upgrade":
+                source_id = str(rule.upgrade_from_id or "").strip()
+                if not source_id:
+                    errors.append(f"技能进阶规则缺少原技能 ID：{skill_id}")
+                    continue
+                target = skill_models.get(skill_id)
+                source = skill_models.get(source_id)
+                if target is None:
+                    errors.append(f"进阶目标技能不存在：{skill_id}")
+                    continue
+                if source is None:
+                    errors.append(f"进阶原技能不存在：{source_id}")
+                    continue
+                target_name = str(target.canonical_name or "").strip()
+                source_name = str(source.canonical_name or "").strip()
+                if not target_name.endswith("◎"):
+                    errors.append(f"进阶目标必须是双圈◎技能：{skill_id}")
+                    continue
+                if not source_name.endswith(("○", "〇")):
+                    errors.append(f"进阶原技能必须是单圈○技能：{source_id}")
+                    continue
+                if target_name[:-1].strip() != source_name[:-1].strip():
+                    errors.append(f"进阶原技能与目标技能不匹配：{source_id} → {skill_id}")
+                    continue
+                target_group = str(target.metadata.get("group_id") or "").strip()
+                source_group = str(source.metadata.get("group_id") or "").strip()
+                if target_group and source_group and target_group != source_group:
+                    errors.append(f"进阶原技能与目标技能不是同一组：{source_id} → {skill_id}")
         return errors
 
     def validate_alarm_skill_preset(self, preset: AlarmSkillPreset) -> list[str]:
@@ -1715,6 +1945,38 @@ class AppService:
         if preset.enabled and not preset.rules:
             errors.append("已启用结局技能方案但未添加任何技能")
         return errors
+
+    def paired_circle_skill_id(self, skill_id: str) -> str:
+        """Return the ○/◎ counterpart from the same skill group when available."""
+
+        key = str(skill_id or "").strip()
+        if not key:
+            return ""
+        models = self.catalog.list_models("skill")
+        by_id = {item.internal_id: item for item in models}
+        item = by_id.get(key)
+        if item is None:
+            return ""
+        name = str(item.canonical_name or "").strip()
+        if name.endswith("◎"):
+            wanted_suffix = ("○", "〇")
+        elif name.endswith(("○", "〇")):
+            wanted_suffix = ("◎",)
+        else:
+            return ""
+        stem = name[:-1].strip()
+        group_id = str(item.metadata.get("group_id") or "").strip()
+        for candidate in models:
+            candidate_name = str(candidate.canonical_name or "").strip()
+            if not candidate_name.endswith(wanted_suffix):
+                continue
+            if candidate_name[:-1].strip() != stem:
+                continue
+            candidate_group = str(candidate.metadata.get("group_id") or "").strip()
+            if group_id and candidate_group and candidate_group != group_id:
+                continue
+            return candidate.internal_id
+        return ""
 
     def validate_inheritance_factor_preset(self, preset: InheritanceFactorPreset) -> list[str]:
         errors: list[str] = []
@@ -2993,16 +3255,23 @@ class AppService:
         scenario_id: str = "",
         character_id: str = "",
         support_preset_id: str = "",
+        white_factor_snapshot_id: str = "",
     ) -> dict[str, Any] | None:
         scan = self.latest_configuration_scan(account_id)
         selected_character = str(character_id or "").strip()
         selected_scenario = str(scenario_id or "").strip()
         selected_support_preset = str(support_preset_id or "").strip()
+        requested_snapshot_id = str(white_factor_snapshot_id or "").strip()
+        selected_snapshot = self.get_configuration_scan_snapshot(requested_snapshot_id)
+        if selected_snapshot is not None and selected_snapshot.account_id != account_id:
+            selected_snapshot = None
         if (
             scan is None
+            and selected_snapshot is None
             and not selected_character
             and not selected_scenario
             and not selected_support_preset
+            and not requested_snapshot_id
         ):
             return None
         support_ids: list[str] = []
@@ -3034,7 +3303,11 @@ class AppService:
                 if support_id and support_id not in support_ids:
                     support_ids.append(support_id)
         white_factor_ids: list[str] = []
-        if scan is not None:
+        white_factor_source = ""
+        if selected_snapshot is not None:
+            white_factor_ids = list(selected_snapshot.effective_white_factor_ids)
+            white_factor_source = "saved_snapshot"
+        elif scan is not None:
             for parent in scan.parents:
                 factor_groups = [parent.get("factors") or []]
                 for grandparent in parent.get("grandparents") or []:
@@ -3047,6 +3320,11 @@ class AppService:
                         factor_id = str(factor.get("factor_id") or "").strip()
                         if factor_id and factor_id not in white_factor_ids:
                             white_factor_ids.append(factor_id)
+            white_factor_source = (
+                "missing_snapshot" if requested_snapshot_id else "current_configuration"
+            )
+        elif requested_snapshot_id:
+            white_factor_source = "missing_snapshot"
         character_item = self.resolve_task_character_catalog(account_id, selected_character)
         character_card_id = (
             str(character_item.get("card_id") or "").strip()
@@ -3066,8 +3344,18 @@ class AppService:
             "support_preset_id": resolved_support_preset_id,
             "support_source": support_source,
             "white_factor_ids": white_factor_ids,
-            "scenario_id": selected_scenario or str(scan.scenario_id if scan is not None else "").strip(),
-            "scanned": scan is not None,
+            "white_factor_source": white_factor_source,
+            "white_factor_snapshot_id": (
+                selected_snapshot.snapshot_id if selected_snapshot is not None else ""
+            ),
+            "white_factor_snapshot_name": (
+                selected_snapshot.name if selected_snapshot is not None else ""
+            ),
+            "white_factor_snapshot_requested_id": requested_snapshot_id,
+            "scenario_id": selected_scenario
+            or str(scan.scenario_id if scan is not None else "").strip()
+            or str(selected_snapshot.scenario_id if selected_snapshot is not None else "").strip(),
+            "scanned": scan is not None or selected_snapshot is not None,
         }
 
     def _white_common_factor_lookup(self) -> dict[str, Any]:
@@ -3448,7 +3736,6 @@ class AppService:
                 support_records=raw_support_records,
                 parent_records=list(inheritance_result.records),
             )
-            self._persist_current_configuration_parents(account_id, parent_records)
             warnings = list(inheritance_result.warnings)
             if support_formation.get("warning"):
                 warnings.append(support_formation["warning"])
@@ -3471,6 +3758,7 @@ class AppService:
                 },
             )
             self.configuration_scans.save(scan)
+            self.save_configuration_scan_snapshot(scan)
             self.event_log.write(
                 "current_configuration.scan_completed",
                 "当前编成扫描完成",

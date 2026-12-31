@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 
 SKILL_KIND_LABELS = {
     "学习新技能": "purchase",
-    "从白色技能进阶": "upgrade",
+    "从已有技能进阶": "upgrade",
 }
 SKILL_KIND_NAMES = {value: label for label, value in SKILL_KIND_LABELS.items()}
 SKILL_PRIORITY_LABELS = (
@@ -475,12 +475,15 @@ class PresetCatalogPickerDialog(tk.Toplevel):
         if scope is None:
             ttk.Label(
                 bar,
-                text="尚未扫描当前配置：当前显示全部技能。扫描后可参考育成马娘、支援卡、继承白色因子与剧本事件筛选。",
+                text="尚未扫描当前配置：当前显示全部技能。扫描后可参考育成马娘、支援卡、继承白色因子与剧本提供技能筛选。",
                 style="CardMuted.TLabel",
             ).pack(side="left", padx=10, pady=8)
             return
         support_count = len(scope.get("support_card_ids") or [])
         factor_count = len(scope.get("white_factor_ids") or [])
+        factor_note = ""
+        if scope.get("white_factor_source") == "saved_snapshot":
+            factor_note = "（历史快照）"
         character_label = str(scope.get("character_name") or "未选择").strip()
         scenario_id = str(scope.get("scenario_id") or self.scenario_id or "").strip()
         scenario_label = SCENARIO_LABELS.get(scenario_id, scenario_id or "未选择")
@@ -490,7 +493,7 @@ class PresetCatalogPickerDialog(tk.Toplevel):
             summary,
             text=(
                 f"当前配置参考：马娘 {character_label} · 支援卡 {support_count} 张 · "
-                f"白色通用因子 {factor_count} 个 · 剧本事件 {scenario_label}"
+                f"白色通用因子 {factor_count} 个{factor_note} · 剧本提供 {scenario_label}"
             ),
             style="Card.TLabel",
         ).pack(side="left")
@@ -508,7 +511,7 @@ class PresetCatalogPickerDialog(tk.Toplevel):
             ("育成马娘事件", self.character_event_source_var),
             (f"支援卡携带（{support_count}）", self.support_source_var),
             (f"继承白色因子（{factor_count}）", self.white_factor_source_var),
-            (f"剧本事件（{scenario_label}）", self.scenario_source_var),
+            (f"剧本提供（{scenario_label}）", self.scenario_source_var),
         ):
             ttk.Checkbutton(
                 sources,
@@ -893,6 +896,9 @@ class PresetCatalogPickerDialog(tk.Toplevel):
 class SkillRuleEditDialog(tk.Toplevel):
     def __init__(self, parent: tk.Misc, rule: SkillPresetRule, *, ending: bool) -> None:
         super().__init__(parent)
+        self.service = getattr(parent, "service", None)
+        self.scenario_id = str(getattr(parent, "scenario_id", "") or "")
+        self.learnable_scope = getattr(parent, "learnable_scope", None)
         self.rule = copy.deepcopy(rule)
         self.result: SkillPresetRule | None = None
         self.ending = bool(ending)
@@ -934,13 +940,38 @@ class SkillRuleEditDialog(tk.Toplevel):
         if ending:
             self.kind_var = tk.StringVar(value=SKILL_KIND_NAMES.get(rule.kind, "学习新技能"))
             ttk.Label(body, text="处理方式", style="Card.TLabel").grid(row=row, column=0, sticky="w", padx=14, pady=6)
-            ttk.Combobox(body, textvariable=self.kind_var, values=list(SKILL_KIND_LABELS), state="readonly", width=16).grid(
+            self.kind_combo = ttk.Combobox(
+                body,
+                textvariable=self.kind_var,
+                values=list(SKILL_KIND_LABELS),
+                state="readonly",
+                width=16,
+            )
+            self.kind_combo.grid(
                 row=row, column=1, sticky="w", pady=6
             )
+            self.kind_combo.bind("<<ComboboxSelected>>", self._on_kind_selected)
             row += 1
             self.upgrade_from_var = tk.StringVar(value=rule.upgrade_from_id)
-            ttk.Label(body, text="进阶前技能 ID", style="Card.TLabel").grid(row=row, column=0, sticky="w", padx=14, pady=6)
-            ttk.Entry(body, textvariable=self.upgrade_from_var, width=30).grid(row=row, column=1, sticky="ew", pady=6, padx=(0, 14))
+            ttk.Label(body, text="进阶前技能 ID（原技能）", style="Card.TLabel").grid(row=row, column=0, sticky="w", padx=14, pady=6)
+            upgrade_row = tk.Frame(body, bg=COLORS["surface"])
+            upgrade_row.grid(row=row, column=1, sticky="ew", pady=6, padx=(0, 14))
+            upgrade_row.grid_columnconfigure(0, weight=1)
+            ttk.Entry(upgrade_row, textvariable=self.upgrade_from_var, width=28).grid(
+                row=0, column=0, sticky="ew"
+            )
+            ttk.Button(
+                upgrade_row,
+                text="匹配单圈",
+                style="Compact.TButton",
+                command=self._match_upgrade_source,
+            ).grid(row=0, column=1, padx=(4, 0))
+            ttk.Button(
+                upgrade_row,
+                text="选择原技能",
+                style="Compact.TButton",
+                command=self._choose_upgrade_source,
+            ).grid(row=0, column=2, padx=(4, 0))
             row += 1
             self.reserve_var = tk.BooleanVar(value=bool(rule.reserve_first))
             ttk.Checkbutton(body, text="优先为后续技能预留技能点", variable=self.reserve_var).grid(
@@ -949,6 +980,7 @@ class SkillRuleEditDialog(tk.Toplevel):
             row += 1
         else:
             self.kind_var = None
+            self.kind_combo = None
             self.upgrade_from_var = None
             self.reserve_var = None
         self.enabled_var = tk.BooleanVar(value=bool(rule.enabled))
@@ -959,8 +991,48 @@ class SkillRuleEditDialog(tk.Toplevel):
         actions.pack(fill="x", padx=16, pady=(0, 14))
         ttk.Button(actions, text="确定", style="Accent.TButton", command=self._confirm).pack(side="right")
         ttk.Button(actions, text="取消", command=self._cancel).pack(side="right", padx=8)
-        _center_dialog(self, parent, 520, 330 if ending else 230)
+        _center_dialog(self, parent, 680, 340 if ending else 230)
         self.grab_set()
+
+    def _on_kind_selected(self, _event=None) -> None:
+        if self.ending and self.kind_var is not None and self.kind_var.get() == "从已有技能进阶":
+            if not str(self.upgrade_from_var.get() or "").strip():
+                self._match_upgrade_source()
+
+    def _match_upgrade_source(self) -> None:
+        if self.service is None:
+            messagebox.showinfo("无法匹配", "当前编辑上下文无法访问技能目录。", parent=self)
+            return
+        paired = self.service.paired_circle_skill_id(self.rule.skill_id)
+        if not paired:
+            messagebox.showinfo(
+                "没有对应单圈",
+                "当前目标技能不是可配对的双圈◎技能，请确认目标技能或手工选择原技能。",
+                parent=self,
+            )
+            return
+        self.upgrade_from_var.set(paired)
+
+    def _choose_upgrade_source(self) -> None:
+        if self.service is None:
+            messagebox.showinfo("无法选择", "当前编辑上下文无法访问技能库。", parent=self)
+            return
+        dialog = PresetCatalogPickerDialog(
+            self,
+            self.service,
+            "ending_skill",
+            "选择进阶前技能",
+            multiple=False,
+            scenario_id=self.scenario_id,
+            learnable_scope=self.learnable_scope,
+        )
+        self.wait_window(dialog)
+        try:
+            self.grab_set()
+        except tk.TclError:
+            pass
+        if dialog.result:
+            self.upgrade_from_var.set(dialog.result[0].internal_id)
 
     def _confirm(self) -> None:
         priority = SKILL_PRIORITY_BY_LABEL.get(self.priority_var.get())
@@ -1339,7 +1411,7 @@ class EndingSkillPresetDialog(tk.Toplevel):
         tk.Label(self, text="结局技能方案", bg=COLORS["background"], fg=COLORS["text"], font=("Microsoft YaHei UI", 15, "bold")).pack(anchor="w", padx=20, pady=(16, 2))
         tk.Label(
             self,
-            text="按第一级至第四级优先度处理学习与白色技能进阶，并为尚未购买的高优先级技能预留点数；同一级内技能不分先后。",
+            text="按第一级至第四级优先度处理学习与已有技能进阶（含 ○→◎ 双圈升级），并为尚未购买的高优先级技能预留点数；同一级内技能不分先后。",
             bg=COLORS["background"],
             fg=COLORS["muted"],
             font=("Microsoft YaHei UI", 9),
@@ -1392,6 +1464,12 @@ class EndingSkillPresetDialog(tk.Toplevel):
         toolbar.pack(fill="x", padx=12, pady=(0, 5))
         ttk.Button(toolbar, text="从技能库添加", style="Compact.Accent.TButton", command=self._add_from_catalog).pack(side="left")
         ttk.Button(toolbar, text="手动添加 ID", style="Compact.TButton", command=self._manual_add).pack(side="left", padx=(6, 0))
+        ttk.Button(
+            toolbar,
+            text="生成双圈升级",
+            style="Compact.TButton",
+            command=self._generate_upgrade_rules,
+        ).pack(side="left", padx=(6, 0))
         ttk.Button(toolbar, text="编辑规则", style="Compact.TButton", command=self._edit_selected).pack(side="left", padx=(6, 0))
         ttk.Button(toolbar, text="移除", style="Compact.Danger.TButton", command=self._remove_selected).pack(side="left", padx=(6, 0))
         ttk.Button(toolbar, text="提高一级", style="Compact.TButton", command=lambda: self._change_selected_priority(-1)).pack(side="left", padx=(6, 0))
@@ -1550,6 +1628,39 @@ class EndingSkillPresetDialog(tk.Toplevel):
         if not skill_id or not skill_id.strip():
             return
         self._add_candidates([PresetCatalogCandidate(skill_id.strip(), skill_id.strip(), "skill")])
+
+    def _generate_upgrade_rules(self) -> None:
+        existing = {rule.skill_id for rule in self._rules}
+        added = 0
+        for rule in list(self._rules):
+            if rule.kind != "purchase":
+                continue
+            name = str(self._skill_names.get(rule.skill_id) or rule.display_name_snapshot or "").strip()
+            if not name.endswith(("○", "〇")):
+                continue
+            paired_id = self.service.paired_circle_skill_id(rule.skill_id)
+            if not paired_id or paired_id in existing:
+                continue
+            paired_name = str(self._skill_names.get(paired_id) or paired_id)
+            self._rules.append(
+                SkillPresetRule(
+                    skill_id=paired_id,
+                    display_name_snapshot=paired_name,
+                    priority=rule.priority,
+                    stage_level=rule.priority,
+                    kind="upgrade",
+                    upgrade_from_id=rule.skill_id,
+                    enabled=rule.enabled,
+                )
+            )
+            existing.add(paired_id)
+            added += 1
+        self._rules = _normalized_skill_rules(self._rules, ending=True)
+        self._refresh_tree()
+        if added:
+            self.status_label.configure(text=f"已生成 {added} 条双圈升级规则，请检查并保存")
+        else:
+            self.status_label.configure(text="没有可新增的双圈升级规则")
 
     def _selected_index(self) -> int | None:
         selection = self.rules_tree.selection()
@@ -1749,6 +1860,310 @@ class StarRequirementEditDialog(tk.Toplevel):
 
     def _cancel(self) -> None:
         self.result = None
+        self.destroy()
+
+
+class ConfigurationScanSnapshotDialog(tk.Toplevel):
+    """Browse saved configuration scans and curate effective white factors."""
+
+    def __init__(
+        self,
+        parent,
+        service: "AppService",
+        account_id: str,
+        *,
+        selected_id: str = "",
+    ) -> None:
+        super().__init__(parent)
+        self.service = service
+        self.account_id = account_id
+        self.result: str | None = None
+        self._snapshot_map: dict[str, str] = {}
+        self._loaded_id: str | None = None
+        self._factor_ids: list[str] = []
+        factor_models = service.catalog.list_models("white_factor")
+        self._factor_names = {item.internal_id: item.canonical_name for item in factor_models}
+
+        self.title("扫描白因子快照")
+        self.configure(bg=COLORS["background"])
+        self.transient(parent.winfo_toplevel())
+        self.minsize(760, 520)
+        self.protocol("WM_DELETE_WINDOW", self._close)
+
+        tk.Label(
+            self,
+            text="扫描白因子快照",
+            bg=COLORS["background"],
+            fg=COLORS["text"],
+            font=("Microsoft YaHei UI", 15, "bold"),
+        ).pack(anchor="w", padx=20, pady=(14, 2))
+        tk.Label(
+            self,
+            text="选择历史扫描结果作为技能学习范围；可补充或移除识别遗漏的白因子。",
+            bg=COLORS["background"],
+            fg=COLORS["muted"],
+            font=("Microsoft YaHei UI", 9),
+        ).pack(anchor="w", padx=20, pady=(0, 8))
+
+        bar = tk.Frame(
+            self,
+            bg=COLORS["surface"],
+            highlightbackground=COLORS["border"],
+            highlightthickness=1,
+        )
+        bar.pack(fill="x", padx=20, pady=(0, 8))
+        ttk.Label(bar, text="历史快照", style="Card.TLabel").pack(
+            side="left", padx=(12, 6), pady=8
+        )
+        self.snapshot_combo = ttk.Combobox(bar, state="readonly", width=46)
+        self.snapshot_combo.pack(side="left")
+        self.snapshot_combo.bind("<<ComboboxSelected>>", lambda _event: self._load_selected())
+        ttk.Button(
+            bar,
+            text="刷新",
+            style="Compact.TButton",
+            command=lambda: self._reload_snapshots(self._loaded_id),
+        ).pack(side="left", padx=(8, 2))
+        ttk.Button(
+            bar,
+            text="删除快照",
+            style="Compact.Danger.TButton",
+            command=self._delete_selected,
+        ).pack(side="left", padx=2)
+
+        detail = tk.Frame(
+            self,
+            bg=COLORS["surface"],
+            highlightbackground=COLORS["border"],
+            highlightthickness=1,
+        )
+        detail.pack(fill="both", expand=True, padx=20, pady=(0, 8))
+        identity = tk.Frame(detail, bg=COLORS["surface"])
+        identity.pack(fill="x", padx=12, pady=(10, 4))
+        ttk.Label(identity, text="快照名称", style="Card.TLabel").pack(side="left")
+        self.name_var = tk.StringVar()
+        self.name_entry = ttk.Entry(identity, textvariable=self.name_var, width=42)
+        self.name_entry.pack(side="left", padx=(6, 10))
+        self.summary_label = ttk.Label(identity, text="", style="CardMuted.TLabel")
+        self.summary_label.pack(side="left")
+
+        factor_bar = tk.Frame(detail, bg=COLORS["surface"])
+        factor_bar.pack(fill="x", padx=12, pady=(4, 4))
+        ttk.Label(factor_bar, text="有效白因子", style="Section.TLabel").pack(side="left")
+        ttk.Button(
+            factor_bar,
+            text="从白因子库添加",
+            style="Compact.Accent.TButton",
+            command=self._add_factors,
+        ).pack(side="left", padx=(12, 4))
+        ttk.Button(
+            factor_bar,
+            text="移除选中",
+            style="Compact.Danger.TButton",
+            command=self._remove_selected_factor,
+        ).pack(side="left", padx=4)
+
+        self.factor_tree = ttk.Treeview(
+            detail,
+            columns=("id", "name", "source"),
+            show="headings",
+            height=12,
+            selectmode="extended",
+        )
+        for key, label, width in (
+            ("id", "因子 ID", 190),
+            ("name", "因子名称", 330),
+            ("source", "来源", 240),
+        ):
+            self.factor_tree.heading(key, text=label)
+            self.factor_tree.column(key, width=width, anchor="w")
+        self.factor_tree.pack(fill="both", expand=True, padx=12, pady=(0, 8))
+
+        actions = tk.Frame(self, bg=COLORS["background"])
+        actions.pack(fill="x", padx=20, pady=(0, 12))
+        ttk.Button(
+            actions,
+            text="保存修改",
+            style="Compact.TButton",
+            command=lambda: self._save_snapshot(silent=False),
+        ).pack(side="left")
+        ttk.Button(
+            actions,
+            text="应用于技能预设",
+            style="Accent.TButton",
+            command=self._apply_selected,
+        ).pack(side="left", padx=(8, 0))
+        self.status_label = ttk.Label(actions, text="", style="Muted.TLabel")
+        self.status_label.pack(side="left", padx=10)
+        ttk.Button(actions, text="关闭", command=self._close).pack(side="right")
+
+        self._reload_snapshots(selected_id)
+        _center_dialog(self, parent, 860, 620)
+        self.grab_set()
+
+    def _reload_snapshots(self, select_id: str | None = None) -> None:
+        snapshots = self.service.list_configuration_scan_snapshots(self.account_id)
+        self._snapshot_map = {
+            f"{item.name} · {len(item.effective_white_factor_ids)} 白因子": item.snapshot_id
+            for item in snapshots
+        }
+        self.snapshot_combo.configure(values=list(self._snapshot_map))
+        target_id = str(select_id or self._loaded_id or "").strip()
+        label = next(
+            (key for key, value in self._snapshot_map.items() if value == target_id),
+            "",
+        )
+        if not label and self._snapshot_map:
+            label = next(iter(self._snapshot_map))
+        self.snapshot_combo.set(label)
+        self._load_selected()
+
+    def _load_selected(self) -> None:
+        snapshot_id = self._snapshot_map.get(self.snapshot_combo.get(), "")
+        snapshot = self.service.get_configuration_scan_snapshot(snapshot_id)
+        if snapshot is None:
+            self._loaded_id = None
+            self.name_var.set("")
+            self._factor_ids = []
+            self.summary_label.configure(text="暂无历史扫描，请先执行“扫描当前配置”")
+            self.name_entry.configure(state="disabled")
+            self._refresh_factor_tree()
+            return
+        self._loaded_id = snapshot.snapshot_id
+        self.name_var.set(snapshot.name)
+        self.name_entry.configure(state="normal")
+        self._factor_ids = list(snapshot.effective_white_factor_ids)
+        parent_names = [
+            str(parent.get("display_name") or parent.get("avatar_hint") or "").strip()
+            for parent in snapshot.parents[:2]
+            if isinstance(parent, dict)
+        ]
+        parent_text = " × ".join(name for name in parent_names if name) or "无亲本信息"
+        scanned_at = snapshot.scanned_at.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+        self.summary_label.configure(text=f"{scanned_at} · {parent_text}")
+        self._refresh_factor_tree()
+
+    def _factor_sources(self, snapshot_id: str | None) -> dict[str, str]:
+        snapshot = self.service.get_configuration_scan_snapshot(snapshot_id or "")
+        if snapshot is None:
+            return {}
+        result: dict[str, str] = {}
+        for item in (snapshot.metadata or {}).get("white_factors") or []:
+            if not isinstance(item, dict):
+                continue
+            factor_id = str(item.get("factor_id") or "").strip()
+            if not factor_id:
+                continue
+            sources = [str(source) for source in item.get("sources") or [] if str(source).strip()]
+            result[factor_id] = "、".join(sources)
+        return result
+
+    def _refresh_factor_tree(self) -> None:
+        self.factor_tree.delete(*self.factor_tree.get_children())
+        if not self._factor_ids:
+            self.factor_tree.insert(
+                "",
+                "end",
+                iid="empty",
+                values=("—", "尚未识别或添加白因子", "—"),
+            )
+            return
+        sources = self._factor_sources(self._loaded_id)
+        for index, factor_id in enumerate(self._factor_ids):
+            self.factor_tree.insert(
+                "",
+                "end",
+                iid=str(index),
+                values=(
+                    factor_id,
+                    self._factor_names.get(factor_id, factor_id),
+                    sources.get(factor_id) or "手动确认",
+                ),
+            )
+
+    def _add_factors(self) -> None:
+        if not self._loaded_id:
+            return
+        dialog = PresetCatalogPickerDialog(
+            self,
+            self.service,
+            "inheritance_factor",
+            "添加白因子",
+        )
+        self.wait_window(dialog)
+        try:
+            self.grab_set()
+        except tk.TclError:
+            pass
+        existing = set(self._factor_ids)
+        for candidate in dialog.result:
+            if candidate.internal_id not in existing:
+                self._factor_ids.append(candidate.internal_id)
+                existing.add(candidate.internal_id)
+        self._refresh_factor_tree()
+        self.status_label.configure(text="白因子已修改，尚未保存")
+
+    def _remove_selected_factor(self) -> None:
+        indices = sorted(
+            (int(item) for item in self.factor_tree.selection() if str(item).isdigit()),
+            reverse=True,
+        )
+        for index in indices:
+            if 0 <= index < len(self._factor_ids):
+                self._factor_ids.pop(index)
+        if indices:
+            self._refresh_factor_tree()
+            self.status_label.configure(text="白因子已修改，尚未保存")
+
+    def _save_snapshot(self, *, silent: bool = False) -> bool:
+        if not self._loaded_id:
+            if not silent:
+                messagebox.showinfo("没有快照", "当前没有可保存的历史扫描快照。", parent=self)
+            return False
+        name = self.name_var.get().strip()
+        if not name:
+            messagebox.showwarning("名称无效", "快照名称不能为空。", parent=self)
+            return False
+        try:
+            updated = self.service.update_configuration_scan_snapshot(
+                self._loaded_id,
+                name=name,
+                white_factor_ids=self._factor_ids,
+            )
+        except Exception as exc:
+            messagebox.showerror("保存失败", str(exc), parent=self)
+            return False
+        self.status_label.configure(
+            text=f"已保存：{updated.name}（{len(updated.effective_white_factor_ids)} 白因子）"
+        )
+        self._reload_snapshots(updated.snapshot_id)
+        return True
+
+    def _apply_selected(self) -> None:
+        if not self._loaded_id or not self._save_snapshot(silent=True):
+            return
+        self.result = self._loaded_id
+        self._close()
+
+    def _delete_selected(self) -> None:
+        if not self._loaded_id:
+            return
+        if not messagebox.askyesno(
+            "删除扫描快照",
+            "确定删除当前扫描快照吗？已经保存的技能方案不会改变。",
+            parent=self,
+        ):
+            return
+        self.service.delete_configuration_scan_snapshot(self._loaded_id)
+        self._loaded_id = None
+        self._reload_snapshots()
+        self.status_label.configure(text="扫描快照已删除")
+
+    def _close(self) -> None:
+        try:
+            self.grab_release()
+        except tk.TclError:
+            pass
         self.destroy()
 
 
