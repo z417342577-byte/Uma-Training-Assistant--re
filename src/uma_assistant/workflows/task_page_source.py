@@ -234,16 +234,15 @@ class ObservedTaskPageSource:
                 and (signature != previous_signature or same_kind_transition)
                 and (not accepted or classification.page_kind in accepted)
             ):
-                if waits or same_kind_transition:
-                    self._event(
-                        "task.page_source.page_change_resolved",
-                        "动作后的过渡画面已结束并识别到新页面",
-                        attempts=waits + 1,
-                        previous_page_kind=previous_page_kind,
-                        page_kind=classification.page_kind,
-                        substate=classification.substate,
-                        same_page_kind_transition=same_kind_transition,
-                    )
+                self._event(
+                    "task.page_source.page_change_resolved",
+                    "动作后的过渡画面已结束并识别到新页面",
+                    attempts=waits + 1,
+                    previous_page_kind=previous_page_kind,
+                    page_kind=classification.page_kind,
+                    substate=classification.substate,
+                    same_page_kind_transition=same_kind_transition,
+                )
                 return self.factory.create(observation, classification, self)
             if time.monotonic() >= deadline:
                 reason = (

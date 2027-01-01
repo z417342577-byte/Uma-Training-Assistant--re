@@ -8,7 +8,12 @@ from uma_assistant.assets.ui_pack import UiPack
 from uma_assistant.data.factor_options import specified_factor_option
 from uma_assistant.devices.base import NormalizedPoint
 from uma_assistant.engines.factors import FactorCandidate
-from uma_assistant.recognition.image_analysis import color_ratio
+from uma_assistant.recognition.image_analysis import (
+    as_bgr,
+    color_ratio,
+    crop_region,
+    frames_are_visually_unchanged,
+)
 from uma_assistant.workflows.alarm_skill_reader import (
     AlarmSkillCompactReader,
     SkillAcquireReport,
@@ -282,6 +287,7 @@ class TaskPageAdapterBase:
         action_id: str,
         label: str,
         fallback_point: str = "",
+        accepted_page_kinds: Sequence[str] | None = None,
     ) -> TaskPage:
         ocr = self.observation.ocr
         if ocr is not None:
@@ -305,9 +311,15 @@ class TaskPageAdapterBase:
                     ((top + bottom) / 2) / height,
                     action_id=action_id,
                     label=label,
+                    accepted_page_kinds=accepted_page_kinds,
                 )
         if fallback_point:
-            return self._click_pack(fallback_point, action_id, label)
+            return self._click_pack(
+                fallback_point,
+                action_id,
+                label,
+                accepted_page_kinds=accepted_page_kinds,
+            )
         raise PageActionError(f"无法在当前页面定位按钮：{' / '.join(labels)}")
 
 
@@ -531,6 +543,37 @@ class FinalConfirmPageAdapter(TaskPageAdapterBase, FinalConfirmPage):
             or ("有効にしました" in key and "自動発動" in key)
         ):
             return True
+        bgr = self.observation.bgr
+        if bgr is not None:
+            try:
+                x, y = self.ui_pack.point(
+                    "task.final_confirm.auto_setting_button",
+                    (0.337, 0.225),
+                )
+                box = (
+                    max(0.0, x - 0.035),
+                    max(0.0, y - 0.020),
+                    0.070,
+                    0.040,
+                )
+                green_ratio = color_ratio(
+                    bgr,
+                    box,
+                    (30, 80, 140),
+                    (85, 255, 255),
+                )
+                if green_ratio >= 0.15:
+                    return True
+                neutral_ratio = color_ratio(
+                    bgr,
+                    box,
+                    (0, 0, 150),
+                    (180, 80, 255),
+                )
+                if neutral_ratio >= 0.65:
+                    return False
+            except Exception:
+                pass
         return None
 
     def open_trainer_ability_settings(self) -> TrainerAbilitySettingsPage:
@@ -711,6 +754,7 @@ class SkillAcquireConfirmPageAdapter(TaskPageAdapterBase, SkillAcquireConfirmPag
                 action_id="task.skill_acquire.confirm",
                 label="确认学习本次选中的技能",
                 fallback_point="task.skill_acquire.confirm",
+                accepted_page_kinds=(PageKind.SKILL_ACQUIRE_COMPLETE,),
             ),
         )
 
@@ -722,6 +766,7 @@ class SkillAcquireCompletePageAdapter(TaskPageAdapterBase, SkillAcquireCompleteP
             action_id="task.skill_acquire.close",
             label="关闭技能获得完成弹窗",
             fallback_point="task.skill_acquire.close",
+            accepted_page_kinds=(PageKind.SKILL_SELECTION,),
         )
 
 
@@ -769,6 +814,9 @@ class SkillSelectionPageAdapter(
         self._all_offers = None
         self._scanned_at_bottom = False
         self.last_acquire_report: SkillAcquireReport | None = None
+
+    def set_target_skill_ids(self, skill_ids: Sequence[str]) -> None:
+        self.reader.set_target_skill_ids(skill_ids)
 
     def _current_snapshot(self):
         snapshot = self.reader.read(self.observation)
@@ -823,15 +871,53 @@ class SkillSelectionPageAdapter(
         required = max(1, min(len(left), len(right)) - 2)
         return matches >= required
 
+    def _list_image(self, observation=None):
+        source = observation if observation is not None else self.observation
+        bgr = getattr(source, "bgr", None)
+        if bgr is None:
+            return None
+        try:
+            image = as_bgr(bgr)
+            box = self.ui_pack.box("task.alarm_skill.list", self.EDITABLE_LIST_BOX)
+            return crop_region(image, box)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _images_match(first, second) -> bool:
+        if first is None or second is None:
+            return False
+        try:
+            return frames_are_visually_unchanged(first, second)
+        except Exception:
+            return False
+
+    def _same_list_view(self, first, first_image, second, second_image) -> bool:
+        if self._views_match(first, second):
+            return True
+        first_rows = self._view_rows(first)
+        second_rows = self._view_rows(second)
+        if len(first_rows) < 2 or len(second_rows) < 2:
+            return False
+        return self._images_match(first_image, second_image)
+
     def _wait_for_stable_view(self, *, reference=None, max_attempts: int = 8):
         anchor = reference if reference is not None else self._current_snapshot()
         latest = anchor
+        previous_image = self._list_image()
         for _ in range(max(1, int(max_attempts))):
             self._refresh_observation()
             latest = self._current_snapshot()
-            if self._views_match(anchor, latest):
+            current_image = self._list_image()
+            if self._same_list_view(
+                anchor,
+                previous_image,
+                latest,
+                current_image,
+            ):
                 return latest
             anchor = latest
+            previous_image = current_image
         raise PageActionError("技能列表滚动后画面仍未稳定，已停止操作以避免点击错位")
 
     def _scroll_to_top(self) -> None:
@@ -840,13 +926,15 @@ class SkillSelectionPageAdapter(
             return
         for _ in range(self.max_scroll_pages):
             before = self._current_snapshot()
+            before_image = self._list_image()
             self._drag_box(
                 "task.alarm_skill.list",
                 self.EDITABLE_LIST_BOX,
                 direction="up",
             )
             after = self._wait_for_stable_view()
-            if self._views_match(before, after):
+            after_image = self._list_image()
+            if self._same_list_view(before, before_image, after, after_image):
                 self._scanned_at_bottom = False
                 return
         raise PageActionError("技能列表向上滚动达到上限，仍未到达顶部")
@@ -891,6 +979,7 @@ class SkillSelectionPageAdapter(
         for _page in range(self.max_scroll_pages):
             pages += 1
             snapshot = self._current_snapshot()
+            before_image = self._list_image()
             self._merge_offers(merged, snapshot)
             self._drag_box(
                 "task.alarm_skill.list",
@@ -898,7 +987,13 @@ class SkillSelectionPageAdapter(
                 direction="down",
             )
             after = self._wait_for_stable_view()
-            if self._views_match(snapshot, after):
+            after_image = self._list_image()
+            if self._same_list_view(
+                snapshot,
+                before_image,
+                after,
+                after_image,
+            ):
                 self._merge_offers(merged, after)
                 reached_bottom = True
                 break
@@ -943,6 +1038,7 @@ class SkillSelectionPageAdapter(
         for _page in range(self.max_scroll_pages):
             pages += 1
             snapshot = self._current_snapshot()
+            before_image = self._list_image()
             self._merge_offers(merged, snapshot)
             self._drag_box(
                 "task.alarm_skill.list",
@@ -950,8 +1046,14 @@ class SkillSelectionPageAdapter(
                 direction="up",
             )
             after = self._wait_for_stable_view()
+            after_image = self._list_image()
             self._merge_offers(merged, after)
-            if self._views_match(snapshot, after):
+            if self._same_list_view(
+                snapshot,
+                before_image,
+                after,
+                after_image,
+            ):
                 reached_top = True
                 break
         if not reached_top:
@@ -997,6 +1099,23 @@ class SkillSelectionPageAdapter(
             skill_points=snapshot.skill_points,
         )
         return self._all_offers
+
+    def refresh_all_offers(self):
+        """Discard stale row states and rescan the complete skill list."""
+
+        if self.description_omission is not DescriptionOmissionState.ON:
+            return ()
+        if not self._can_drag():
+            return self.offers
+        self._all_offers = None
+        self._scanned_at_bottom = False
+        offers = self._scan_all_offers()
+        self._event(
+            "task.skill_selection.full_refresh_completed",
+            "已完整刷新技能列表状态",
+            offer_count=len(offers),
+        )
+        return offers
 
     @property
     def offers(self):
@@ -1222,13 +1341,20 @@ class SkillSelectionPageAdapter(
             if not self._can_drag():
                 break
             before_drag = self._current_snapshot()
+            before_image = self._list_image()
             self._drag_box(
                 "task.alarm_skill.list",
                 self.EDITABLE_LIST_BOX,
                 direction=direction,
             )
             after = self._wait_for_stable_view()
-            if self._views_match(before_drag, after):
+            after_image = self._list_image()
+            if self._same_list_view(
+                before_drag,
+                before_image,
+                after,
+                after_image,
+            ):
                 reached_edge = True
                 break
 
@@ -1511,6 +1637,44 @@ class RegainedFactorPageAdapter(TaskPageAdapterBase, RegainedFactorPage):
     def _snapshot(self):
         return self.reader.read(self.observation)
 
+    def _wait_for_selection_snapshot(self):
+        timeout = max(
+            1.0,
+            float(getattr(self.source, "unknown_page_timeout_seconds", 30.0) or 30.0),
+        )
+        poll_interval = max(
+            0.2,
+            min(
+                1.0,
+                float(
+                    getattr(
+                        self.source,
+                        "unknown_page_poll_interval_seconds",
+                        0.5,
+                    )
+                    or 0.5
+                ),
+            ),
+        )
+        deadline = time.monotonic() + timeout
+        waits = 0
+        while True:
+            snapshot = self._snapshot()
+            if snapshot.mode == "selection" and snapshot.candidate_id:
+                return snapshot
+            if snapshot.mode == "confirm" or time.monotonic() >= deadline:
+                return snapshot
+            waits += 1
+            checkpoint = getattr(self.source, "_checkpoint", None)
+            if callable(checkpoint):
+                checkpoint("task_page_source:regained_factor_loading")
+            sleeper = getattr(self.source, "sleep", None)
+            if callable(sleeper):
+                sleeper(poll_interval)
+            else:
+                time.sleep(poll_interval)
+            self._refresh_observation()
+
     def _ensure_selection_page(self) -> None:
         snapshot = self._snapshot()
         if snapshot.mode == "entry":
@@ -1520,7 +1684,7 @@ class RegainedFactorPageAdapter(TaskPageAdapterBase, RegainedFactorPage):
                 "task.regained_factor.entry_next",
                 "进入再获得因子选择列表",
             )
-            snapshot = self._snapshot()
+            snapshot = self._wait_for_selection_snapshot()
         if snapshot.mode == "confirm":
             raise PageActionError("当前已处于再获得因子确认页面，不能重新扫描候选组")
         if snapshot.mode != "selection" or not snapshot.candidate_id:
@@ -1572,7 +1736,7 @@ class RegainedFactorPageAdapter(TaskPageAdapterBase, RegainedFactorPage):
                 "task.regained_factor.next_candidate",
                 "切换到下一个再获得因子候选组",
             )
-            next_snapshot = self._snapshot()
+            next_snapshot = self._wait_for_selection_snapshot()
             if not next_snapshot.candidate_id or next_snapshot.candidate_id in seen_candidates:
                 break
         if not candidates:
@@ -1599,6 +1763,7 @@ class RegainedFactorPageAdapter(TaskPageAdapterBase, RegainedFactorPage):
                 "task.regained_factor.next_candidate",
                 "切换到待选择的再获得因子候选组",
             )
+            self._wait_for_selection_snapshot()
         else:
             raise PageActionError(f"未找到再获得因子候选组：{desired}")
         if self._snapshot().candidate_id != desired:
@@ -1714,11 +1879,27 @@ class FactorConfirmPageAdapter(TaskPageAdapterBase, FactorConfirmPage):
 
 class AwakeningConfirmPageAdapter(TaskPageAdapterBase, AwakeningConfirmPage):
     def confirm(self) -> TaskPage:
-        return self._click_pack(
+        x, y = self.ui_pack.point(
             "task.awakening_confirm.decide",
-            "task.awakening_confirm.confirm",
-            "确认技能进化",
+            (0.357256, 0.922787),
         )
+        self._click_normalized_without_refresh(
+            x,
+            y,
+            action_id="task.awakening_confirm.confirm",
+            label="确认技能进化",
+        )
+        waiter = getattr(self.source, "wait_for_post_evolution_progress", None)
+        if callable(waiter):
+            progress_x, progress_y = self.ui_pack.point(
+                "task.evolution.tap",
+                (0.288136, 0.912429),
+            )
+            return waiter(
+                previous_page_kind=self.page_kind,
+                progress_point=(float(progress_x), float(progress_y)),
+            )
+        return self._page_after_action()
 
 
 class EvolutionResultAnimationPageAdapter(

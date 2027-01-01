@@ -360,6 +360,49 @@ class AlarmSkillCompactReaderTests(unittest.TestCase):
 
         self.assertEqual(snapshot.offers[0].skill_id, "abcx")
 
+    def test_target_scoped_fallback_recovers_configured_ocr_failures(self) -> None:
+        reader = AlarmSkillCompactReader(
+            skill_ids_by_name={
+                "阿吽の呼吸": "skill_204322",
+                "憂いなし": "skill_204412",
+                "迷いなし": "skill_other",
+            }
+        )
+
+        self.assertEqual(
+            reader._resolve_skill_id("国吽の評吸", allow_relaxed=False),
+            "国吽の評吸",
+        )
+        self.assertEqual(
+            reader._resolve_skill_id("長いなし", allow_relaxed=False),
+            "長いなし",
+        )
+
+        reader.set_target_skill_ids(["skill_204322", "skill_204412"])
+
+        self.assertEqual(
+            reader._resolve_skill_id("国吽の評吸", allow_relaxed=False),
+            "skill_204322",
+        )
+        self.assertEqual(
+            reader._resolve_skill_id("長いなし", allow_relaxed=False),
+            "skill_204412",
+        )
+
+    def test_target_scoped_fallback_rejects_ambiguous_target_names(self) -> None:
+        reader = AlarmSkillCompactReader(
+            skill_ids_by_name={
+                "憂いなし": "skill_a",
+                "迷いなし": "skill_b",
+            }
+        )
+        reader.set_target_skill_ids(["skill_a", "skill_b"])
+
+        self.assertEqual(
+            reader._resolve_skill_id("いなし", allow_relaxed=False),
+            "いなし",
+        )
+
     def test_skill_name_normalization_folds_katakana_ka_to_chikara(self) -> None:
         observation = _observation(
             [

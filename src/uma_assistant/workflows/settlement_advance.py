@@ -26,6 +26,16 @@ class SettlementAdvanceHandler:
         PageKind.RESULT_REWARD,
         PageKind.EVENT_REWARD,
     }
+    HANDOFF_PAGES = {
+        PageKind.REGAINED_FACTOR_SELECTION,
+        PageKind.COMPLETION_CONFIRM,
+        PageKind.AWAKENING_SELECTION,
+        PageKind.AWAKENING_CONFIRM,
+        PageKind.EVOLUTION_RESULT_ANIMATION,
+        PageKind.FACTOR_CONFIRM,
+        PageKind.FACTOR_SELECTION,
+        PageKind.SKILL_SELECTION,
+    }
 
     def __init__(
         self,
@@ -84,12 +94,42 @@ class SettlementAdvanceHandler:
                     steps=steps,
                     handled_pages=handled_pages,
                 )
+            if page.page_kind in self.HANDOFF_PAGES:
+                self._event(
+                    "结算推进交还专用页面处理器",
+                    steps=steps,
+                    handled_pages=handled_pages,
+                    next_page_kind=page.page_kind,
+                )
+                return TaskModuleResult(
+                    "completed",
+                    "settlement_handoff",
+                    steps=steps,
+                    details={
+                        "settlement_handoff": True,
+                        "handled_pages": handled_pages,
+                        "next_page_kind": page.page_kind,
+                    },
+                )
             if page.page_kind not in self.KNOWN_PAGES:
                 if not handled_pages:
                     return TaskModuleResult("not_required", "settlement_page_not_present")
                 reason = f"结算推进遇到无法识别的页面，已完成 {len(handled_pages)} 页"
-                self._event(reason, steps=steps, handled_pages=handled_pages)
-                return TaskModuleResult("paused", reason, steps=steps, details={"handled_pages": handled_pages})
+                self._event(
+                    reason,
+                    steps=steps,
+                    handled_pages=handled_pages,
+                    observed_page_kind=page.page_kind,
+                )
+                return TaskModuleResult(
+                    "paused",
+                    reason,
+                    steps=steps,
+                    details={
+                        "handled_pages": handled_pages,
+                        "observed_page_kind": page.page_kind,
+                    },
+                )
 
             settlement_page = cast(AdvanceableSettlementPage, page)
             try:

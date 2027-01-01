@@ -18,6 +18,7 @@ def _observation(
     *,
     anchor_kind: str = "",
     visual_page: str = "",
+    visual_score: float = 0.95,
     ocr_page_hint: str = "",
 ) -> TaskScreenObservation:
     anchor_hit = None
@@ -27,7 +28,7 @@ def _observation(
             match=SimpleNamespace(score=0.98),
         )
     visual = (
-        SimpleNamespace(page=visual_page, score=0.95)
+        SimpleNamespace(page=visual_page, score=visual_score)
         if visual_page
         else None
     )
@@ -63,6 +64,30 @@ class TaskPageClassifierTests(unittest.TestCase):
             _observation("", visual_page=PageKind.UMA_DETAIL)
         )
         self.assertEqual(result.page_kind, PageKind.UMA_DETAIL)
+        self.assertEqual(result.source, "visual")
+
+    def test_low_confidence_visual_page_falls_back_to_ocr(self) -> None:
+        result = TaskPageClassifier().classify(
+            _observation(
+                "獲得二つ名 今後このポップアップを表示しない",
+                visual_page=PageKind.TRAINING_MAIN,
+                visual_score=0.6267,
+            )
+        )
+
+        self.assertEqual(result.page_kind, PageKind.TITLE_POPUP)
+        self.assertEqual(result.source, "ocr")
+
+    def test_visual_score_above_threshold_is_still_accepted(self) -> None:
+        result = TaskPageClassifier().classify(
+            _observation(
+                "",
+                visual_page=PageKind.TRAINING_MAIN,
+                visual_score=0.8134,
+            )
+        )
+
+        self.assertEqual(result.page_kind, PageKind.TRAINING_MAIN)
         self.assertEqual(result.source, "visual")
 
     def test_hot_spring_ocr_confirmation_requires_title_and_skip(self) -> None:

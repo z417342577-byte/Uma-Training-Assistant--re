@@ -5,7 +5,7 @@ import re
 import tempfile
 import unicodedata
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -160,6 +160,8 @@ class AlarmSkillCompactReader:
         fuzzy_name_margin: float = 0.05,
         relaxed_fuzzy_name_threshold: float = 0.58,
         relaxed_fuzzy_margin: float = 0.15,
+        target_relaxed_name_threshold: float = 0.55,
+        target_relaxed_margin: float = 0.15,
         ocr_engine: Any | None = None,
         ocr_work_dir: str | Path | None = None,
         event_log: Any | None = None,
@@ -172,6 +174,11 @@ class AlarmSkillCompactReader:
             min(1.0, float(relaxed_fuzzy_name_threshold)),
         )
         self.relaxed_fuzzy_margin = max(0.0, min(1.0, float(relaxed_fuzzy_margin)))
+        self.target_relaxed_name_threshold = max(
+            0.0,
+            min(1.0, float(target_relaxed_name_threshold)),
+        )
+        self.target_relaxed_margin = max(0.0, min(1.0, float(target_relaxed_margin)))
         self.ocr_engine = ocr_engine
         self.ocr_work_dir = Path(ocr_work_dir) if ocr_work_dir else None
         self.event_log = event_log
@@ -188,6 +195,25 @@ class AlarmSkillCompactReader:
         self._row_name_fallbacks = 0
         self._focused_row_name_cache: dict[str, str] = {}
         self._focused_row_name_failures: dict[str, int] = {}
+        self._target_skill_ids: set[str] = set()
+        self._target_skill_candidates: list[tuple[str, str]] = []
+
+    def set_target_skill_ids(self, skill_ids: Iterable[str]) -> None:
+        normalized = {
+            str(skill_id or "").strip()
+            for skill_id in (skill_ids or ())
+            if str(skill_id or "").strip()
+        }
+        if normalized == self._target_skill_ids:
+            return
+        self._target_skill_ids = normalized
+        self._target_skill_candidates = [
+            (candidate_name, candidate_id)
+            for candidate_name, candidate_id in self._skill_ids_by_name.items()
+            if candidate_id in self._target_skill_ids
+        ]
+        self._focused_row_name_cache.clear()
+        self._focused_row_name_failures.clear()
 
     @staticmethod
     def _box_contains(box: tuple[float, float, float, float], x: float, y: float) -> bool:
@@ -261,7 +287,38 @@ class AlarmSkillCompactReader:
             and margin >= self.relaxed_fuzzy_margin
         ):
             return best_id
+        target_match = self._resolve_target_skill_id(key)
+        if target_match:
+            return target_match
         return key
+
+    def _resolve_target_skill_id(self, key: str) -> str:
+        if len(key) < 3 or not self._target_skill_candidates:
+            return ""
+        best_id = ""
+        best_ratio = 0.0
+        second_ratio = 0.0
+        for candidate_name, candidate_id in self._target_skill_candidates:
+            ratio = difflib.SequenceMatcher(
+                None,
+                key,
+                candidate_name,
+                autojunk=False,
+            ).ratio()
+            if ratio > best_ratio:
+                if best_id and candidate_id != best_id:
+                    second_ratio = best_ratio
+                best_ratio = ratio
+                best_id = candidate_id
+            elif candidate_id != best_id and ratio > second_ratio:
+                second_ratio = ratio
+        if (
+            best_id
+            and best_ratio >= self.target_relaxed_name_threshold
+            and best_ratio - second_ratio >= self.target_relaxed_margin
+        ):
+            return best_id
+        return ""
 
     @staticmethod
     def _row_name_from_ocr(result: OcrResult) -> str:

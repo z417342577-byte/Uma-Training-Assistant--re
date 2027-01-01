@@ -59,6 +59,8 @@ def hot_spring_ocr_confirmed(observation: Any) -> bool:
 class TaskPageClassifier:
     """Map one typed screen observation to a stable multi-round page kind."""
 
+    MIN_VISUAL_PAGE_SCORE = 0.80
+
     def classify(self, observation: TaskScreenObservation) -> PageClassification:
         anchor_kind = observation.anchor_page_kind
         if anchor_kind:
@@ -76,18 +78,19 @@ class TaskPageClassifier:
         visual_page = str(getattr(observation.visual, "page", "") or "")
         if visual_page in TASK_PAGE_KINDS:
             score = float(getattr(observation.visual, "score", 0.0) or 0.0)
-            substate = (
-                "story"
-                if visual_page == PageKind.TRAINING_OPENING_SKIP
-                else ""
-            )
-            return PageClassification(
-                visual_page,
-                confidence=score,
-                source="visual",
-                evidence=(f"visual:{visual_page}",),
-                substate=substate,
-            )
+            if score >= self.MIN_VISUAL_PAGE_SCORE:
+                substate = (
+                    "story"
+                    if visual_page == PageKind.TRAINING_OPENING_SKIP
+                    else ""
+                )
+                return PageClassification(
+                    visual_page,
+                    confidence=score,
+                    source="visual",
+                    evidence=(f"visual:{visual_page}",),
+                    substate=substate,
+                )
 
         key = match_key(observation.ocr_text)
         classified = self._classify_ocr(key)

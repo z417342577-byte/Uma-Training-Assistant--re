@@ -291,6 +291,13 @@ class AlarmRetryHandler:
                     if omission_result is not None:
                         return omission_result
                     assert skill_page is not None
+                    set_target_ids = getattr(
+                        skill_page,
+                        "set_target_skill_ids",
+                        None,
+                    )
+                    if callable(set_target_ids):
+                        set_target_ids(sorted(priority_levels))
                     points = skill_page.skill_points
                     if points is None:
                         reason = "技能页未提供技能点"

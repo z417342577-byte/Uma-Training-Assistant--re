@@ -194,6 +194,16 @@ class EndingSkillHandler:
                 return omission_result
             assert skill_page is not None
 
+            target_skill_ids = {str(rule.skill_id) for rule in rules}
+            target_skill_ids.update(
+                str(rule.upgrade_from_id).strip()
+                for rule in rules
+                if rule.kind == "upgrade" and str(rule.upgrade_from_id or "").strip()
+            )
+            set_target_ids = getattr(skill_page, "set_target_skill_ids", None)
+            if callable(set_target_ids):
+                set_target_ids(sorted(target_skill_ids))
+
             for level in range(1, 5):
                 if any(
                     max(1, min(4, int(rule.priority or 1))) == level
@@ -351,6 +361,55 @@ class EndingSkillHandler:
                     offers_attr = getattr(skill_page, "offers", None)
                     if offers_attr is not None:
                         known_offers = list(offers_attr)
+
+                completed_after_batch = set(learned_ids) | set(upgraded_ids)
+                pending_upgrade_ids = {
+                    str(rule.skill_id)
+                    for rule in rules
+                    if rule.kind == "upgrade"
+                    and str(rule.skill_id) not in completed_after_batch
+                    and str(rule.skill_id) not in terminal_skipped_ids
+                }
+                known_by_id = {
+                    str(offer.skill_id): offer
+                    for offer in known_offers
+                }
+                has_known_available_upgrade = any(
+                    (
+                        (offer := known_by_id.get(skill_id)) is not None
+                        and offer.available
+                        and not offer.owned
+                        and offer.select_enabled is not False
+                    )
+                    for skill_id in pending_upgrade_ids
+                )
+                needs_full_refresh = bool(
+                    pending_upgrade_ids
+                    and not has_known_available_upgrade
+                    and any(
+                        (
+                            skill_id not in known_by_id
+                            or (
+                                not known_by_id[skill_id].available
+                                and not known_by_id[skill_id].owned
+                            )
+                        )
+                        for skill_id in pending_upgrade_ids
+                    )
+                )
+                refresh_all_offers = getattr(skill_page, "refresh_all_offers", None)
+                if needs_full_refresh and callable(refresh_all_offers):
+                    previous_count = len(known_offers)
+                    known_offers = list(refresh_all_offers())
+                    self._event(
+                        "购买批次后已完整刷新技能列表",
+                        steps=list(steps),
+                        batch=batch_label,
+                        pending_upgrade_ids=sorted(pending_upgrade_ids),
+                        previous_offer_count=previous_count,
+                        refreshed_offer_count=len(known_offers),
+                        skill_points=getattr(skill_page, "skill_points", None),
+                    )
 
             completed_ids = set(learned_ids) | set(upgraded_ids)
             rule_ids = {str(rule.skill_id) for rule in rules}

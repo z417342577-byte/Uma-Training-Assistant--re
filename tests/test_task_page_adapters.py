@@ -12,6 +12,7 @@ from uma_assistant.workflows.page_contracts import PageActionError, PageKind
 from uma_assistant.workflows.task_page_adapters import (
     AlarmDialogPageAdapter,
     AlarmFailurePageAdapter,
+    AwakeningConfirmPageAdapter,
     FinalConfirmPageAdapter,
     HomePageAdapter,
     HotSpringEventPageAdapter,
@@ -174,6 +175,53 @@ class TaskPageAdapterTests(unittest.TestCase):
             text="最終確認自動発動設定を有効にしました",
         )
         self.assertTrue(on_adapter.auto_setting_on)
+
+    def test_awakening_confirm_enters_post_evolution_progress_wait(self) -> None:
+        next_page = SimplePage(PageKind.REGAINED_FACTOR_SELECTION)
+        adapter, actions, _observer, clicker, _source = self._adapter(
+            AwakeningConfirmPageAdapter,
+            page_kind=PageKind.AWAKENING_CONFIRM,
+            text="スキル進化確認",
+            next_page=next_page,
+        )
+
+        class ProgressSource(FakeSource):
+            def wait_for_post_evolution_progress(self, **kwargs):
+                actions.append(("post_evolution", kwargs))
+                return self.next_page
+
+        adapter.source = ProgressSource(actions, next_page)
+
+        result = adapter.confirm()
+
+        self.assertIs(result, next_page)
+        self.assertEqual(clicker.clicks[0][2], "task.awakening_confirm.confirm")
+        progress = [item for item in actions if isinstance(item, tuple)]
+        self.assertEqual(len(progress), 1)
+        self.assertEqual(progress[0][1]["previous_page_kind"], PageKind.AWAKENING_CONFIRM)
+        self.assertAlmostEqual(progress[0][1]["progress_point"][0], 0.29)
+        self.assertAlmostEqual(progress[0][1]["progress_point"][1], 0.92)
+
+    def test_final_confirm_uses_button_color_when_ocr_misses_auto_state(self) -> None:
+        on_adapter, *_ = self._adapter(
+            FinalConfirmPageAdapter,
+            page_kind=PageKind.FINAL_CONFIRM,
+            text="最終確認",
+        )
+        on_bgr = np.zeros((600, 1000, 3), dtype=np.uint8)
+        on_bgr[123:147, 302:372] = (45, 200, 130)
+        on_adapter.observation.bgr = on_bgr
+        self.assertTrue(on_adapter.auto_setting_on)
+
+        off_adapter, *_ = self._adapter(
+            FinalConfirmPageAdapter,
+            page_kind=PageKind.FINAL_CONFIRM,
+            text="最終確認",
+        )
+        off_bgr = np.zeros((600, 1000, 3), dtype=np.uint8)
+        off_bgr[123:147, 302:372] = (235, 235, 235)
+        off_adapter.observation.bgr = off_bgr
+        self.assertFalse(off_adapter.auto_setting_on)
 
     def test_final_confirm_start_accepts_only_valid_training_transition_pages(self) -> None:
         actions: list[str] = []
@@ -539,6 +587,42 @@ class TaskPageAdapterTests(unittest.TestCase):
         self.assertAlmostEqual(x, 680 / 1000)
         self.assertAlmostEqual(y, 530 / 600)
         self.assertEqual(action_id, "task.skill_acquire.confirm")
+
+    def test_skill_acquire_transitions_wait_for_the_expected_popup(self) -> None:
+        actions: list[str] = []
+
+        class RecordingSource(FakeSource):
+            def wait_for_page_change(self, page_kind, substate="", *, accepted_page_kinds=None):
+                actions.append(f"wait:{','.join(accepted_page_kinds or ())}")
+                return self.next_page
+
+        complete_page = SimplePage(PageKind.SKILL_ACQUIRE_COMPLETE)
+        lines = [
+            OcrLine("スキル獲得確認", [OcrWord("スキル獲得確認", 400, 40, 200, 24)]),
+            OcrLine("スキル獲得", [OcrWord("スキル獲得", 620, 520, 120, 20)]),
+        ]
+        adapter, actions, _observer, _clicker, _source = self._adapter(
+            SkillAcquireConfirmPageAdapter,
+            page_kind=PageKind.SKILL_ACQUIRE_CONFIRM,
+            lines=lines,
+            next_page=complete_page,
+        )
+        adapter.source = RecordingSource(actions, complete_page)
+
+        self.assertIs(adapter.confirm_acquire(), complete_page)
+        self.assertIn(f"wait:{PageKind.SKILL_ACQUIRE_COMPLETE}", actions)
+
+        selection_page = SimplePage(PageKind.SKILL_SELECTION)
+        close_adapter, actions, _observer, _clicker, _source = self._adapter(
+            SkillAcquireCompletePageAdapter,
+            page_kind=PageKind.SKILL_ACQUIRE_COMPLETE,
+            text="スキル獲得完了スキルを獲得しました閉じる",
+            next_page=selection_page,
+        )
+        close_adapter.source = RecordingSource(actions, selection_page)
+
+        self.assertIs(close_adapter.close(), selection_page)
+        self.assertIn(f"wait:{PageKind.SKILL_SELECTION}", actions)
 
     def test_skill_acquire_complete_closes_popup(self) -> None:
         next_page = SimplePage(PageKind.ALARM_DIALOG)

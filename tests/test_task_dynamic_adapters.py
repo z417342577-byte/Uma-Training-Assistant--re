@@ -489,6 +489,105 @@ class DynamicAdapterTests(unittest.TestCase):
         self.assertAlmostEqual(select_clicks[0][1], 246 / 600 + 0.0195)
         self.assertNotAlmostEqual(select_clicks[0][1], 306 / 600 + 0.0195)
 
+    def test_skill_selection_stabilizes_when_list_image_stops_but_ocr_names_flicker(self) -> None:
+        actions: list[str] = []
+
+        def frame(name: str, bar_y: int) -> TaskScreenObservation:
+            bgr = np.zeros((600, 1000, 3), dtype=np.uint8)
+            bgr[bar_y : bar_y + 20, 200:420] = 255
+            return _observation(
+                [
+                    _line("説明省略ON", 155, 455, 90),
+                    _line("現在のスキルPt 792", 260, 190, 120),
+                    _line(f"{name}甲", 200, 260, 100),
+                    _line("ヒントLv4", 390, 258, 60, 10),
+                    _line("80", 390, 278, 30),
+                    _line(f"{name}乙", 200, 330, 100),
+                    _line("ヒントLv4", 390, 328, 60, 10),
+                    _line("80", 390, 348, 30),
+                ],
+                bgr=bgr,
+            )
+
+        observer = FakeObserver(
+            actions,
+            refreshed=[
+                frame("技能移动中", 300),
+                frame("技能已停止A", 240),
+                frame("技能已停止B", 240),
+            ],
+        )
+        adapter = SkillSelectionPageAdapter(
+            frame("技能初始", 260),
+            PageClassification(PageKind.SKILL_SELECTION, 0.9, "ocr"),
+            FakeSource(actions, SimplePage(PageKind.ALARM_DIALOG)),
+            observer,
+            FakeClickExecutor(actions),
+            _pack(),
+        )
+
+        snapshot = adapter._wait_for_stable_view()
+
+        self.assertEqual(snapshot.offer_rows[0].offer.name, "技能已停止B甲")
+        self.assertEqual(len(observer.refreshed), 0)
+
+    def test_skill_selection_scan_detects_bottom_when_ocr_names_flicker_on_static_image(self) -> None:
+        actions: list[str] = []
+
+        def page(index: int, variant: int = 0) -> TaskScreenObservation:
+            bgr = np.zeros((600, 1000, 3), dtype=np.uint8)
+            bgr[230 + index * 20 : 250 + index * 20, 200:420] = 255
+            suffix = "" if variant == 0 else "变体"
+            return _observation(
+                [
+                    _line("説明省略ON", 155, 455, 90),
+                    _line("現在のスキルPt 792", 260, 190, 120),
+                    _line(f"技能{index}甲{suffix}", 200, 260, 100),
+                    _line("ヒントLv4", 390, 258, 60, 10),
+                    _line("80", 390, 278, 30),
+                    _line(f"技能{index}乙{suffix}", 200, 330, 100),
+                    _line("ヒントLv4", 390, 328, 60, 10),
+                    _line("80", 390, 348, 30),
+                ],
+                bgr=bgr,
+            )
+
+        pages = [page(0), page(1), page(1, variant=1)]
+
+        class TwoPageBackend(FakeBackend):
+            index = 0
+            observations = 0
+
+            def drag(self, start, end, duration_ms: int = 300) -> None:
+                super().drag(start, end, duration_ms)
+                if start.y > end.y:
+                    self.index = min(1, self.index + 1)
+                elif self.index > 0:
+                    self.index -= 1
+
+        class FlickeringObserver(FakeObserver):
+            def observe(self):
+                self.actions.append("observe")
+                backend.observations += 1
+                if backend.index == 1 and backend.observations % 2 == 0:
+                    return pages[2]
+                return pages[backend.index]
+
+        backend = TwoPageBackend(actions)
+        adapter = SkillSelectionPageAdapter(
+            pages[0],
+            PageClassification(PageKind.SKILL_SELECTION, 0.9, "ocr"),
+            FakeSource(actions, SimplePage(PageKind.ALARM_DIALOG)),
+            FlickeringObserver(actions),
+            FakeClickExecutor(actions, backend=backend),
+            _pack(),
+        )
+
+        offers = adapter.offers
+
+        self.assertTrue(any(name.startswith("技能0") for name in {offer.name for offer in offers}))
+        self.assertTrue(any(name.startswith("技能1") for name in {offer.name for offer in offers}))
+
     def test_skill_selection_skips_disabled_plus_without_clicking_decide(self) -> None:
         actions: list[str] = []
         observation = _observation(
@@ -965,6 +1064,52 @@ class DynamicAdapterTests(unittest.TestCase):
         self.assertEqual(
             [item.factor_id for item in original_candidates[0].factors],
             ["skill_joy"],
+        )
+
+    def test_regained_factor_adapter_waits_for_loading_after_entry_click(self) -> None:
+        actions: list[str] = []
+        entry = _observation(
+            [_line("獲得する因子を選択してください", 220, 260, 360, 18)],
+            text="獲得する因子を選択してください",
+        )
+        loading = _observation(
+            [_line("Now Loading", 380, 500, 180, 20)],
+            text="Now Loading",
+        )
+        selection = _observation(
+            [
+                _line("再獲得因子1", 240, 70, 150, 16),
+                _line("0 スピード", 150, 110, 120, 14),
+            ],
+            text="再獲得因子1",
+        )
+        backend = FakeBackend(actions)
+        clicker = FakeClickExecutor(actions, backend=backend)
+        observer = FakeObserver(
+            actions,
+            [loading, selection, selection, selection],
+        )
+        adapter = RegainedFactorPageAdapter(
+            entry,
+            PageClassification(PageKind.REGAINED_FACTOR_SELECTION, 0.9, "ocr", substate="entry"),
+            FakeSource(actions, SimplePage(PageKind.UMA_DETAIL)),
+            observer,
+            clicker,
+            _pack(),
+            factor_ids_by_name={"スピード": "blue_speed"},
+        )
+
+        candidates = adapter.scan_candidates()
+
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(candidates[0].candidate_id, "regained_1")
+        self.assertEqual(candidates[0].factors[0].factor_id, "blue_speed")
+        self.assertEqual(
+            [item[2] for item in clicker.clicks],
+            [
+                "task.regained_factor.entry_next",
+                "task.regained_factor.next_candidate",
+            ],
         )
 
 
