@@ -1048,6 +1048,54 @@ class DesktopSmokeTests(unittest.TestCase):
         finally:
             shutil.rmtree(temp_path, ignore_errors=True)
 
+    def test_skill_ocr_settings_live_in_general_tab_and_save_from_general(self) -> None:
+        from uma_assistant.ui import DesktopApp
+
+        temp_path = Path.cwd() / ".tmp_tests" / uuid.uuid4().hex
+        temp_path.mkdir(parents=True)
+        try:
+            service = AppService(AppPaths(temp_path))
+            app = DesktopApp(service)
+            app.withdraw()
+            try:
+                app.show_page("settings")
+                app.update_idletasks()
+                page = app.pages["settings"]
+
+                self.assertEqual(
+                    page.skill_ocr_mode_combo.master.master.master._w,
+                    page.tab_general._w,
+                )
+                self.assertEqual(
+                    page.skill_ocr_learning_check.master.master.master._w,
+                    page.tab_general._w,
+                )
+                self.assertEqual(
+                    page.skill_learning_retention_entry.master.master.master._w,
+                    page.tab_general._w,
+                )
+
+                page.vars["skill_ocr_mode"].set("启用本地细化（灰度通过后）")
+                page.skill_ocr_learning_enabled.set(False)
+                page.vars["skill_learning_retention"].set("240")
+                page._save_settings("general", show_message=False)
+
+                saved = service.settings()
+                self.assertEqual(saved.skill_ocr_refinement_mode, "enabled")
+                self.assertFalse(saved.skill_ocr_learning_enabled)
+                self.assertEqual(saved.skill_learning_retention_days, 240)
+
+                page.vars["skill_ocr_mode"].set("仅严格匹配（关闭细化）")
+                page.skill_ocr_learning_enabled.set(True)
+                page._save_settings("ai", show_message=False)
+                after_ai_save = service.settings()
+                self.assertEqual(after_ai_save.skill_ocr_refinement_mode, "enabled")
+                self.assertFalse(after_ai_save.skill_ocr_learning_enabled)
+            finally:
+                app.destroy()
+        finally:
+            shutil.rmtree(temp_path, ignore_errors=True)
+
     def test_trainer_ability_dialog_saves_and_formation_combo_lists_preset(self) -> None:
         from uma_assistant.ui import DesktopApp
         from uma_assistant.ui.app import TrainerAbilityPresetDialog

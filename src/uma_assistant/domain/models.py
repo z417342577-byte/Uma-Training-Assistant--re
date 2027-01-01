@@ -282,6 +282,9 @@ class AssistantSettings:
     scan_navigation_retries: int = 3
     scan_wait_seconds: float = 1.2
     scan_max_tokens: int = 1600
+    skill_ocr_refinement_mode: str = "shadow"
+    skill_ocr_learning_enabled: bool = True
+    skill_learning_retention_days: int = 180
 
 
 @dataclass(slots=True)

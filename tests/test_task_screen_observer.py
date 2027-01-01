@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import shutil
+import time
 import unittest
 import uuid
 from pathlib import Path
@@ -466,6 +467,39 @@ class TaskScreenObserverTests(unittest.TestCase):
             observer.observe_stable(run_ocr=True)
 
         self.assertIn("task.observer.loading_timeout", [event[0] for event in events.events])
+
+    def test_loading_timeout_excludes_time_spent_paused(self) -> None:
+        paused = [0.0]
+
+        class PausingControl:
+            def __init__(self) -> None:
+                self.paused_once = False
+
+            def checkpoint(self, name: str = "") -> None:
+                if name != "task_observer:loading_wait" or self.paused_once:
+                    return
+                self.paused_once = True
+                started = time.monotonic()
+                time.sleep(0.2)
+                paused[0] += time.monotonic() - started
+
+            def snapshot(self):
+                return type("Snapshot", (), {"paused_seconds": paused[0]})()
+
+        observer = TaskScreenObserver(
+            FakeBackend(),
+            self.root,
+            ocr_engine=SequenceOcr(["読み込み中", "NOWLoading..", "ホーム"]),
+            control=PausingControl(),
+            loading_timeout_seconds=0.05,
+            loading_poll_interval_seconds=0.0,
+            sleep=lambda _seconds: None,
+        )
+
+        observation = observer.observe_stable(run_ocr=True)
+
+        self.assertEqual(observation.ocr_text, "ホーム")
+        self.assertGreaterEqual(paused[0], 0.15)
 
     def test_connecting_overlay_is_treated_as_loading(self) -> None:
         self.assertTrue(is_loading_text("Connecting..."))

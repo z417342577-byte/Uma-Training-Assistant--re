@@ -96,6 +96,7 @@ class ObservedTaskPageSourceTests(unittest.TestCase):
         unknown_page_poll_interval_seconds=0.0,
         sleep=None,
         clock=None,
+        control=None,
     ):
         backend = FakeBackend()
         observer = FakeObserver(observations)
@@ -117,6 +118,7 @@ class ObservedTaskPageSourceTests(unittest.TestCase):
             unknown_page_poll_interval_seconds=unknown_page_poll_interval_seconds,
             sleep=sleep or (lambda _seconds: None),
             clock=clock or time.monotonic,
+            control=control,
         )
         return source, observer, watcher, factory
 
@@ -365,6 +367,48 @@ class ObservedTaskPageSourceTests(unittest.TestCase):
         self.assertEqual(len(observer.calls), 2)
         self.assertEqual(sleeps, [0.0])
         self.assertEqual(factory.calls[0][1].substate, "story")
+
+    def test_page_change_timeout_excludes_time_spent_paused(self) -> None:
+        paused = [0.0]
+
+        class PausingControl:
+            def __init__(self) -> None:
+                self.paused_once = False
+
+            def checkpoint(self, _name: str = "") -> None:
+                if self.paused_once:
+                    return
+                self.paused_once = True
+                started = time.monotonic()
+                time.sleep(0.2)
+                paused[0] += time.monotonic() - started
+
+            def snapshot(self):
+                return SimpleNamespace(paused_seconds=paused[0])
+
+        source, observer, _watcher, _factory = self._source(
+            observations=[
+                SimpleNamespace(ocr_text="旧比赛结果"),
+                SimpleNamespace(ocr_text="技能获得"),
+            ],
+            classifications=[
+                PageClassification(PageKind.RESULT_REWARD, 0.95, "ocr"),
+                PageClassification(PageKind.SKILL_SELECTION, 0.98, "ocr"),
+            ],
+            unknown_page_timeout_seconds=0.05,
+            unknown_page_poll_interval_seconds=0.0,
+            control=PausingControl(),
+        )
+
+        page = source.wait_for_page_change(
+            PageKind.ALARM_DIALOG,
+            "",
+            accepted_page_kinds={PageKind.SKILL_SELECTION},
+        )
+
+        self.assertEqual(page.page_kind, PageKind.SKILL_SELECTION)
+        self.assertEqual(len(observer.calls), 2)
+        self.assertGreaterEqual(paused[0], 0.15)
 
     def test_rematch_outcome_ignores_fading_old_failure_and_accepts_auto_page(self) -> None:
         now = [0.0]

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import difflib
 import time
@@ -79,6 +80,14 @@ from uma_assistant.domain.models import (
 )
 from uma_assistant.engines.factors import SpecifiedFactorDecision, select_specified_factor
 from uma_assistant.runtime.event_log import EventLog
+from uma_assistant.runtime.artifacts import (
+    SCREENSHOT_CLEANUP_INTERVAL,
+    SKILL_LEARNING_CLEANUP_INTERVAL,
+    SKILL_LEARNING_MAX_BYTES,
+    cleanup_skill_learning_samples,
+    normalize_cleanup_time,
+    prune_expired_files,
+)
 from uma_assistant.runtime.control import ExecutionControl, RunStopped
 from uma_assistant.runtime.paths import AppPaths
 from uma_assistant.runtime.resources import bundled_catalog_asset_path, bundled_catalog_package
@@ -121,6 +130,22 @@ class TaskRuntime:
     page_source: Any
     startup: Any
     handlers: Any
+    skill_refiner: Any | None = None
+    skill_learning_collector: Any | None = None
+
+    def close(self) -> None:
+        collector = self.skill_learning_collector
+        if collector is not None:
+            try:
+                collector.close()
+            except Exception:
+                pass
+        refiner = self.skill_refiner
+        if refiner is not None:
+            try:
+                refiner.close()
+            except Exception:
+                pass
 
 
 def normalize_catalog_name(value: str) -> str:
@@ -216,6 +241,9 @@ class AppService:
         self.preset_catalog = CatalogPresetProvider(self.catalog, self.event_skill_references)
         self.library_scanners: dict[str, Any] = {}
         self.stamina_workflow = StaminaWorkflow(self.stamina_inventory, self.stamina_usage)
+        self._artifact_cleanup_lock = threading.RLock()
+        self._last_screenshot_cleanup_at: datetime | None = None
+        self._last_skill_learning_cleanup_at: datetime | None = None
         self._scan_control_lock = threading.RLock()
         self._character_card_catalog_cache: list[dict[str, Any]] | None = None
         self._character_avatar_matcher_cache = None
@@ -241,7 +269,7 @@ class AppService:
         try:
             self.cleanup_expired_artifacts()
         except Exception as exc:
-            self.event_log.write("maintenance.retention_failed", "启动时自动清理过期日志或截图失败", error=str(exc))
+            self.event_log.write("maintenance.retention_failed", "启动时自动清理过期运行产物失败", error=str(exc))
         try:
             self._migrate_legacy_configuration_scan_snapshots()
         except Exception as exc:
@@ -443,6 +471,7 @@ class AppService:
             )
 
     def begin_scan_control(self, scan_type: str) -> ExecutionControl:
+        self._try_scheduled_artifact_cleanup()
         with self._scan_control_lock:
             if self._scan_control is not None and not self._scan_control.terminal:
                 raise RuntimeError("当前已有扫描任务在运行")
@@ -470,6 +499,7 @@ class AppService:
             state=snapshot["state"],
             reason=snapshot["reason"],
         )
+        self._try_scheduled_artifact_cleanup()
         return snapshot
 
     def scan_control_snapshot(self) -> dict[str, Any] | None:
@@ -758,6 +788,7 @@ class AppService:
             )
         else:
             report["auto_hall_scan"] = {"status": "skipped", "reason": "result_not_safely_saved"}
+        self._try_scheduled_artifact_cleanup()
         return report
 
     def _active_operation_controls(self) -> list[ExecutionControl]:
@@ -1477,6 +1508,10 @@ class AppService:
         target = target_size_for_key(settings.target_game_client_size, saved_keys=normalized_saved_sizes)
         settings.saved_game_client_sizes = normalized_saved_sizes
         settings.target_game_client_size = target.key if target is not None else KEEP_CURRENT_SIZE_KEY
+        skill_ocr_mode = str(settings.skill_ocr_refinement_mode or "").strip().casefold()
+        if skill_ocr_mode not in {"disabled", "shadow", "enabled"}:
+            raise ValueError("技能 OCR 细化模式必须为 disabled、shadow 或 enabled")
+        settings.skill_ocr_refinement_mode = skill_ocr_mode
         if settings.startup_backend_id:
             backend = self.registry.get(settings.startup_backend_id)
             if settings.startup_device_id and backend.descriptor.backend_status is not BackendStatus.AVAILABLE:
@@ -2529,6 +2564,37 @@ class AppService:
         navigation_pack = self.ui_pack(display_mode)
         settings = self.settings()
         ocr_engine = WindowsOcrEngine()
+        from uma_assistant.recognition.skill_learning import LearningCollector
+        from uma_assistant.recognition.skill_refiner_client import create_skill_name_refiner
+
+        refinement_mode = os.environ.get(
+            "UMA_SKILL_OCR_MODE",
+            str(getattr(settings, "skill_ocr_refinement_mode", "shadow") or "shadow"),
+        ).strip().casefold()
+        if refinement_mode not in {"disabled", "shadow", "enabled"}:
+            refinement_mode = "shadow"
+        skill_refiner = None
+        if refinement_mode != "disabled":
+            try:
+                skill_refiner = create_skill_name_refiner(self.paths)
+            except Exception as exc:
+                self.event_log.write(
+                    "task.skill_refiner.initialization_failed",
+                    "技能名称 OCR Worker 初始化失败，将保持严格匹配",
+                    error=str(exc) or type(exc).__name__,
+                )
+        skill_learning_collector = None
+        if bool(getattr(settings, "skill_ocr_learning_enabled", True)):
+            try:
+                skill_learning_collector = LearningCollector(
+                    self.paths.skill_ocr_learning_dir
+                )
+            except Exception as exc:
+                self.event_log.write(
+                    "task.skill_learning.initialization_failed",
+                    "技能 OCR 学习样本采集器初始化失败",
+                    error=str(exc) or type(exc).__name__,
+                )
         settle_seconds = min(max(0.1, settings.scan_wait_seconds * 0.25), 0.5)
         click_executor = GameClickExecutor(
             backend,
@@ -2551,6 +2617,9 @@ class AppService:
             unknown_page_timeout_seconds=settings.max_wait_seconds,
             skill_ids_by_name=skill_ids_by_name,
             factor_ids_by_name=factor_ids_by_name,
+            name_refiner=skill_refiner,
+            name_refiner_shadow=refinement_mode == "shadow",
+            learning_collector=skill_learning_collector,
             control=control,
             event_log=self.event_log,
         )
@@ -2613,6 +2682,8 @@ class AppService:
             page_source=page_source,
             startup=startup,
             handlers=handlers,
+            skill_refiner=skill_refiner,
+            skill_learning_collector=skill_learning_collector,
         )
 
     def run_task_startup(
@@ -2899,6 +2970,10 @@ class AppService:
             result = orchestrator.run()
         finally:
             runtime.click_executor.restore_window_position()
+            close_runtime = getattr(runtime, "close", None)
+            if callable(close_runtime):
+                close_runtime()
+            self._try_scheduled_artifact_cleanup()
 
         details = dict(getattr(result, "details", {}) or {})
         status = str(getattr(result, "status", "paused") or "paused")
@@ -4214,39 +4289,110 @@ class AppService:
         }
 
     def cleanup_expired_artifacts(self, *, now: datetime | None = None) -> dict[str, int]:
-        """Apply the user's screenshot and log retention settings."""
-        settings = self.settings()
-        current = now or datetime.now(timezone.utc)
-        if current.tzinfo is None:
-            current = current.replace(tzinfo=timezone.utc)
-        current = current.astimezone(timezone.utc)
-        screenshot_cutoff = (current - timedelta(days=max(1, int(settings.screenshot_retention_days)))).timestamp()
-        log_cutoff = current - timedelta(days=max(1, int(settings.log_retention_days)))
+        """Force all independent retention policies to run immediately."""
 
-        screenshots_removed = 0
-        if self.paths.screenshots_dir.is_dir():
-            for item in list(self.paths.screenshots_dir.iterdir()):
-                try:
-                    if not item.is_file() or item.stat().st_mtime >= screenshot_cutoff:
-                        continue
-                    item.unlink(missing_ok=True)
-                    screenshots_removed += 1
-                except OSError:
-                    continue
-        log_events_removed = self.event_log.prune_before(log_cutoff)
-        result = {
-            "screenshots_removed": screenshots_removed,
-            "log_events_removed": log_events_removed,
+        current = normalize_cleanup_time(now)
+        with self._artifact_cleanup_lock:
+            return self._run_artifact_cleanup(
+                current,
+                screenshots_due=True,
+                learning_due=True,
+            )
+
+    def maybe_cleanup_expired_artifacts(self, *, now: datetime | None = None) -> dict[str, int]:
+        """Run only policies whose independent throttle interval has elapsed."""
+
+        current = normalize_cleanup_time(now)
+        with self._artifact_cleanup_lock:
+            screenshots_due = self._cleanup_due(
+                self._last_screenshot_cleanup_at,
+                current,
+                SCREENSHOT_CLEANUP_INTERVAL,
+            )
+            learning_due = self._cleanup_due(
+                self._last_skill_learning_cleanup_at,
+                current,
+                SKILL_LEARNING_CLEANUP_INTERVAL,
+            )
+            if not screenshots_due and not learning_due:
+                return self._empty_cleanup_result()
+            return self._run_artifact_cleanup(
+                current,
+                screenshots_due=screenshots_due,
+                learning_due=learning_due,
+            )
+
+    @staticmethod
+    def _cleanup_due(
+        last_run: datetime | None,
+        current: datetime,
+        interval: timedelta,
+    ) -> bool:
+        if last_run is None:
+            return True
+        elapsed = current - last_run
+        return elapsed < timedelta(0) or elapsed >= interval
+
+    @staticmethod
+    def _empty_cleanup_result() -> dict[str, int]:
+        return {
+            "screenshots_removed": 0,
+            "log_events_removed": 0,
+            "skill_learning_images_removed": 0,
+            "skill_learning_records_removed": 0,
         }
-        if screenshots_removed or log_events_removed:
+
+    def _run_artifact_cleanup(
+        self,
+        current: datetime,
+        *,
+        screenshots_due: bool,
+        learning_due: bool,
+    ) -> dict[str, int]:
+        settings = self.settings()
+        result = self._empty_cleanup_result()
+        if screenshots_due:
+            result["screenshots_removed"] = prune_expired_files(
+                self.paths.screenshots_dir,
+                retention_days=settings.screenshot_retention_days,
+                now=current,
+            )
+            log_cutoff = current - timedelta(days=max(1, int(settings.log_retention_days)))
+            result["log_events_removed"] = self.event_log.prune_before(log_cutoff)
+            self._last_screenshot_cleanup_at = current
+        if learning_due:
+            learning_result = cleanup_skill_learning_samples(
+                self.paths.skill_ocr_learning_dir,
+                retention_days=settings.skill_learning_retention_days,
+                max_total_bytes=SKILL_LEARNING_MAX_BYTES,
+                now=current,
+            )
+            result["skill_learning_images_removed"] = learning_result["images_removed"]
+            result["skill_learning_records_removed"] = learning_result["records_removed"]
+            self._last_skill_learning_cleanup_at = current
+        if any(result.values()):
             self.event_log.write(
                 "maintenance.retention_cleanup",
-                "过期日志或截图清理完成",
+                "过期运行产物清理完成",
                 **result,
                 screenshot_retention_days=max(1, int(settings.screenshot_retention_days)),
                 log_retention_days=max(1, int(settings.log_retention_days)),
+                skill_learning_retention_days=max(1, int(settings.skill_learning_retention_days)),
+                skill_learning_max_bytes=SKILL_LEARNING_MAX_BYTES,
+                screenshot_policy_seconds=int(SCREENSHOT_CLEANUP_INTERVAL.total_seconds()),
+                skill_learning_policy_seconds=int(SKILL_LEARNING_CLEANUP_INTERVAL.total_seconds()),
             )
         return result
+
+    def _try_scheduled_artifact_cleanup(self) -> None:
+        try:
+            self.maybe_cleanup_expired_artifacts()
+        except Exception as exc:
+            self.event_log.write(
+                "maintenance.scheduled_retention_failed",
+                "后台运行产物定时清理失败",
+                error=str(exc) or type(exc).__name__,
+            )
 
     def export_diagnostic_bundle(
         self,

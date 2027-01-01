@@ -86,6 +86,10 @@ class AppPaths:
         return self.root / "cache"
 
     @property
+    def skill_ocr_learning_dir(self) -> Path:
+        return self.root / "skill-ocr-learning"
+
+    @property
     def runtime_dir(self) -> Path:
         return (self.application_root or self.root) / "runtime"
 

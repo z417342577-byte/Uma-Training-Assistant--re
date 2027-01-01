@@ -4,6 +4,7 @@ import io
 import json
 import os
 import shutil
+import sqlite3
 import unittest
 import uuid
 import zipfile
@@ -14,6 +15,7 @@ from types import SimpleNamespace
 from PIL import Image
 
 from uma_assistant.recognition.windows_ocr import OcrLine, OcrResult
+from uma_assistant.recognition.skill_learning import LearningCollector, LearningSample
 from uma_assistant.replay import (
     replay_page_classification,
     replay_support_detail_recognition,
@@ -25,6 +27,7 @@ from uma_assistant.runtime.diagnostics import (
     redact_text,
     sanitize_diagnostic_value,
 )
+from uma_assistant.runtime.artifacts import cleanup_skill_learning_samples
 from uma_assistant.runtime.event_log import EventLog
 from uma_assistant.runtime.paths import AppPaths
 from uma_assistant.runtime.screenshots import save_bgra_png
@@ -222,6 +225,154 @@ class DiagnosticsAndReplayTests(unittest.TestCase):
 
         AppService(paths, bundled_catalog_path=self.root / "missing.json")
         self.assertFalse(old_shot.exists())
+
+    def test_learning_samples_use_independent_retention_policy(self) -> None:
+        learning_root = self.service.paths.skill_ocr_learning_dir
+        collector = LearningCollector(learning_root)
+        self.assertTrue(
+            collector.enqueue(
+                LearningSample(
+                    crop_png=b"within-retention-window",
+                    source_hash="within",
+                    image_width=40,
+                    image_height=20,
+                    candidate_text="within",
+                )
+            )
+        )
+        self.assertTrue(
+            collector.enqueue(
+                LearningSample(
+                    crop_png=b"expired-learning-sample",
+                    source_hash="expired",
+                    image_width=40,
+                    image_height=20,
+                    candidate_text="expired",
+                )
+            )
+        )
+        self.assertTrue(collector.flush())
+        collector.close()
+        now = datetime.now(timezone.utc)
+        with sqlite3.connect(learning_root / "samples.sqlite3") as connection:
+            connection.execute(
+                "UPDATE learning_samples SET created_at = ? WHERE candidate_text = ?",
+                ((now - timedelta(days=30)).isoformat(), "within"),
+            )
+            connection.execute(
+                "UPDATE learning_samples SET created_at = ? WHERE candidate_text = ?",
+                ((now - timedelta(days=200)).isoformat(), "expired"),
+            )
+            rows = connection.execute(
+                "SELECT candidate_text, image_path FROM learning_samples"
+            ).fetchall()
+        image_paths = {candidate: learning_root / image_path for candidate, image_path in rows}
+        old_shot = self.service.paths.screenshots_dir / "expired.png"
+        self._png(old_shot)
+        old_timestamp = (now - timedelta(days=8)).timestamp()
+        os.utime(old_shot, (old_timestamp, old_timestamp))
+
+        removed = self.service.cleanup_expired_artifacts(now=now)
+
+        self.assertFalse(old_shot.exists())
+        self.assertTrue(image_paths["within"].is_file())
+        self.assertFalse(image_paths["expired"].exists())
+        self.assertEqual(removed["screenshots_removed"], 1)
+        self.assertEqual(removed["skill_learning_images_removed"], 1)
+        self.assertEqual(removed["skill_learning_records_removed"], 1)
+        with sqlite3.connect(learning_root / "samples.sqlite3") as connection:
+            remaining = connection.execute(
+                "SELECT candidate_text FROM learning_samples"
+            ).fetchall()
+        self.assertEqual(remaining, [("within",)])
+
+    def test_periodic_cleanup_uses_independent_six_hour_and_daily_intervals(self) -> None:
+        now = datetime.now(timezone.utc)
+        learning_root = self.service.paths.skill_ocr_learning_dir
+        collector = LearningCollector(learning_root)
+        collector.enqueue(
+            LearningSample(
+                crop_png=b"old-learning-sample",
+                source_hash="old",
+                image_width=40,
+                image_height=20,
+                candidate_text="old",
+            )
+        )
+        self.assertTrue(collector.flush())
+        collector.close()
+        with sqlite3.connect(learning_root / "samples.sqlite3") as connection:
+            connection.execute(
+                "UPDATE learning_samples SET created_at = ?",
+                ((now - timedelta(days=200)).isoformat(),),
+            )
+            image_path = learning_root / connection.execute(
+                "SELECT image_path FROM learning_samples"
+            ).fetchone()[0]
+        old_shot = self.service.paths.screenshots_dir / "expired-scheduled.png"
+        self._png(old_shot)
+        old_timestamp = (now - timedelta(days=8)).timestamp()
+        os.utime(old_shot, (old_timestamp, old_timestamp))
+        self.service._last_screenshot_cleanup_at = now - timedelta(hours=5)
+        self.service._last_skill_learning_cleanup_at = now - timedelta(hours=20)
+
+        throttled = self.service.maybe_cleanup_expired_artifacts(now=now)
+
+        self.assertTrue(old_shot.exists())
+        self.assertTrue(image_path.exists())
+        self.assertEqual(sum(throttled.values()), 0)
+
+        after_six_hours = now + timedelta(hours=2)
+        screenshot_cleanup = self.service.maybe_cleanup_expired_artifacts(now=after_six_hours)
+
+        self.assertFalse(old_shot.exists())
+        self.assertTrue(image_path.exists())
+        self.assertEqual(screenshot_cleanup["screenshots_removed"], 1)
+        self.assertEqual(screenshot_cleanup["skill_learning_images_removed"], 0)
+
+        after_daily_policy = now + timedelta(hours=5)
+        learning_cleanup = self.service.maybe_cleanup_expired_artifacts(now=after_daily_policy)
+
+        self.assertFalse(image_path.exists())
+        self.assertEqual(learning_cleanup["skill_learning_images_removed"], 1)
+        self.assertEqual(learning_cleanup["skill_learning_records_removed"], 1)
+
+    def test_learning_sample_cleanup_enforces_total_size_limit(self) -> None:
+        learning_root = self.service.paths.skill_ocr_learning_dir
+        collector = LearningCollector(learning_root)
+        for index in range(3):
+            collector.enqueue(
+                LearningSample(
+                    crop_png=f"sample-{index:02d}".encode("ascii"),
+                    source_hash=str(index),
+                    image_width=40,
+                    image_height=20,
+                    candidate_text=str(index),
+                )
+            )
+        self.assertTrue(collector.flush())
+        collector.close()
+        now = datetime.now(timezone.utc)
+        with sqlite3.connect(learning_root / "samples.sqlite3") as connection:
+            for index in range(3):
+                connection.execute(
+                    "UPDATE learning_samples SET created_at = ? WHERE candidate_text = ?",
+                    ((now - timedelta(days=3 - index)).isoformat(), str(index)),
+                )
+            rows = connection.execute(
+                "SELECT created_at, image_path FROM learning_samples ORDER BY created_at"
+            ).fetchall()
+        oldest_image = learning_root / rows[0][1]
+
+        result = cleanup_skill_learning_samples(
+            learning_root,
+            retention_days=180,
+            max_total_bytes=20,
+            now=now,
+        )
+
+        self.assertFalse(oldest_image.exists())
+        self.assertEqual(result, {"images_removed": 1, "records_removed": 1})
 
     def test_event_log_rotates_and_prunes_all_shards(self) -> None:
         log = EventLog(self.root / "rotated" / "events.jsonl", max_bytes=300, backup_count=2)

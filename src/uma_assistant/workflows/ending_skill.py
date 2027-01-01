@@ -217,7 +217,35 @@ class EndingSkillHandler:
                 self._event(reason, steps=steps)
                 return TaskModuleResult("paused", reason, steps=steps)
 
-            initial_offers = list(skill_page.offers)
+            wheel_path_active = False
+            integrity_fallback_used = False
+            scan_wheel_catalog = getattr(skill_page, "scan_skill_catalog_wheel", None)
+            cached_acquire_probe = getattr(skill_page, "acquire_with_report_cached", None)
+            if callable(scan_wheel_catalog) and callable(cached_acquire_probe):
+                try:
+                    wheel_catalog = scan_wheel_catalog()
+                    initial_offers = list(wheel_catalog.offers)
+                    wheel_path_active = True
+                    self._event(
+                        "结局技能已启用滚轮目录缓存",
+                        steps=list(steps),
+                        page_count=len(getattr(wheel_catalog, "pages", ())),
+                        offer_count=len(initial_offers),
+                    )
+                except Exception as exc:
+                    integrity_fallback_used = True
+                    disable_wheel = getattr(skill_page, "disable_wheel_cache", None)
+                    if callable(disable_wheel):
+                        disable_wheel()
+                    self._event(
+                        "结局技能滚轮扫描失败，已回退旧列表路径",
+                        steps=list(steps),
+                        error=str(exc) or type(exc).__name__,
+                        error_type=type(exc).__name__,
+                    )
+                    initial_offers = list(skill_page.offers)
+            else:
+                initial_offers = list(skill_page.offers)
             known_offers = initial_offers
             purchase_ids, upgrade_ids, remaining_points, _plan_skipped = self._plan_all_stages(
                 initial_offers,
@@ -225,7 +253,11 @@ class EndingSkillHandler:
                 int(points),
             )
             rescan_offers = getattr(skill_page, "rescan_offers", None)
-            if remaining_points >= self.SECOND_SCAN_MIN_POINTS and callable(rescan_offers):
+            if (
+                not wheel_path_active
+                and remaining_points >= self.SECOND_SCAN_MIN_POINTS
+                and callable(rescan_offers)
+            ):
                 first_planned = set(purchase_ids) | set(upgrade_ids)
                 rescanned_offers = list(rescan_offers())
                 purchase_ids, upgrade_ids, rescanned_remaining, _rescanned_skipped = self._plan_all_stages(
@@ -247,33 +279,96 @@ class EndingSkillHandler:
                 )
                 remaining_points = rescanned_remaining
                 known_offers = rescanned_offers
-            first_batch = True
             terminal_skipped_ids: set[str] = set()
+            transient_skipped_ids: set[str] = set()
+            recovery_retried_ids: set[str] = set()
+            button_revalidated_ids: set[str] = set()
+
+            def recover_newly_visible_targets(offers) -> list[str]:
+                by_id = {str(offer.skill_id): offer for offer in offers}
+                recovered: list[str] = []
+                for skill_id in sorted(transient_skipped_ids & terminal_skipped_ids):
+                    if skill_id in recovery_retried_ids:
+                        continue
+                    offer = by_id.get(skill_id)
+                    if (
+                        offer is None
+                        or offer.owned
+                        or not offer.available
+                        or offer.select_enabled is False
+                    ):
+                        continue
+                    terminal_skipped_ids.discard(skill_id)
+                    recovery_retried_ids.add(skill_id)
+                    recovered.append(skill_id)
+                if recovered:
+                    self._event(
+                        "此前未找到的结局技能已重新出现，将再次尝试",
+                        steps=list(steps),
+                        skill_ids=recovered,
+                        offer_count=len(offers),
+                    )
+                return recovered
 
             def run_batch(batch_ids: list[str], label: str):
-                nonlocal skill_page, first_batch, terminal_skipped_ids
+                nonlocal skill_page, terminal_skipped_ids, wheel_path_active, integrity_fallback_used
                 if not batch_ids:
                     return []
                 self._checkpoint(f"ending_skill:{label}")
                 acquire_with_report = getattr(skill_page, "acquire_with_report", None)
                 batch_skipped: dict[str, str] = {}
-                if callable(acquire_with_report):
-                    returned_page, report = acquire_with_report(
-                        batch_ids,
-                        start_from_current=first_batch,
-                    )
-                    actual_ids = list(report.selected_ids)
-                    batch_skipped = dict(report.skipped)
+                acquire_cached = getattr(skill_page, "acquire_with_report_cached", None)
+                used_cached = False
+                if (
+                    wheel_path_active
+                    and not integrity_fallback_used
+                    and callable(acquire_cached)
+                ):
+                    try:
+                        returned_page, report = acquire_cached(
+                            batch_ids,
+                            start_from_current=True,
+                        )
+                        used_cached = True
+                    except Exception as exc:
+                        integrity_fallback_used = True
+                        wheel_path_active = False
+                        disable_wheel = getattr(skill_page, "disable_wheel_cache", None)
+                        if callable(disable_wheel):
+                            disable_wheel()
+                        self._event(
+                            "结局技能缓存购买失败，已回退旧列表购买路径",
+                            steps=list(steps),
+                            batch=label,
+                            requested_ids=list(batch_ids),
+                            error=str(exc) or type(exc).__name__,
+                            error_type=type(exc).__name__,
+                        )
+                if not used_cached:
+                    if callable(acquire_with_report):
+                        returned_page, report = acquire_with_report(
+                            batch_ids,
+                            start_from_current=True,
+                        )
+                    else:
+                        returned_page = skill_page.acquire(batch_ids)
+                        report = None
+                if report is not None:
+                    actual_ids = list(getattr(report, "selected_ids", ()))
+                    batch_skipped = dict(getattr(report, "skipped", {}) or {})
                 else:
-                    returned_page = skill_page.acquire(batch_ids)
                     actual_ids = list(batch_ids)
-                first_batch = False
                 skill_page = returned_page
                 steps.extend(f"select_skill_{skill_id}" for skill_id in actual_ids)
                 steps.append(label)
                 if batch_skipped:
                     skipped_reasons.update(batch_skipped)
                     terminal_skipped_ids.update(batch_skipped)
+                    transient_skipped_ids.update(
+                        skill_id
+                        for skill_id, reason in batch_skipped.items()
+                        if reason in {"not_found", "search_limit"}
+                    )
                     self._event(
                         "部分结局技能未出现或当前不可学习，已跳过",
                         steps=list(steps),
@@ -291,6 +386,74 @@ class EndingSkillHandler:
             batch_count = 0
             while True:
                 completed_ids = set(learned_ids) | set(upgraded_ids)
+                if wheel_path_active and not integrity_fallback_used:
+                    revalidate_cached = getattr(
+                        skill_page,
+                        "revalidate_cached_skill_buttons",
+                        None,
+                    )
+                    if callable(revalidate_cached):
+                        known_by_id_for_revalidate = {
+                            str(offer.skill_id): offer for offer in known_offers
+                        }
+                        revalidate_ids: list[str] = []
+                        for rule in rules:
+                            if rule.kind != "upgrade":
+                                continue
+                            target_id = str(rule.skill_id)
+                            if (
+                                target_id in completed_ids
+                                or target_id in terminal_skipped_ids
+                                or target_id in button_revalidated_ids
+                            ):
+                                continue
+                            source_id = str(rule.upgrade_from_id or "").strip()
+                            source = known_by_id_for_revalidate.get(source_id)
+                            source_ready = bool(
+                                source_id in completed_ids
+                                or (source is not None and source.owned)
+                            )
+                            target = known_by_id_for_revalidate.get(target_id)
+                            if (
+                                source_ready
+                                and target is not None
+                                and not target.owned
+                                and target.select_enabled is False
+                            ):
+                                revalidate_ids.append(target_id)
+                        if revalidate_ids:
+                            try:
+                                revalidate_cached(tuple(revalidate_ids))
+                                button_revalidated_ids.update(revalidate_ids)
+                                offers_attr = getattr(skill_page, "offers", None)
+                                if offers_attr is not None:
+                                    known_offers = list(offers_attr)
+                            except Exception as exc:
+                                if not wheel_path_active or integrity_fallback_used:
+                                    raise
+                                integrity_fallback_used = True
+                                wheel_path_active = False
+                                disable_wheel = getattr(
+                                    skill_page,
+                                    "disable_wheel_cache",
+                                    None,
+                                )
+                                if callable(disable_wheel):
+                                    disable_wheel()
+                                self._event(
+                                    "结局技能升级按钮复查失败，已回退旧列表刷新路径",
+                                    steps=list(steps),
+                                    target_ids=list(revalidate_ids),
+                                    error=str(exc) or type(exc).__name__,
+                                    error_type=type(exc).__name__,
+                                )
+                                refresh_all_offers = getattr(
+                                    skill_page,
+                                    "refresh_all_offers",
+                                    None,
+                                )
+                                if callable(refresh_all_offers):
+                                    known_offers = list(refresh_all_offers())
                 current_points = getattr(skill_page, "skill_points", None)
                 planned_points = int(
                     current_points if current_points is not None else remaining_points
@@ -319,6 +482,32 @@ class EndingSkillHandler:
                     and skill_id not in terminal_skipped_ids
                 ]
                 if not planned_purchase_ids and not planned_upgrade_ids:
+                    unrecovered_ids = sorted(
+                        (transient_skipped_ids & terminal_skipped_ids)
+                        - recovery_retried_ids
+                    )
+                    refresh_all_offers = getattr(skill_page, "refresh_all_offers", None)
+                    if unrecovered_ids and callable(refresh_all_offers):
+                        try:
+                            known_offers = list(refresh_all_offers())
+                        except Exception as exc:
+                            if not wheel_path_active or integrity_fallback_used:
+                                raise
+                            integrity_fallback_used = True
+                            wheel_path_active = False
+                            disable_wheel = getattr(skill_page, "disable_wheel_cache", None)
+                            if callable(disable_wheel):
+                                disable_wheel()
+                            self._event(
+                                "结局技能目标恢复扫描失败，已回退旧列表刷新路径",
+                                steps=list(steps),
+                                target_ids=list(unrecovered_ids),
+                                error=str(exc) or type(exc).__name__,
+                                error_type=type(exc).__name__,
+                            )
+                            known_offers = list(refresh_all_offers())
+                        if recover_newly_visible_targets(known_offers):
+                            continue
                     for skill_id, reason in plan_skipped.items():
                         if skill_id not in completed_ids:
                             skipped_reasons.setdefault(skill_id, reason)
@@ -349,18 +538,24 @@ class EndingSkillHandler:
                 actual_ids = run_batch(batch_ids, batch_label)
                 batch_count += 1
                 target_bucket = learned_ids if batch_kind == "purchase" else upgraded_ids
+                terminal_skipped_ids.difference_update(actual_ids)
                 for skill_id in actual_ids:
                     if skill_id not in target_bucket:
                         target_bucket.append(skill_id)
                     skipped_reasons.pop(skill_id, None)
 
-                refresh_offers = getattr(skill_page, "refresh_offers", None)
-                if callable(refresh_offers):
-                    known_offers = list(refresh_offers(list(known_offers)))
-                else:
+                if wheel_path_active:
                     offers_attr = getattr(skill_page, "offers", None)
                     if offers_attr is not None:
                         known_offers = list(offers_attr)
+                else:
+                    refresh_offers = getattr(skill_page, "refresh_offers", None)
+                    if callable(refresh_offers):
+                        known_offers = list(refresh_offers(list(known_offers)))
+                    else:
+                        offers_attr = getattr(skill_page, "offers", None)
+                        if offers_attr is not None:
+                            known_offers = list(offers_attr)
 
                 completed_after_batch = set(learned_ids) | set(upgraded_ids)
                 pending_upgrade_ids = {
@@ -400,7 +595,25 @@ class EndingSkillHandler:
                 refresh_all_offers = getattr(skill_page, "refresh_all_offers", None)
                 if needs_full_refresh and callable(refresh_all_offers):
                     previous_count = len(known_offers)
-                    known_offers = list(refresh_all_offers())
+                    try:
+                        known_offers = list(refresh_all_offers())
+                    except Exception as exc:
+                        if not wheel_path_active or integrity_fallback_used:
+                            raise
+                        integrity_fallback_used = True
+                        wheel_path_active = False
+                        disable_wheel = getattr(skill_page, "disable_wheel_cache", None)
+                        if callable(disable_wheel):
+                            disable_wheel()
+                        self._event(
+                            "结局技能完整刷新失败，已回退旧列表刷新路径",
+                            steps=list(steps),
+                            batch=batch_label,
+                            error=str(exc) or type(exc).__name__,
+                            error_type=type(exc).__name__,
+                        )
+                        known_offers = list(refresh_all_offers())
+                    recovered_ids = recover_newly_visible_targets(known_offers)
                     self._event(
                         "购买批次后已完整刷新技能列表",
                         steps=list(steps),
@@ -409,6 +622,7 @@ class EndingSkillHandler:
                         previous_offer_count=previous_count,
                         refreshed_offer_count=len(known_offers),
                         skill_points=getattr(skill_page, "skill_points", None),
+                        retry_skill_ids=recovered_ids,
                     )
 
             completed_ids = set(learned_ids) | set(upgraded_ids)

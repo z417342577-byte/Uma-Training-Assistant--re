@@ -5376,6 +5376,7 @@ class UsagePage(BasePage):
 class StoragePage(BasePage):
     COLORS = {
         "screenshots": "#E46B4A",
+        "skill_learning": "#6A9F58",
         "logs": "#D9A21B",
         "cache": "#3E73C9",
         "reports": "#D64B82",
@@ -5402,6 +5403,7 @@ class StoragePage(BasePage):
         self.stats: dict[str, int] = {}
         definitions = [
             ("screenshots", "对局截图", "可清理；用于刷新画面和失败回顾"),
+            ("skill_learning", "技能学习样本", "独立清理；保留用于后续模型迭代"),
             ("logs", "运行日志", "可清理；包含设备、识别和任务事件"),
             ("cache", "缓存", "可清理；下次使用时自动重建"),
             ("reports", "报告", "可清理；保存每轮结果与诊断摘要"),
@@ -5446,6 +5448,7 @@ class StoragePage(BasePage):
         )
         self.stats = {
             "screenshots": self._directory_size(paths.screenshots_dir),
+            "skill_learning": self._directory_size(paths.skill_ocr_learning_dir),
             "logs": self._directory_size(paths.logs_dir),
             "cache": self._directory_size(paths.cache_dir),
             "reports": self._directory_size(paths.reports_dir),
@@ -5477,6 +5480,7 @@ class StoragePage(BasePage):
     def _clear_category(self, key: str) -> None:
         mapping = {
             "screenshots": self.service.paths.screenshots_dir,
+            "skill_learning": self.service.paths.skill_ocr_learning_dir,
             "logs": self.service.paths.logs_dir,
             "cache": self.service.paths.cache_dir,
             "reports": self.service.paths.reports_dir,
@@ -5875,6 +5879,11 @@ class SettingsPage(BasePage):
         ("保持当前窗口尺寸（不调整）", KEEP_CURRENT_SIZE_KEY),
         *((item.label, item.key) for item in SUPPORTED_CLIENT_SIZES),
     ]
+    SKILL_OCR_MODE_CHOICES = [
+        ("仅严格匹配（关闭细化）", "disabled"),
+        ("影子记录（不改变学习决策）", "shadow"),
+        ("启用本地细化（灰度通过后）", "enabled"),
+    ]
 
     def __init__(self, parent, app):
         super().__init__(parent, app)
@@ -5886,7 +5895,8 @@ class SettingsPage(BasePage):
                 "llm_base_url", "llm_model", "llm_api_key_env", "llm_timeout", "api_key_input",
                 "scan_parse_attempts", "scan_page_retries", "scan_consecutive_failures",
                 "scan_navigation_probes", "scan_navigation_retries", "scan_wait_seconds",
-                "scan_max_tokens", "display_mode", "game_window_size",
+                "scan_max_tokens", "skill_ocr_mode", "display_mode", "game_window_size",
+                "skill_learning_retention",
             )
         }
         self.auto_reconnect = tk.BooleanVar(value=True)
@@ -5895,6 +5905,7 @@ class SettingsPage(BasePage):
         self.llm_use_library_scan = tk.BooleanVar(value=True)
         self.llm_use_account_identify = tk.BooleanVar(value=True)
         self.llm_use_error_analysis = tk.BooleanVar(value=False)
+        self.skill_ocr_learning_enabled = tk.BooleanVar(value=True)
         self.provider_id = "openai_compatible"
         self.provider_buttons: dict[str, tk.Button] = {}
         self.backend_lookup: dict[str, dict] = {}
@@ -5935,7 +5946,48 @@ class SettingsPage(BasePage):
             variable=self.auto_add_completed_hall,
         ).grid(row=5, column=0, columnspan=2, sticky="w", padx=18, pady=(6, 8))
         ttk.Label(card, text="保留策略用于后续自动清理；当前可在存储空间页手动清理分类目录。", style="CardMuted.TLabel").grid(row=6, column=0, columnspan=2, sticky="w", padx=18, pady=(4, 12))
-        ttk.Button(card, text="保存常规设置", style="Accent.TButton", command=lambda: self._save_settings("general")).grid(row=7, column=1, sticky="w", padx=18, pady=(0, 16))
+        ttk.Separator(card, orient="horizontal").grid(row=7, column=0, columnspan=2, sticky="ew", padx=18, pady=(2, 10))
+        ttk.Label(card, text="技能名称 OCR 细化", style="Section.TLabel").grid(row=8, column=0, columnspan=2, sticky="w", padx=18, pady=(0, 4))
+        ocr_mode_row = tk.Frame(card, bg=COLORS["surface"])
+        ocr_mode_row.grid(row=9, column=0, columnspan=2, sticky="w", padx=18, pady=(0, 6))
+        self.skill_ocr_mode_combo = ttk.Combobox(
+            ocr_mode_row,
+            textvariable=self.vars["skill_ocr_mode"],
+            state="readonly",
+            width=34,
+        )
+        self.skill_ocr_mode_combo.configure(
+            values=[label for label, _value in self.SKILL_OCR_MODE_CHOICES]
+        )
+        self.skill_ocr_mode_combo.pack(side="left")
+        self.skill_ocr_learning_check = ttk.Checkbutton(
+            ocr_mode_row,
+            text="采集未识别和低置信度样本（仅本地保存，不训练）",
+            variable=self.skill_ocr_learning_enabled,
+        )
+        self.skill_ocr_learning_check.pack(side="left", padx=(12, 0))
+        sample_retention_row = tk.Frame(card, bg=COLORS["surface"])
+        sample_retention_row.grid(row=10, column=0, columnspan=2, sticky="w", padx=18, pady=(0, 6))
+        ttk.Label(sample_retention_row, text="学习样本保留天数", style="Card.TLabel").pack(side="left")
+        self.skill_learning_retention_entry = ttk.Entry(
+            sample_retention_row,
+            textvariable=self.vars["skill_learning_retention"],
+            width=7,
+        )
+        self.skill_learning_retention_entry.pack(side="left", padx=(8, 12))
+        ttk.Label(
+            sample_retention_row,
+            text="独立清理；每 24 小时最多执行一次，另受 256 MiB 总量上限约束",
+            style="CardMuted.TLabel",
+        ).pack(side="left")
+        ttk.Label(
+            card,
+            text="本地 Worker 只细化严格匹配失败的技能名称；影子模式会记录候选和耗时，但不会改变学习决定。",
+            style="CardMuted.TLabel",
+            wraplength=850,
+            justify="left",
+        ).grid(row=11, column=0, columnspan=2, sticky="w", padx=18, pady=(0, 8))
+        ttk.Button(card, text="保存常规设置", style="Accent.TButton", command=lambda: self._save_settings("general")).grid(row=12, column=1, sticky="w", padx=18, pady=(0, 16))
 
     def _build_ai_tab(self) -> None:
         card = self._card(self.tab_ai)
@@ -6109,6 +6161,16 @@ class SettingsPage(BasePage):
         self.vars["scan_navigation_retries"].set(str(settings.scan_navigation_retries))
         self.vars["scan_wait_seconds"].set(str(settings.scan_wait_seconds))
         self.vars["scan_max_tokens"].set(str(settings.scan_max_tokens))
+        self.vars["skill_learning_retention"].set(str(settings.skill_learning_retention_days))
+        ocr_mode_label = next(
+            (
+                label
+                for label, value in self.SKILL_OCR_MODE_CHOICES
+                if value == str(settings.skill_ocr_refinement_mode or "shadow")
+            ),
+            self.SKILL_OCR_MODE_CHOICES[1][0],
+        )
+        self.vars["skill_ocr_mode"].set(ocr_mode_label)
         self.vars["api_key_input"].set("")
         self.auto_reconnect.set(settings.auto_reconnect)
         self.auto_add_completed_hall.set(settings.auto_add_completed_hall)
@@ -6116,6 +6178,7 @@ class SettingsPage(BasePage):
         self.llm_use_library_scan.set(settings.llm_use_library_scan)
         self.llm_use_account_identify.set(settings.llm_use_account_identify)
         self.llm_use_error_analysis.set(settings.llm_use_error_analysis)
+        self.skill_ocr_learning_enabled.set(settings.skill_ocr_learning_enabled)
         self._select_provider(settings.llm_provider or "openai_compatible")
         self.key_state_label.configure(text="已保存本机 DPAPI 凭据；输入新值可覆盖" if self.service.llm_api_key() else "未保存")
         self._refresh_devices(selected_id=settings.startup_device_id)
@@ -6159,6 +6222,21 @@ class SettingsPage(BasePage):
                 settings.screenshot_retention_days = max(1, int(self.vars["shots"].get() or "7"))
                 settings.log_retention_days = max(1, int(self.vars["logs"].get() or "7"))
                 settings.auto_add_completed_hall = bool(self.auto_add_completed_hall.get())
+            if section == "general":
+                skill_ocr_mode_by_label = {
+                    label: value for label, value in self.SKILL_OCR_MODE_CHOICES
+                }
+                settings.skill_ocr_refinement_mode = skill_ocr_mode_by_label.get(
+                    self.vars["skill_ocr_mode"].get(),
+                    settings.skill_ocr_refinement_mode,
+                )
+                settings.skill_ocr_learning_enabled = bool(
+                    self.skill_ocr_learning_enabled.get()
+                )
+                settings.skill_learning_retention_days = min(
+                    3650,
+                    max(1, int(self.vars["skill_learning_retention"].get() or "180")),
+                )
             if section in {"ai", "game"}:
                 settings.llm_scan_enabled = bool(self.llm_scan_enabled.get())
                 settings.llm_use_library_scan = bool(self.llm_use_library_scan.get())

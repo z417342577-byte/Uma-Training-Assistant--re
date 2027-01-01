@@ -51,6 +51,9 @@ class SettingsAndUsageTests(unittest.TestCase):
             scan_navigation_retries=4,
             scan_wait_seconds=1.7,
             scan_max_tokens=2400,
+            skill_ocr_refinement_mode="enabled",
+            skill_ocr_learning_enabled=False,
+            skill_learning_retention_days=240,
         )
         self.service.save_settings(settings)
         loaded = self.service.settings()
@@ -65,6 +68,9 @@ class SettingsAndUsageTests(unittest.TestCase):
         self.assertEqual(loaded.scan_navigation_retries, 4)
         self.assertAlmostEqual(loaded.scan_wait_seconds, 1.7)
         self.assertEqual(loaded.scan_max_tokens, 2400)
+        self.assertEqual(loaded.skill_ocr_refinement_mode, "enabled")
+        self.assertFalse(loaded.skill_ocr_learning_enabled)
+        self.assertEqual(loaded.skill_learning_retention_days, 240)
 
     @unittest.skipUnless(os.name == "nt", "DPAPI is Windows-only")
     def test_api_key_is_dpapi_encrypted_and_round_trips(self) -> None:

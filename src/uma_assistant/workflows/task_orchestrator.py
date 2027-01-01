@@ -257,6 +257,7 @@ class MultiRoundTaskOrchestrator:
         self._steps: list[str] = []
         self._session_data: dict[str, Any] = {}
         self._started = False
+        self._reobserve_after_resume = bool(self.resume_session_id)
 
     def _checkpoint(self, name: str) -> None:
         if self.control is not None:
@@ -894,15 +895,25 @@ class MultiRoundTaskOrchestrator:
                         active_page_kinds=sorted(active_kinds),
                         **self._base_details(),
                     )
-                    self._checkpoint("task_orchestrator:wait_actionable")
-                    page = self.page_source.wait_for_actionable_page(active_kinds)
+                    if self._reobserve_after_resume:
+                        self._reobserve_after_resume = False
+                        self._checkpoint("task_orchestrator:resume_observe")
+                        current = self.page_source.current_page()
+                        if current.page_kind in active_kinds:
+                            self._checkpoint("task_orchestrator:wait_actionable")
+                            page = self.page_source.wait_for_actionable_page(active_kinds)
+                        else:
+                            page = current
+                    else:
+                        self._checkpoint("task_orchestrator:wait_actionable")
+                        page = self.page_source.wait_for_actionable_page(active_kinds)
                     self._checkpoint("task_orchestrator:actionable_observed")
                     kind = str(page.page_kind or "")
                     if kind in self.ACTIVE_WAIT_PAGES:
                         return self._pause(
                             f"等待接口在仍需 Auto 推进时返回了等待页面：{kind}",
                         )
-                    if kind in self.ALARM_PAGES:
+                    if kind in self.ALARM_PAGES or kind == PageKind.SKILL_SELECTION:
                         result = self._run_alarm_retry(page)
                         if result is not None:
                             return result

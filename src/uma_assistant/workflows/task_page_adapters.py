@@ -8,6 +8,7 @@ from uma_assistant.assets.ui_pack import UiPack
 from uma_assistant.data.factor_options import specified_factor_option
 from uma_assistant.devices.base import NormalizedPoint
 from uma_assistant.engines.factors import FactorCandidate
+from uma_assistant.engines.skills import SkillOffer
 from uma_assistant.recognition.image_analysis import (
     as_bgr,
     color_ratio,
@@ -17,7 +18,22 @@ from uma_assistant.recognition.image_analysis import (
 from uma_assistant.workflows.alarm_skill_reader import (
     AlarmSkillCompactReader,
     SkillAcquireReport,
+    SkillOfferRow,
 )
+from uma_assistant.workflows.skill_list_scan import (
+    ListStillnessWaiter,
+    PageAnchorVerifier,
+    ScannedSkillRow,
+    SkillListCacheNavigationError,
+    SkillListIntegrityError,
+    SkillListPageSnapshot,
+    SkillListWheelConfig,
+    SkillListWheelScanner,
+    SkillListWheelUnsupported,
+    WheelController,
+    update_catalog_offers,
+)
+from uma_assistant.workflows.skill_list_row_parser import select_button_active
 from uma_assistant.workflows.page_contracts import (
     AdvanceableSettlementPage,
     AlarmDialogPage,
@@ -718,6 +734,7 @@ class AlarmDialogPageAdapter(TaskPageAdapterBase, AlarmDialogPage):
             action_id="task.alarm_dialog.open_skill",
             label="打开闹钟技能学习页",
             fallback_point="task.alarm_dialog.skill",
+            accepted_page_kinds=(PageKind.SKILL_SELECTION,),
         )
 
     def rematch(self) -> TaskPage:
@@ -789,6 +806,9 @@ class SkillSelectionPageAdapter(
         ui_pack: UiPack,
         *,
         skill_ids_by_name: Mapping[str, str] | None = None,
+        name_refiner=None,
+        name_refiner_shadow: bool = False,
+        learning_collector=None,
         max_scroll_pages: int = 40,
     ) -> None:
         super().__init__(
@@ -804,6 +824,9 @@ class SkillSelectionPageAdapter(
             ocr_engine=getattr(observer, "ocr_engine", None),
             ocr_work_dir=getattr(observer, "screenshots_dir", None),
             event_log=getattr(observer, "event_log", None),
+            name_refiner=name_refiner,
+            name_refiner_shadow=name_refiner_shadow,
+            learning_collector=learning_collector,
         )
         self.max_scroll_pages = max(1, int(max_scroll_pages))
         snapshot = self.reader.read(self.observation)
@@ -814,6 +837,10 @@ class SkillSelectionPageAdapter(
         self._all_offers = None
         self._scanned_at_bottom = False
         self.last_acquire_report: SkillAcquireReport | None = None
+        self._wheel_catalog = None
+        self._wheel_current_page_index: int | None = None
+        self._wheel_scan_enabled = False
+        self._wheel_current_list_image = None
 
     def set_target_skill_ids(self, skill_ids: Sequence[str]) -> None:
         self.reader.set_target_skill_ids(skill_ids)
@@ -831,6 +858,113 @@ class SkillSelectionPageAdapter(
     def _can_drag(self) -> bool:
         backend = getattr(self.click_executor, "backend", None)
         return callable(getattr(backend, "drag", None))
+
+    def _can_wheel(self) -> bool:
+        backend = getattr(self.click_executor, "backend", None)
+        return callable(getattr(backend, "scroll", None))
+
+    def _sleeper(self):
+        sleeper = getattr(self.source, "sleep", None)
+        if callable(sleeper):
+            return sleeper
+        return time.sleep
+
+    def _wheel_config(self) -> SkillListWheelConfig:
+        return SkillListWheelConfig(
+            list_box=self.EDITABLE_LIST_BOX,
+            max_pages=max(1, int(self.max_scroll_pages)),
+        )
+
+    def _capture_list_no_ocr(self) -> TaskScreenObservation:
+        observe = getattr(self.observer, "observe", None)
+        if not callable(observe):
+            raise SkillListWheelUnsupported("当前观察器不支持无 OCR 列表截图")
+        try:
+            observation = observe(run_ocr=False)
+        except TypeError as exc:
+            raise SkillListWheelUnsupported(
+                "当前观察器不支持 run_ocr=False 的静止等待"
+            ) from exc
+        if observation is None:
+            raise SkillListIntegrityError("无 OCR 列表截图未返回观察结果")
+        return observation
+
+    def _wheel_step(self, direction: str) -> None:
+        """Send two independent one-notch wheel events inside the list box."""
+
+        if direction not in {"up", "down"}:
+            raise ValueError("direction 必须为 up 或 down")
+        backend = getattr(self.click_executor, "backend", None)
+        scroll = getattr(backend, "scroll", None)
+        if not callable(scroll):
+            raise SkillListWheelUnsupported("当前执行器不支持技能列表滚轮")
+        config = self._wheel_config()
+        left, top, width, height = self.ui_pack.box(
+            "task.alarm_skill.list",
+            self.EDITABLE_LIST_BOX,
+        )
+        point = NormalizedPoint(
+            float(left + width * 0.55),
+            float(top + height * 0.50),
+        )
+        self._before_action()
+        sleeper = self._sleeper()
+        events = max(1, int(config.wheel_events_per_step))
+        for index in range(events):
+            scroll(point, direction, amount=max(1, int(config.wheel_scroll_amount)))
+            if index + 1 < events:
+                sleeper(max(0.0, float(config.wheel_event_gap_seconds)))
+        self._sleep_after_motion()
+
+    def _wait_for_list_still(self):
+        waiter = ListStillnessWaiter(
+            self._capture_list_no_ocr,
+            self._list_image,
+            config=self._wheel_config(),
+            sleep=self._sleeper(),
+        )
+        self._last_stillness_waiter = waiter
+        return waiter.wait()
+
+    def _observe_stable_list_page(
+        self,
+        still_observation: TaskScreenObservation,
+    ) -> TaskScreenObservation:
+        observe = getattr(self.observer, "observe", None)
+        if not callable(observe):
+            raise SkillListWheelUnsupported("当前观察器不支持稳定页面整窗 OCR")
+        try:
+            observation = observe(
+                captured=still_observation.captured,
+                run_ocr=True,
+            )
+        except TypeError as exc:
+            raise SkillListWheelUnsupported(
+                "当前观察器不支持复用稳定截图的整窗 OCR"
+            ) from exc
+        if observation is None:
+            raise SkillListIntegrityError("稳定技能列表页面未返回 OCR 观察结果")
+        self.observation = observation
+        self._wheel_current_list_image = self._list_image(observation)
+        return observation
+
+    def _adopt_wheel_catalog(self, catalog, current_page_index: int) -> None:
+        self._wheel_catalog = catalog
+        self._wheel_current_page_index = int(current_page_index)
+        self._wheel_scan_enabled = True
+        self._all_offers = None
+        self._scanned_at_bottom = bool(catalog.reached_bottom)
+        self._wheel_current_list_image = self._list_image()
+
+    def disable_wheel_cache(self) -> None:
+        """Return to the legacy drag scan path after an integrity fallback."""
+
+        self._wheel_catalog = None
+        self._wheel_current_page_index = None
+        self._wheel_scan_enabled = False
+        self._all_offers = None
+        self._scanned_at_bottom = False
+        self._wheel_current_list_image = None
 
     def _event(self, kind: str, message: str, **details: object) -> None:
         event_log = getattr(self.observer, "event_log", None)
@@ -1072,6 +1206,72 @@ class SkillSelectionPageAdapter(
         )
         return self._all_offers
 
+    def scan_skill_catalog_wheel(self, *, force: bool = False):
+        """Explicit ending-skill wheel scan; alarm flow keeps drag scanning."""
+
+        if not force and self._wheel_catalog is not None:
+            return self._wheel_catalog
+        if self.description_omission is not DescriptionOmissionState.ON:
+            raise PageActionError("技能说明省略尚未处于 ON，不能执行滚轮列表扫描")
+        if not self._can_wheel():
+            raise SkillListWheelUnsupported("当前执行器不支持技能列表滚轮扫描")
+        config = self._wheel_config()
+        session = self.reader.create_scan_session()
+        wheel = WheelController(
+            getattr(self.click_executor, "backend", None),
+            self.ui_pack,
+            config=config,
+            point_name="task.alarm_skill.list",
+            sleep=self._sleeper(),
+            step_callback=self._wheel_step,
+        )
+        stillness = ListStillnessWaiter(
+            self._capture_list_no_ocr,
+            self._list_image,
+            config=config,
+            sleep=self._sleeper(),
+        )
+        self._last_stillness_waiter = stillness
+        scanner = SkillListWheelScanner(
+            session,
+            wheel,
+            stillness,
+            self._observe_stable_list_page,
+            self._list_image,
+            config=config,
+            event_log=getattr(self.observer, "event_log", None),
+        )
+        initial_observation = getattr(self, "observation", None)
+        if (
+            initial_observation is not None
+            and getattr(initial_observation, "ocr", None) is None
+        ):
+            initial_observation = None
+        try:
+            catalog = scanner.scan(initial_observation=initial_observation)
+        except Exception:
+            self._wheel_catalog = None
+            self._wheel_current_page_index = None
+            self._wheel_scan_enabled = False
+            raise
+        current_index = catalog.pages[-1].page_index if catalog.pages else 0
+        self._adopt_wheel_catalog(catalog, current_index)
+        for page in catalog.pages:
+            if page.skill_points_if_present is not None:
+                self.skill_points = page.skill_points_if_present
+                break
+        if catalog.pages:
+            self.decide_enabled = bool(catalog.pages[-1].decide_enabled)
+        self._event(
+            "task.skill_selection.wheel_catalog_ready",
+            "结局技能滚轮目录缓存已建立",
+            page_count=len(catalog.pages),
+            offer_count=len(catalog.offers),
+            reached_bottom=catalog.reached_bottom,
+            diagnostics=dict(catalog.diagnostics),
+        )
+        return catalog
+
     def refresh_offers(self, previous_offers=()):
         """Re-read the current page and merge it over the last known offers."""
 
@@ -1105,6 +1305,14 @@ class SkillSelectionPageAdapter(
 
         if self.description_omission is not DescriptionOmissionState.ON:
             return ()
+        if self._wheel_scan_enabled:
+            offers = self.scan_skill_catalog_wheel(force=True).offers
+            self._event(
+                "task.skill_selection.wheel_full_refresh_completed",
+                "已通过滚轮重新扫描完整技能列表",
+                offer_count=len(offers),
+            )
+            return offers
         if not self._can_drag():
             return self.offers
         self._all_offers = None
@@ -1119,6 +1327,8 @@ class SkillSelectionPageAdapter(
 
     @property
     def offers(self):
+        if self._wheel_catalog is not None:
+            return self._wheel_catalog.offers
         return self._scan_all_offers()
 
     def enable_description_omission(self) -> SkillSelectionPage:
@@ -1411,6 +1621,446 @@ class SkillSelectionPageAdapter(
         if page.page_kind == PageKind.SKILL_ACQUIRE_COMPLETE:
             page = cast(SkillAcquireCompletePage, page).close()
         self._scanned_at_bottom = False
+        return page, report
+
+    def _cached_target_occurrence(self, catalog, skill_id: str):
+        pages = catalog.pages_for_skill(skill_id)
+        current = self._wheel_current_page_index
+        entry = catalog.by_id.get(skill_id)
+        if entry is None or entry.offer.select_enabled is False:
+            return None
+        candidates: list[tuple[int, int, SkillListPageSnapshot]] = []
+        for page_index in pages:
+            if page_index < 0 or page_index >= len(catalog.pages):
+                continue
+            page = catalog.pages[page_index]
+            for row in page.confirmed_rows:
+                if row.identity.skill_id != skill_id:
+                    continue
+                if row.candidate.owned_if_present:
+                    continue
+                distance = abs(page_index - current) if current is not None else page_index
+                candidates.append((distance, -page_index, page))
+                break
+        if not candidates:
+            return None
+        return min(candidates, key=lambda item: (item[0], item[1]))[2]
+
+    def _navigate_to_cached_page(self, target_index: int) -> bool:
+        catalog = self._wheel_catalog
+        if (
+            catalog is None
+            or self._wheel_current_page_index is None
+            or target_index < 0
+            or target_index >= len(catalog.pages)
+        ):
+            return False
+        current_index = int(self._wheel_current_page_index)
+        current_image = (
+            self._wheel_current_list_image
+            if self._wheel_current_list_image is not None
+            else self._list_image()
+        )
+        observed_current = PageAnchorVerifier.identify(
+            catalog.pages,
+            current_image,
+            near_index=current_index,
+        )
+        if observed_current is not None:
+            current_index = int(observed_current.page_index)
+            self._wheel_current_page_index = current_index
+        if current_index == target_index:
+            page = catalog.pages[target_index]
+            if PageAnchorVerifier.matches(page, current_image):
+                return True
+            _still, image = self._wait_for_list_still()
+            self._wheel_current_list_image = image
+            return PageAnchorVerifier.matches(page, image)
+        sign = 1 if target_index > current_index else -1
+        attempts = abs(target_index - current_index) + 3
+        latest_image = None
+        while current_index != target_index and attempts > 0:
+            attempts -= 1
+            before = current_index
+            direction = "down" if sign > 0 else "up"
+            self._wheel_step(direction)
+            _still, image = self._wait_for_list_still()
+            latest_image = image
+            self._wheel_current_list_image = image
+            expected = before + sign
+            matched = PageAnchorVerifier.identify(
+                catalog.pages,
+                image,
+                near_index=expected,
+            )
+            if matched is None:
+                return False
+            current_index = int(matched.page_index)
+            self._wheel_current_page_index = current_index
+            if (target_index - current_index) * sign < 0:
+                return False
+        if current_index != target_index:
+            return False
+        return PageAnchorVerifier.matches(
+            catalog.pages[target_index],
+            latest_image
+            if latest_image is not None
+            else (
+                self._wheel_current_list_image
+                if self._wheel_current_list_image is not None
+                else self._list_image()
+            ),
+        )
+
+    def revalidate_cached_skill_buttons(
+        self,
+        skill_ids: Sequence[str],
+    ) -> tuple[str, ...]:
+        """Refresh cached + button state with OCR-free page navigation.
+
+        Ending upgrades can become clickable only after their prerequisite has
+        been learned. Rechecking that target page avoids a full catalog rescan
+        while still rejecting a stale disabled-button assumption.
+        """
+
+        catalog = self._wheel_catalog
+        if catalog is None or self._wheel_current_page_index is None:
+            raise SkillListCacheNavigationError("技能列表滚轮缓存尚未建立")
+        active_ids: list[str] = []
+        for skill_id in dict.fromkeys(str(item) for item in skill_ids if str(item or "").strip()):
+            entry = catalog.by_id.get(skill_id)
+            if entry is None or entry.offer.owned:
+                continue
+            current = int(self._wheel_current_page_index)
+            candidates: list[tuple[int, int, SkillListPageSnapshot, ScannedSkillRow]] = []
+            for page_index in catalog.pages_for_skill(skill_id):
+                if page_index < 0 or page_index >= len(catalog.pages):
+                    continue
+                page = catalog.pages[page_index]
+                for row in page.confirmed_rows:
+                    if row.identity.skill_id == skill_id and not row.candidate.owned_if_present:
+                        candidates.append(
+                            (
+                                abs(page_index - current),
+                                -page_index,
+                                page,
+                                row,
+                            )
+                        )
+                        break
+            if not candidates:
+                continue
+            _distance, _negative_index, page, row = min(
+                candidates,
+                key=lambda item: (item[0], item[1]),
+            )
+            if not self._navigate_to_cached_page(page.page_index):
+                raise SkillListCacheNavigationError(
+                    f"无法通过视觉锚点复查升级技能页：{page.page_index}"
+                )
+            still_observation, _image = self._wait_for_list_still()
+            if not PageAnchorVerifier.matches(page, _image):
+                raise SkillListCacheNavigationError(
+                    f"复查升级技能时页面锚点失效：{page.page_index}"
+                )
+            if still_observation.bgr is None:
+                raise SkillListCacheNavigationError("复查按钮状态时缺少稳定截图")
+            self._wheel_current_list_image = _image
+            enabled = bool(
+                select_button_active(
+                    still_observation.bgr,
+                    row.state.select_point,
+                    layout=self.reader.layout,
+                )
+            )
+            old = entry.offer
+            update = SkillOffer(
+                skill_id=old.skill_id,
+                name=old.name,
+                hint_level=old.hint_level,
+                price=old.price,
+                available=bool(not old.owned and old.price > 0),
+                owned=old.owned,
+                selected=old.selected,
+                select_enabled=enabled,
+            )
+            self._wheel_catalog = update_catalog_offers(
+                self._wheel_catalog,
+                (update,),
+            )
+            catalog = self._wheel_catalog
+            if enabled:
+                active_ids.append(skill_id)
+        return tuple(active_ids)
+
+    @staticmethod
+    def _legacy_row_from_scanned(row, *, price: int | None = None) -> SkillOfferRow:
+        offer = row.state.offer
+        if price is not None:
+            offer = SkillOffer(
+                skill_id=offer.skill_id,
+                name=offer.name,
+                hint_level=offer.hint_level,
+                price=int(price),
+                available=offer.available,
+                owned=offer.owned,
+                selected=offer.selected,
+                select_enabled=offer.select_enabled,
+            )
+        return SkillOfferRow(
+            offer=offer,
+            click_point=row.state.click_point,
+            select_point=row.state.select_point,
+            select_enabled=row.state.select_enabled,
+        )
+
+    def acquire_with_report_cached(
+        self,
+        skill_ids: Sequence[str],
+        *,
+        start_from_current: bool = True,
+    ) -> tuple[TaskPage, SkillAcquireReport]:
+        """Ending-skill batch acquisition through verified cached list pages."""
+
+        if self.description_omission is not DescriptionOmissionState.ON:
+            raise PageActionError("技能说明省略尚未处于 ON，不能使用缓存批量学习")
+        if self._wheel_catalog is None or self._wheel_current_page_index is None:
+            raise SkillListCacheNavigationError("技能列表滚轮缓存尚未建立")
+        if not start_from_current and not self._navigate_to_cached_page(0):
+            raise SkillListCacheNavigationError("无法通过视觉锚点回到缓存列表顶部")
+        catalog = self._wheel_catalog
+        requested = tuple(
+            dict.fromkeys(
+                str(skill_id)
+                for skill_id in skill_ids
+                if str(skill_id or "").strip()
+            )
+        )
+        report = SkillAcquireReport(requested_ids=requested)
+        if not requested:
+            self.last_acquire_report = report
+            return self, report
+
+        selected_ids: list[str] = []
+        grouped: dict[int, list[tuple[str, ScannedSkillRow, int]]] = {}
+        for skill_id in requested:
+            entry = catalog.by_id.get(skill_id)
+            if entry is None:
+                report.skipped[skill_id] = "not_found"
+                continue
+            if entry.offer.selected:
+                selected_ids.append(skill_id)
+                continue
+            if entry.offer.owned:
+                report.skipped[skill_id] = "already_owned"
+                continue
+            if int(entry.offer.price or 0) <= 0:
+                report.skipped[skill_id] = "price_unavailable"
+                continue
+            page = self._cached_target_occurrence(catalog, skill_id)
+            if page is None:
+                report.skipped[skill_id] = "button_disabled"
+                continue
+            row = next(
+                row
+                for row in page.confirmed_rows
+                if row.identity.skill_id == skill_id
+            )
+            grouped.setdefault(page.page_index, []).append(
+                (skill_id, row, int(entry.offer.price))
+            )
+
+        current_index = int(self._wheel_current_page_index)
+        page_order = sorted(
+            grouped,
+            key=lambda page_index: (abs(page_index - current_index), -page_index),
+        )
+        verified_pages = 0
+        for page_index in page_order:
+            if not grouped[page_index]:
+                continue
+            ordered_targets = sorted(
+                grouped[page_index],
+                key=lambda item: (
+                    -float(item[1].candidate.select_point[1]),
+                    item[0],
+                ),
+            )
+            budget = self.skill_points
+            planned: list[tuple[str, ScannedSkillRow, int]] = []
+            for skill_id, row, price in ordered_targets:
+                if budget is not None and price > budget:
+                    report.skipped[skill_id] = "insufficient_points"
+                    continue
+                planned.append((skill_id, row, price))
+                if budget is not None:
+                    budget -= price
+            if not planned:
+                continue
+            if not self._navigate_to_cached_page(page_index):
+                raise SkillListCacheNavigationError(
+                    f"无法通过视觉锚点确认缓存技能页：{page_index}"
+                )
+            before_points = self.skill_points
+            clicked: list[tuple[str, ScannedSkillRow, int]] = []
+            for skill_id, row, price in planned:
+                point = row.state.select_point
+                self._click_normalized_without_refresh(
+                    point[0],
+                    point[1],
+                    action_id="task.skill_selection.select",
+                    label=f"学习技能：{row.identity.display_name}",
+                )
+                self._sleep_after_motion()
+                clicked.append((skill_id, row, price))
+            if not clicked:
+                continue
+
+            still_observation, _still_image = self._wait_for_list_still()
+            after_observation = self._observe_stable_list_page(still_observation)
+            verification_session = self.reader.create_scan_session()
+            after_page = verification_session.parse_page(
+                after_observation,
+                page_index,
+                allow_price_fallback=False,
+                allow_price_cache=False,
+            )
+            verified_pages += 1
+            self.decide_enabled = bool(after_page.decide_enabled)
+            after_rows = {
+                row.identity.skill_id: row for row in after_page.confirmed_rows
+            }
+            after_points = after_page.skill_points_if_present
+            expected_total = sum(price for _sid, _row, price in clicked)
+            points_drop = (
+                int(before_points) - int(after_points)
+                if before_points is not None and after_points is not None
+                else None
+            )
+            points_prove_batch = bool(
+                points_drop is not None
+                and points_drop == expected_total
+                and after_page.decide_enabled
+            )
+            verified_here: list[tuple[str, ScannedSkillRow, int]] = []
+            for skill_id, original_row, price in clicked:
+                after_row = after_rows.get(skill_id)
+                if (
+                    after_row is not None
+                    and after_row.state.offer.selected
+                ) or points_prove_batch:
+                    verified_here.append((skill_id, original_row, price))
+                    continue
+                self.observation = after_observation
+                fallback_row = (
+                    self._legacy_row_from_scanned(after_row)
+                    if after_row is not None
+                    else self._legacy_row_from_scanned(original_row, price=price)
+                )
+                if self._click_and_verify_select(
+                    skill_id,
+                    fallback_row,
+                    action_id="task.skill_selection.select",
+                ):
+                    verified_here.append((skill_id, original_row, price))
+                else:
+                    report.skipped[skill_id] = "unverified"
+            for skill_id, _row, _price in verified_here:
+                if skill_id not in selected_ids:
+                    selected_ids.append(skill_id)
+            visible_updates = [row.state.offer for row in after_page.confirmed_rows]
+            if visible_updates:
+                self._wheel_catalog = update_catalog_offers(
+                    self._wheel_catalog,
+                    visible_updates,
+                )
+            if after_points is not None:
+                self.skill_points = int(after_points)
+            elif before_points is not None:
+                verified_price = sum(price for _sid, _row, price in verified_here)
+                self.skill_points = max(0, int(before_points) - verified_price)
+            catalog = self._wheel_catalog
+
+        report.selected_ids = tuple(selected_ids)
+        report.search_direction = "cached"
+        if not report.selected_ids:
+            self.last_acquire_report = report
+            self._event(
+                "task.skill_selection.nothing_selected",
+                "缓存批量没有可学习的技能，未点击决定",
+                requested_ids=list(requested),
+                skipped=dict(report.skipped),
+                verified_pages=verified_pages,
+            )
+            return self, report
+        if not self.decide_enabled:
+            still_observation, _image = self._wait_for_list_still()
+            refreshed = self._observe_stable_list_page(still_observation)
+            refreshed_page = self.reader.create_scan_session().parse_page(
+                refreshed,
+                int(self._wheel_current_page_index or 0),
+                allow_price_fallback=False,
+                allow_price_cache=False,
+            )
+            self.decide_enabled = bool(refreshed_page.decide_enabled)
+        if not self.decide_enabled:
+            self._event(
+                "task.skill_selection.decide_disabled",
+                "缓存批次已选技能但决定按钮仍为灰色，未点击决定",
+                skill_ids=list(report.selected_ids),
+                skill_points=self.skill_points,
+            )
+            raise PageActionError("技能已选但决定按钮仍为灰色，未点击决定")
+
+        page = self._click_pack_or_default(
+            "task.skill_selection.decide",
+            (0.358, 0.945),
+            "task.skill_selection.decide",
+            "确认本批已选技能",
+        )
+        if page.page_kind == PageKind.SKILL_ACQUIRE_CONFIRM:
+            page = cast(SkillAcquireConfirmPage, page).confirm_acquire()
+        if page.page_kind == PageKind.SKILL_ACQUIRE_COMPLETE:
+            page = cast(SkillAcquireCompletePage, page).close()
+        confirmed_catalog = self._wheel_catalog or catalog
+        updates: list[SkillOffer] = []
+        for skill_id in report.selected_ids:
+            entry = confirmed_catalog.by_id.get(skill_id)
+            if entry is None:
+                continue
+            old = entry.offer
+            updates.append(
+                SkillOffer(
+                    skill_id=old.skill_id,
+                    name=old.name,
+                    hint_level=old.hint_level,
+                    price=old.price,
+                    available=False,
+                    owned=True,
+                    selected=False,
+                    select_enabled=False,
+                )
+            )
+        confirmed_catalog = update_catalog_offers(confirmed_catalog, updates)
+        self._wheel_catalog = confirmed_catalog
+        adopt = getattr(page, "_adopt_wheel_catalog", None)
+        if callable(adopt):
+            adopt(
+                confirmed_catalog,
+                int(self._wheel_current_page_index or 0),
+            )
+            if self.skill_points is not None:
+                page.skill_points = self.skill_points
+        self._event(
+            "task.skill_selection.cached_acquire_completed",
+            "已通过缓存页面完成结局技能批次学习",
+            requested_ids=list(requested),
+            selected_ids=list(report.selected_ids),
+            skipped=dict(report.skipped),
+            verified_pages=verified_pages,
+            skill_points=self.skill_points,
+        )
+        self.last_acquire_report = report
         return page, report
 
     def leave_without_learning(self) -> AlarmDialogPage:
@@ -2040,12 +2690,18 @@ class TaskPageFactory:
         registry: dict[str, type[TaskPageAdapterBase]] | None = None,
         skill_ids_by_name: Mapping[str, str] | None = None,
         factor_ids_by_name: Mapping[str, str] | None = None,
+        name_refiner=None,
+        name_refiner_shadow: bool = False,
+        learning_collector=None,
     ) -> None:
         self.observer = observer
         self.click_executor = click_executor
         self.ui_pack = ui_pack
         self.skill_ids_by_name = dict(skill_ids_by_name or {})
         self.factor_ids_by_name = dict(factor_ids_by_name or {})
+        self.name_refiner = name_refiner
+        self.name_refiner_shadow = bool(name_refiner_shadow)
+        self.learning_collector = learning_collector
         self.registry: dict[str, type[TaskPageAdapterBase]] = {
             PageKind.HOME: HomePageAdapter,
             PageKind.HOME_MENU: HomePageAdapter,
@@ -2104,6 +2760,9 @@ class TaskPageFactory:
         kwargs: dict[str, object] = {}
         if adapter_type is SkillSelectionPageAdapter:
             kwargs["skill_ids_by_name"] = self.skill_ids_by_name
+            kwargs["name_refiner"] = self.name_refiner
+            kwargs["name_refiner_shadow"] = self.name_refiner_shadow
+            kwargs["learning_collector"] = self.learning_collector
         elif adapter_type is RegainedFactorPageAdapter:
             kwargs["factor_ids_by_name"] = self.factor_ids_by_name
         return cast(

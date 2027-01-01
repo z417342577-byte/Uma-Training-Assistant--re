@@ -236,11 +236,21 @@ class AlarmRetryHandler:
 
         try:
             initial_kind = initial_page.page_kind
+            skill_page_override: SkillSelectionPage | None = None
+            dialog: AlarmDialogPage | None = None
             if initial_kind in self.FIRST_PLACE_PAGES:
                 return TaskModuleResult("not_required", "rematch_not_needed_first_place")
-            if initial_kind not in {PageKind.ALARM_FAILURE, PageKind.ALARM_DIALOG}:
+            if initial_kind == PageKind.SKILL_SELECTION:
+                skill_page_override = cast(SkillSelectionPage, initial_page)
+            if initial_kind not in {
+                PageKind.ALARM_FAILURE,
+                PageKind.ALARM_DIALOG,
+                PageKind.SKILL_SELECTION,
+            }:
                 return TaskModuleResult("not_required", "alarm_failure_page_not_present")
-            if self.max_alarm_per_run <= 0 or self.alarms_used >= self.max_alarm_per_run:
+            if skill_page_override is None and (
+                self.max_alarm_per_run <= 0 or self.alarms_used >= self.max_alarm_per_run
+            ):
                 decision_reason = (
                     "alarm_retry_disabled"
                     if self.max_alarm_per_run <= 0
@@ -271,15 +281,24 @@ class AlarmRetryHandler:
                     self._event(reason, steps=steps, page_kind=opened_dialog.page_kind)
                     return TaskModuleResult("paused", reason, steps=steps)
                 dialog = cast(AlarmDialogPage, opened_dialog)
-            else:
+            elif initial_kind == PageKind.ALARM_DIALOG:
                 dialog = cast(AlarmDialogPage, initial_page)
 
             while True:
                 priority_levels = self._preset_priority_levels()
                 if priority_levels:
-                    self._checkpoint("alarm_retry:open_skill_page")
-                    skill_page = dialog.open_skill_page()
-                    steps.append("open_skill_page")
+                    if skill_page_override is not None:
+                        skill_page = skill_page_override
+                        skill_page_override = None
+                        steps.append("resume_skill_page")
+                    else:
+                        if dialog is None:
+                            reason = "恢复技能页时缺少闹钟确认框上下文"
+                            self._event(reason, steps=steps)
+                            return TaskModuleResult("paused", reason, steps=steps)
+                        self._checkpoint("alarm_retry:open_skill_page")
+                        skill_page = dialog.open_skill_page()
+                        steps.append("open_skill_page")
                     if skill_page.page_kind != PageKind.SKILL_SELECTION:
                         reason = "未进入技能学习页面"
                         self._event(reason, steps=steps, page_kind=skill_page.page_kind)
@@ -382,6 +401,10 @@ class AlarmRetryHandler:
                             self._event(reason, steps=steps, page_kind=dialog.page_kind)
                             return TaskModuleResult("paused", reason, steps=steps)
 
+                if dialog is None:
+                    reason = "闹钟技能处理完成但缺少闹钟确认框上下文"
+                    self._event(reason, steps=steps)
+                    return TaskModuleResult("paused", reason, steps=steps)
                 if self.alarms_used >= self.max_alarm_per_run:
                     return self._continue_without_rematch(
                         dialog,
@@ -392,8 +415,9 @@ class AlarmRetryHandler:
                     )
 
                 self._checkpoint("alarm_retry:rematch")
-                if dialog.page_kind != PageKind.ALARM_DIALOG:
-                    reason = f"执行闹钟重赛前页面不是 ALARM_DIALOG：{dialog.page_kind}"
+                if dialog is None or dialog.page_kind != PageKind.ALARM_DIALOG:
+                    actual_kind = getattr(dialog, "page_kind", "unknown")
+                    reason = f"执行闹钟重赛前页面不是 ALARM_DIALOG：{actual_kind}"
                     self._event(reason, steps=steps, page_kind=dialog.page_kind)
                     return TaskModuleResult("paused", reason, steps=steps)
                 result_page = dialog.rematch()

@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "protocol_version": 1,
+  "model_version": "symbol-cnn-v1+rapid-japan-ppocrv4-mobile",
+  "runtime": {
+    "mode": "isolated_process",
+    "intra_op_num_threads": 2,
+    "inter_op_num_threads": 1,
+    "offline_only": true
+  },
+  "min_text_confidence": 0.35,
+  "rapid": {
+    "model_id": "japan_PP-OCRv4_rec_mobile",
+    "path": "models/rapid/japan_PP-OCRv4_rec_mobile.onnx",
+    "sha256": "e1075a67dba758ecfc7ebc78a10ae61c95ac8fb66a9c86fab5541e33f085cb7a",
+    "size": 9753335
+  },
+  "symbol": {
+    "model_id": "symbol-cnn-v1",
+    "path": "models/symbol/symbol-cnn.onnx",
+    "sha256": "e5973856adadb4ed9a209b651a2bbf7965a55f99345a72b08dd84553a818be59",
+    "size": 132218,
+    "input_size": 28,
+    "classes": ["none", "○", "◎", "×"],
+    "min_confidence": 0.80,
+    "preprocessing": "dominant-background-tail-v1"
+  },
+  "licenses": [
+    "licenses/RapidOCR-LICENSE.txt",
+    "licenses/RapidOCR-MODEL_LICENSES.md",
+    "licenses/Symbol-Model-NOTICE.txt"
+  ]
+}

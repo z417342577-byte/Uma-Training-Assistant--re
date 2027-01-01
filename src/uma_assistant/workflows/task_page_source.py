@@ -54,6 +54,9 @@ class ObservedTaskPageSource:
         unknown_page_poll_interval_seconds: float = 1.0,
         skill_ids_by_name: Mapping[str, str] | None = None,
         factor_ids_by_name: Mapping[str, str] | None = None,
+        name_refiner=None,
+        name_refiner_shadow: bool = False,
+        learning_collector=None,
         control=None,
         event_log=None,
         sleep=time.sleep,
@@ -90,6 +93,7 @@ class ObservedTaskPageSource:
             loading_timeout_seconds=loading_timeout_seconds,
             loading_poll_interval_seconds=loading_poll_interval_seconds,
             sleep=sleep,
+            clock=clock,
         )
         self.watcher = watcher or AutoInterventionWatcher(
             backend,
@@ -109,6 +113,9 @@ class ObservedTaskPageSource:
             ui_pack,
             skill_ids_by_name=skill_ids_by_name,
             factor_ids_by_name=factor_ids_by_name,
+            name_refiner=name_refiner,
+            name_refiner_shadow=name_refiner_shadow,
+            learning_collector=learning_collector,
         )
 
     def _event(self, kind: str, message: str, **details) -> None:
@@ -118,6 +125,19 @@ class ObservedTaskPageSource:
     def _checkpoint(self, name: str) -> None:
         if self.control is not None:
             self.control.checkpoint(name)
+
+    def _active_clock(self) -> float:
+        now = float(self.clock())
+        if self.control is None:
+            return now
+        snapshot = getattr(self.control, "snapshot", None)
+        if not callable(snapshot):
+            return now
+        try:
+            paused_seconds = max(0.0, float(getattr(snapshot(), "paused_seconds", 0.0)))
+        except Exception:
+            return now
+        return now - paused_seconds
 
     def _page_from_observation(self, observation, classification=None) -> TaskPage:
         if classification is None:
@@ -153,7 +173,7 @@ class ObservedTaskPageSource:
     def _observe_classified(self, captured=None, *, bgr=None, anchor_hit=None):
         """Wait through blank/black transitions that have no loading text yet."""
 
-        deadline = time.monotonic() + self.unknown_page_timeout_seconds
+        deadline = self._active_clock() + self.unknown_page_timeout_seconds
         current_capture = captured
         current_bgr = bgr
         current_anchor = anchor_hit
@@ -174,7 +194,7 @@ class ObservedTaskPageSource:
                         page_kind=classification.page_kind,
                     )
                 return observation, classification
-            if time.monotonic() >= deadline:
+            if self._active_clock() >= deadline:
                 return observation, classification
             waits += 1
             self._checkpoint("task_page_source:transition_wait")
@@ -214,7 +234,7 @@ class ObservedTaskPageSource:
             str(previous_substate or ""),
         )
         accepted = {str(item) for item in (accepted_page_kinds or ()) if str(item or "")}
-        deadline = time.monotonic() + self.unknown_page_timeout_seconds
+        deadline = self._active_clock() + self.unknown_page_timeout_seconds
         waits = 0
         while True:
             observation = self._observe_stable()
@@ -244,7 +264,7 @@ class ObservedTaskPageSource:
                     same_page_kind_transition=same_kind_transition,
                 )
                 return self.factory.create(observation, classification, self)
-            if time.monotonic() >= deadline:
+            if self._active_clock() >= deadline:
                 reason = (
                     f"页面动作后超时，仍停留在 {classification.page_kind or '未知过渡画面'}"
                     if classification.known
@@ -352,7 +372,7 @@ class ObservedTaskPageSource:
         """
 
         previous_signature = (str(previous_page_kind or ""), "")
-        deadline = time.monotonic() + self.unknown_page_timeout_seconds
+        deadline = self._active_clock() + self.unknown_page_timeout_seconds
         click_limit = max(0, int(max_progress_clicks))
         waits = 0
         clicks = 0
@@ -375,7 +395,7 @@ class ObservedTaskPageSource:
                         substate=classification.substate,
                     )
                 return self.factory.create(observation, classification, self)
-            if time.monotonic() >= deadline:
+            if self._active_clock() >= deadline:
                 reason = (
                     f"页面动作后超时，仍停留在 {classification.page_kind or '未知过渡画面'}"
                     if classification.known
@@ -526,7 +546,7 @@ class ObservedTaskPageSource:
             if timeout_seconds is None
             else max(0.0, float(timeout_seconds))
         )
-        started = float(self.clock())
+        started = self._active_clock()
         deadline = started + timeout
         active_outcomes = {
             PageKind.TRAINING_ACTIVE,
@@ -541,7 +561,7 @@ class ObservedTaskPageSource:
         while True:
             observation = self._observe_stable()
             classification = self.classifier.classify(observation)
-            now = float(self.clock())
+            now = self._active_clock()
             kind = classification.page_kind if classification.known else ""
             acceptable = kind in active_outcomes or (
                 kind == PageKind.ALARM_FAILURE and now - started >= guard

@@ -544,6 +544,49 @@ class AlarmRetryTests(unittest.TestCase):
             ],
         )
 
+    def test_resume_from_skill_selection_continues_alarm_batch(self) -> None:
+        actions: list[tuple] = []
+
+        class DialogPage:
+            page_kind = PageKind.ALARM_DIALOG
+
+            def rematch(self):
+                actions.append(("rematch",))
+                return SimplePage(PageKind.TRAINING_ACTIVE)
+
+        dialog = DialogPage()
+
+        class SkillPage:
+            page_kind = PageKind.SKILL_SELECTION
+            skill_points = 120
+            description_omission = DescriptionOmissionState.ON
+            offers = (
+                SkillOffer("skill_s1", "技能一", 5, 80),
+                SkillOffer("skill_s3", "技能三", 4, 30),
+            )
+
+            def acquire(self, skill_ids):
+                actions.append(("acquire", tuple(skill_ids)))
+                return dialog
+
+            def leave_without_learning(self):
+                raise AssertionError("恢复技能页后应直接继续该批次")
+
+        result = AlarmRetryHandler(
+            self._preset(),
+            max_alarm_per_run=5,
+            alarms_used=1,
+        ).run(SkillPage())
+
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.steps[0], "resume_skill_page")
+        self.assertEqual(result.details["learned_skill_ids"], ["skill_s1", "skill_s3"])
+        self.assertEqual(result.details["alarms_used"], 2)
+        self.assertEqual(
+            actions,
+            [("acquire", ("skill_s1", "skill_s3")), ("rematch",)],
+        )
+
     def test_alarm_skill_batch_starts_from_scanned_bottom_and_skips_missing(self) -> None:
         actions: list[tuple] = []
 
@@ -1146,7 +1189,7 @@ class EndingSkillTests(unittest.TestCase):
             [
                 ("open",),
                 ("acquire_batch", ("base", "gold1", "gold2"), True),
-                ("acquire_batch", ("evolve1",), False),
+                ("acquire_batch", ("evolve1",), True),
                 ("back",),
             ],
         )
@@ -1752,6 +1795,190 @@ class EndingSkillTests(unittest.TestCase):
                 ("back",),
             ],
         )
+
+    def test_retries_not_found_ending_skill_after_full_refresh_rediscovers_it(self) -> None:
+        actions: list[tuple] = []
+
+        class SkillPage:
+            page_kind = PageKind.SKILL_SELECTION
+            skill_points = 500
+
+            def __init__(self) -> None:
+                self.full_refreshed = False
+                self.base_owned = False
+
+            @property
+            def offers(self):
+                return (
+                    SkillOffer("base", "base", 1, 100, owned=self.base_owned),
+                    SkillOffer("late", "末脚", 1, 100),
+                )
+
+            def refresh_offers(self, previous_offers=()):
+                return tuple(previous_offers)
+
+            def refresh_all_offers(self):
+                self.full_refreshed = True
+                actions.append(("full_refresh",))
+                return self.offers
+
+            def acquire_with_report(self, skill_ids, *, start_from_current=False):
+                ids = tuple(skill_ids)
+                actions.append(("acquire_batch", ids, bool(start_from_current)))
+                selected = []
+                skipped = {}
+                for skill_id in ids:
+                    if skill_id == "late" and not self.full_refreshed:
+                        skipped[skill_id] = "not_found"
+                    else:
+                        selected.append(skill_id)
+                        self.skill_points -= 100
+                        if skill_id == "base":
+                            self.base_owned = True
+                return self, SkillAcquireReport(
+                    requested_ids=ids,
+                    selected_ids=tuple(selected),
+                    skipped=skipped,
+                )
+
+            def back_to_completion_confirm(self):
+                actions.append(("back",))
+                return SimplePage(PageKind.COMPLETION_CONFIRM)
+
+        class CompletionPage:
+            page_kind = PageKind.COMPLETION_CONFIRM
+
+            def open_ending_skills(self):
+                actions.append(("open",))
+                return SkillPage()
+
+        preset = EndingSkillPreset(
+            preset_id="p",
+            account_id="account",
+            name="结局技能",
+            enabled=True,
+            rules=[
+                SkillPresetRule("base", "base", priority=1, stage_level=1, kind="purchase"),
+                SkillPresetRule("late", "末脚", priority=1, stage_level=1, kind="purchase"),
+            ],
+        )
+
+        result = EndingSkillHandler(preset).run(CompletionPage())
+
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.details["learned_skill_ids"], ["base", "late"])
+        self.assertEqual(result.details["skipped_reasons"], {})
+        self.assertEqual(
+            actions,
+            [
+                ("open",),
+                ("acquire_batch", ("base", "late"), True),
+                ("full_refresh",),
+                ("acquire_batch", ("late",), True),
+                ("back",),
+            ],
+        )
+
+    def test_retries_not_found_skill_when_upgrade_refresh_rediscovers_it(self) -> None:
+        actions: list[tuple] = []
+
+        class SkillPage:
+            page_kind = PageKind.SKILL_SELECTION
+            skill_points = 500
+
+            def __init__(self) -> None:
+                self.full_refreshed = False
+                self.owned: set[str] = set()
+
+            @property
+            def offers(self):
+                result = [
+                    SkillOffer("base", "base", 1, 100, owned="base" in self.owned),
+                    SkillOffer(
+                        "late",
+                        "末脚",
+                        1,
+                        100,
+                        owned="late" in self.owned,
+                        select_enabled="late" not in self.owned,
+                    ),
+                ]
+                if self.full_refreshed:
+                    result.append(
+                        SkillOffer(
+                            "evolve",
+                            "base",
+                            1,
+                            100,
+                            owned="evolve" in self.owned,
+                            select_enabled="evolve" not in self.owned,
+                        )
+                    )
+                return tuple(result)
+
+            def refresh_offers(self, previous_offers=()):
+                return self.offers
+
+            def refresh_all_offers(self):
+                self.full_refreshed = True
+                actions.append(("full_refresh",))
+                return self.offers
+
+            def acquire_with_report(self, skill_ids, *, start_from_current=False):
+                ids = tuple(skill_ids)
+                actions.append(("acquire_batch", ids, bool(start_from_current)))
+                selected = []
+                skipped = {}
+                for skill_id in ids:
+                    if skill_id == "late" and not self.full_refreshed:
+                        skipped[skill_id] = "not_found"
+                        continue
+                    selected.append(skill_id)
+                    self.owned.add(skill_id)
+                    self.skill_points -= 100
+                return self, SkillAcquireReport(
+                    requested_ids=ids,
+                    selected_ids=tuple(selected),
+                    skipped=skipped,
+                )
+
+            def back_to_completion_confirm(self):
+                actions.append(("back",))
+                return SimplePage(PageKind.COMPLETION_CONFIRM)
+
+        class CompletionPage:
+            page_kind = PageKind.COMPLETION_CONFIRM
+
+            def open_ending_skills(self):
+                actions.append(("open",))
+                return SkillPage()
+
+        preset = EndingSkillPreset(
+            preset_id="p",
+            account_id="account",
+            name="结局技能",
+            enabled=True,
+            rules=[
+                SkillPresetRule("base", "base", priority=1, stage_level=1, kind="purchase"),
+                SkillPresetRule("late", "末脚", priority=1, stage_level=1, kind="purchase"),
+                SkillPresetRule(
+                    "evolve",
+                    "base",
+                    priority=1,
+                    stage_level=1,
+                    kind="upgrade",
+                    upgrade_from_id="base",
+                ),
+            ],
+        )
+
+        result = EndingSkillHandler(preset).run(CompletionPage())
+
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.details["learned_skill_ids"], ["base", "late"])
+        self.assertEqual(result.details["upgraded_skill_ids"], ["evolve"])
+        self.assertEqual(result.details["skipped_reasons"], {})
+        self.assertIn(("full_refresh",), actions)
 
     def test_returns_not_required_when_preset_is_disabled(self) -> None:
         preset = EndingSkillPreset("p", "a", "空方案", enabled=False)

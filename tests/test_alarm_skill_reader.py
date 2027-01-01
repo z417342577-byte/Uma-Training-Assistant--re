@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 
 from uma_assistant.devices.base import CapturedViewport
+from uma_assistant.recognition.skill_refiner import SkillRefinementResult
 from uma_assistant.recognition.windows_ocr import OcrLine, OcrResult, OcrWord
 from uma_assistant.workflows.alarm_skill_reader import (
     AlarmSkillCompactReader,
@@ -96,6 +97,27 @@ class _FocusedOcrEngine:
             width,
             height,
             [OcrLine(text, [OcrWord(text, 0.0, 0.0, float(width), float(height))]) for text in texts],
+        )
+
+
+class _FakeNameRefiner:
+    def __init__(self, candidates: list[str], *, symbol: str = "none") -> None:
+        self.candidates = tuple(candidates)
+        self.symbol = symbol
+        self.calls: list[object] = []
+
+    def refine(self, request):
+        self.calls.append(request)
+        return SkillRefinementResult(
+            status="ok",
+            candidates=self.candidates,
+            raw_text=self.candidates[0] if self.candidates else "",
+            body_text=self.candidates[0][:-1] if self.candidates else "",
+            symbol=self.symbol,
+            symbol_confidence=0.99,
+            text_confidence=0.98,
+            model_version="test-model",
+            elapsed_ms=1.0,
         )
 
 
@@ -284,7 +306,7 @@ class AlarmSkillCompactReaderTests(unittest.TestCase):
         self.assertFalse(winter.offer.available)
         self.assertFalse(winter.select_enabled)
 
-    def test_focused_name_ocr_recovers_winter_from_kaku_confusion(self) -> None:
+    def test_refiner_recovers_winter_from_kaku_confusion(self) -> None:
         image = np.zeros((562, 1000, 3), dtype=np.uint8)
         image[335:362, 403:428] = (45, 200, 130)
         observation = _observation(
@@ -299,6 +321,7 @@ class AlarmSkillCompactReaderTests(unittest.TestCase):
             bgr=image,
         )
         engine = _FocusedOcrEngine(["各ウマ娘◎"])
+        refiner = _FakeNameRefiner(["冬ウマ娘◎"], symbol="◎")
         reader = AlarmSkillCompactReader(
             skill_ids_by_name={
                 "冬ウマ娘◎": "skill_200201",
@@ -307,14 +330,72 @@ class AlarmSkillCompactReaderTests(unittest.TestCase):
             },
             ocr_engine=engine,
             ocr_work_dir=self.work_dir,
+            name_refiner=refiner,
         )
 
         snapshot = reader.read(observation)
 
         self.assertEqual(snapshot.offers[0].skill_id, "skill_200201")
+        self.assertEqual(snapshot.offers[0].name, "冬ウマ娘◎")
         self.assertEqual(snapshot.offers[0].price, 66)
+        self.assertEqual(len(refiner.calls), 1)
+        self.assertEqual(engine.calls, [])
 
-    def test_relaxed_fuzzy_match_maps_clear_ocr_name_errors(self) -> None:
+    def test_refiner_uses_canonical_catalog_display_name(self) -> None:
+        image = np.zeros((562, 1000, 3), dtype=np.uint8)
+        image[280:307, 403:428] = (45, 200, 130)
+        observation = _observation(
+            [
+                _line("現在のスキルPt", 270, 175, 110),
+                _line("89", 380, 180, 35),
+                _line("説明省略ON", 155, 430, 90),
+                _line("レースの真?・力", 200, 275, 130),
+                _line("ヒントLv最大", 380, 267, 90),
+                _line("108", 390, 287, 25),
+            ],
+            bgr=image,
+        )
+        reader = AlarmSkillCompactReader(
+            skill_ids_by_name={"レースの真髄・力": "skill_210111"},
+            name_refiner=_FakeNameRefiner(["レースの真髄・カ"]),
+        )
+
+        snapshot = reader.read(observation)
+
+        self.assertEqual(snapshot.offers[0].skill_id, "skill_210111")
+        self.assertEqual(snapshot.offers[0].name, "レースの真髄・力")
+
+    def test_refiner_does_not_map_kaku_uma_to_winter(self) -> None:
+        image = np.zeros((562, 1000, 3), dtype=np.uint8)
+        image[280:307, 403:428] = (45, 200, 130)
+        observation = _observation(
+            [
+                _line("現在のスキルPt", 270, 175, 110),
+                _line("89", 380, 180, 35),
+                _line("説明省略ON", 155, 430, 90),
+                _line("各ウマ娘○", 200, 275, 110),
+                _line("ヒントLv最大", 380, 267, 90),
+                _line("108", 390, 287, 25),
+            ],
+            bgr=image,
+        )
+        reader = AlarmSkillCompactReader(
+            skill_ids_by_name={
+                "冬ウマ娘○": "skill_200202",
+                "夏ウマ娘○": "skill_200182",
+                "秋ウマ娘○": "skill_200192",
+            },
+            name_refiner=_FakeNameRefiner(["各ウマ娘○"]),
+        )
+
+        snapshot = reader.read(observation)
+
+        self.assertNotIn(
+            snapshot.offers[0].skill_id,
+            {"skill_200202", "skill_200182", "skill_200192"},
+        )
+
+    def test_strict_name_match_rejects_fuzzy_ocr_variants(self) -> None:
         observation = _observation(
             [
                 _line("現在のスキルPt", 270, 175, 110),
@@ -335,7 +416,7 @@ class AlarmSkillCompactReaderTests(unittest.TestCase):
 
         snapshot = reader.read(observation)
 
-        self.assertEqual(snapshot.offers[0].skill_id, "skill_210402")
+        self.assertEqual(snapshot.offers[0].skill_id, "破方の評び声")
         self.assertEqual(snapshot.offers[0].price, 140)
 
     def test_relaxed_fuzzy_match_rejects_ambiguous_candidates(self) -> None:
@@ -370,23 +451,23 @@ class AlarmSkillCompactReaderTests(unittest.TestCase):
         )
 
         self.assertEqual(
-            reader._resolve_skill_id("国吽の評吸", allow_relaxed=False),
+            reader._resolve_skill_id("国吽の評吸"),
             "国吽の評吸",
         )
         self.assertEqual(
-            reader._resolve_skill_id("長いなし", allow_relaxed=False),
+            reader._resolve_skill_id("長いなし"),
             "長いなし",
         )
 
         reader.set_target_skill_ids(["skill_204322", "skill_204412"])
 
         self.assertEqual(
-            reader._resolve_skill_id("国吽の評吸", allow_relaxed=False),
-            "skill_204322",
+            reader._resolve_skill_id("国吽の評吸"),
+            "国吽の評吸",
         )
         self.assertEqual(
-            reader._resolve_skill_id("長いなし", allow_relaxed=False),
-            "skill_204412",
+            reader._resolve_skill_id("長いなし"),
+            "長いなし",
         )
 
     def test_target_scoped_fallback_rejects_ambiguous_target_names(self) -> None:
@@ -399,7 +480,7 @@ class AlarmSkillCompactReaderTests(unittest.TestCase):
         reader.set_target_skill_ids(["skill_a", "skill_b"])
 
         self.assertEqual(
-            reader._resolve_skill_id("いなし", allow_relaxed=False),
+            reader._resolve_skill_id("いなし"),
             "いなし",
         )
 
@@ -426,7 +507,7 @@ class AlarmSkillCompactReaderTests(unittest.TestCase):
 
         self.assertEqual(snapshot.offers[0].skill_id, "skill_210111")
 
-    def test_relaxed_fuzzy_match_accepts_unique_distant_ocr_variant(self) -> None:
+    def test_strict_name_match_does_not_use_unique_target_or_fuzzy_fallback(self) -> None:
         observation = _observation(
             [
                 _line("現在のスキルPt", 270, 175, 110),
@@ -447,9 +528,9 @@ class AlarmSkillCompactReaderTests(unittest.TestCase):
 
         snapshot = reader.read(observation)
 
-        self.assertEqual(snapshot.offers[0].skill_id, "skill_204322")
+        self.assertEqual(snapshot.offers[0].skill_id, "岡吽の評吸")
 
-    def test_focused_name_ocr_resolves_ambiguous_truncated_name(self) -> None:
+    def test_refiner_resolves_ambiguous_truncated_name(self) -> None:
         image = np.zeros((562, 1000, 3), dtype=np.uint8)
         image[280:307, 403:428] = (45, 200, 130)
         observation = _observation(
@@ -464,6 +545,7 @@ class AlarmSkillCompactReaderTests(unittest.TestCase):
             bgr=image,
         )
         engine = _FocusedOcrEngine(["先行ためらい"])
+        refiner = _FakeNameRefiner(["先行ためらい"])
         reader = AlarmSkillCompactReader(
             skill_ids_by_name={
                 "先行ためらい": "skill_200881",
@@ -471,12 +553,15 @@ class AlarmSkillCompactReaderTests(unittest.TestCase):
             },
             ocr_engine=engine,
             ocr_work_dir=self.work_dir,
+            name_refiner=refiner,
         )
 
         snapshot = reader.read(observation)
 
         self.assertEqual(snapshot.offers[0].skill_id, "skill_200881")
-        self.assertEqual(len(engine.calls), 1)
+        self.assertEqual(snapshot.offers[0].name, "先行ためらい")
+        self.assertEqual(len(refiner.calls), 1)
+        self.assertEqual(engine.calls, [])
 
     def test_focused_ocr_recovers_skill_points_when_full_ocr_drops_digits(self) -> None:
         observation = _observation(
@@ -665,6 +750,33 @@ class AlarmSkillCompactReaderTests(unittest.TestCase):
         second_snapshot = reader.read(second_observation)
 
         self.assertEqual(second_snapshot.offers[0].price, 81)
+        self.assertEqual(len(engine.calls), 1)
+
+    def test_implausibly_short_price_triggers_focused_fallback(self) -> None:
+        image = np.zeros((562, 1000, 3), dtype=np.uint8)
+        image[280:307, 403:428] = (45, 200, 130)
+        observation = _observation(
+            [
+                _line("現在のスキルPt", 270, 175, 110),
+                _line("1690", 360, 180, 45),
+                _line("説明省略ON", 155, 430, 90),
+                _line("好戦的", 200, 275, 80),
+                _line("ヒントLv4", 380, 267, 75),
+                _line("1", 390, 287, 25),
+            ],
+            bgr=image,
+        )
+        engine = _FocusedOcrEngine(["117"])
+        reader = AlarmSkillCompactReader(
+            skill_ids_by_name={"好戦的": "skill_203792"},
+            ocr_engine=engine,
+            ocr_work_dir=self.work_dir,
+        )
+
+        snapshot = reader.read(observation)
+
+        self.assertEqual(snapshot.offers[0].price, 117)
+        self.assertEqual(snapshot.skill_points, 1690)
         self.assertEqual(len(engine.calls), 1)
 
     def test_row_price_fallback_is_limited_to_one_ocr_call_per_frame(self) -> None:

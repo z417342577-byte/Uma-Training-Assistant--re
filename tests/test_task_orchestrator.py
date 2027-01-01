@@ -463,6 +463,51 @@ class OrchestratorDispatchTests(unittest.TestCase):
         self.assertEqual(sessions.sessions[session_id]["status"], "completed")
         self.assertEqual(sessions.sessions[session_id]["payload"]["steps"][0], "before_restart")
 
+    def test_resume_in_training_active_dispatches_skill_selection_to_alarm_retry(self) -> None:
+        task = self._task(max_rounds=1)
+        calls: list[str] = []
+        source = ScriptedPageSource(calls)
+        source.set_page(PageKind.SKILL_SELECTION)
+        sessions = InMemorySessionStore()
+        runs = InMemoryRunStore()
+        run_id = runs.create_pending(
+            task,
+            1,
+            {},
+            run_id="run_skill_selection",
+            account_id="account_runtime",
+        )
+        session_id = sessions.create(
+            task.task_id,
+            account_id="account_runtime",
+            status=TaskSessionStatus.PAUSED,
+            phase="training_active",
+            round_number=1,
+            run_id=run_id,
+            payload={"alarms_used": 1, "factor_meets_target": False},
+        )
+        handlers = self._handlers(calls, source)
+        handlers.alarm_retry_factory = lambda _used: StubHandler(
+            calls,
+            "alarm_retry_resumed",
+            status="paused",
+        )
+
+        result = MultiRoundTaskOrchestrator(
+            task,
+            source,
+            None,
+            sessions=sessions,
+            runs=runs,
+            handlers=handlers,
+            resume_session_id=session_id,
+        ).run()
+
+        self.assertEqual(result.status, "paused")
+        self.assertIn("alarm_retry_resumed", calls)
+        self.assertEqual(source.observations, [PageKind.SKILL_SELECTION])
+        self.assertEqual(source.wait_calls, 0)
+
     def test_unknown_page_pauses_and_persists_reason(self) -> None:
         task = self._task(max_rounds=1)
         calls: list[str] = []

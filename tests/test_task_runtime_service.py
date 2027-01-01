@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import shutil
 import threading
 import time
@@ -12,7 +13,7 @@ from unittest.mock import patch
 from uma_assistant.assets.ui_pack import UiPack
 from uma_assistant.devices.base import ViewportGeometry
 from uma_assistant.domain.enums import TaskEntryMode, TaskSessionStatus
-from uma_assistant.domain.models import ExecutionTarget, MultiRoundTask
+from uma_assistant.domain.models import AssistantSettings, ExecutionTarget, MultiRoundTask
 from uma_assistant.runtime.paths import AppPaths
 from uma_assistant.runtime.single_instance import SingleInstanceLock
 from uma_assistant.service import AppService, PreflightResult
@@ -72,6 +73,14 @@ class TaskRuntimeServiceTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         shutil.rmtree(self.root, ignore_errors=True)
+
+    def test_settings_normalize_and_validate_skill_ocr_mode(self) -> None:
+        settings = AssistantSettings(skill_ocr_refinement_mode=" ENABLED ")
+        self.service.save_settings(settings)
+        self.assertEqual(self.service.settings().skill_ocr_refinement_mode, "enabled")
+        settings.skill_ocr_refinement_mode = "unsafe"
+        with self.assertRaises(ValueError):
+            self.service.save_settings(settings)
 
     def test_single_instance_lock_allows_only_one_owner_for_data_directory(self) -> None:
         first = SingleInstanceLock(self.service.paths.database_file)
@@ -250,6 +259,7 @@ class TaskRuntimeServiceTests(unittest.TestCase):
             patch("uma_assistant.workflows.task_startup.TaskStartupWorkflow", FakeStartupWorkflow),
         ):
             runtime = self.service.build_task_runtime(task)
+            self.addCleanup(runtime.close)
 
         self.assertIs(runtime.ui_pack, pack)
         self.assertIsInstance(runtime.handlers, object)
@@ -260,6 +270,68 @@ class TaskRuntimeServiceTests(unittest.TestCase):
         self.assertIsInstance(runtime.handlers.alarm_retry_factory(0).alarms_used, int)
         self.assertIsNotNone(runtime.handlers.hot_spring_event)
         self.assertTrue(runtime.handlers.training_preparation.trainer_ability_enabled)
+
+    def test_build_task_runtime_injects_enabled_refiner_and_learning_collector(self) -> None:
+        task = self.service.create_task("运行 OCR 细化任务")
+        target = ExecutionTarget(
+            backend_id="steam_pc",
+            device_id="window",
+            display_mode="landscape",
+        )
+        pack = UiPack(root=self.root, manifest={"display_mode": "landscape"})
+        source_args: dict[str, object] = {}
+
+        class FakeSource:
+            def __init__(self, backend, ui_pack, executor, **kwargs):
+                source_args.update(kwargs)
+
+        class FakeRefiner:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+        class FakeCollector:
+            def __init__(self, path) -> None:
+                self.path = path
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+        refiner = FakeRefiner()
+        collector = FakeCollector(self.root)
+        with (
+            patch.dict(os.environ, {"UMA_SKILL_OCR_MODE": "enabled"}),
+            patch.object(self.service, "resolve_target", return_value=(target, [])),
+            patch.object(self.service.registry, "get", return_value=FakeBackend()),
+            patch.object(self.service, "_sync_connected_device"),
+            patch.object(self.service, "require_calibrated_task_ui_pack", return_value=pack),
+            patch.object(self.service, "ui_pack", return_value=None),
+            patch.object(self.service, "account_profile_reader", return_value=object()),
+            patch("uma_assistant.recognition.windows_ocr.WindowsOcrEngine", return_value=object()),
+            patch("uma_assistant.service.app_service.GameClickExecutor", return_value=FakeExecutor()),
+            patch("uma_assistant.workflows.task_page_source.ObservedTaskPageSource", FakeSource),
+            patch(
+                "uma_assistant.recognition.skill_refiner_client.create_skill_name_refiner",
+                return_value=refiner,
+            ),
+            patch(
+                "uma_assistant.recognition.skill_learning.LearningCollector",
+                return_value=collector,
+            ),
+        ):
+            runtime = self.service.build_task_runtime(task)
+
+        self.assertIs(source_args["name_refiner"], refiner)
+        self.assertFalse(source_args["name_refiner_shadow"])
+        self.assertIs(source_args["learning_collector"], collector)
+        self.assertIs(runtime.skill_refiner, refiner)
+        self.assertIs(runtime.skill_learning_collector, collector)
+        runtime.close()
+        self.assertTrue(refiner.closed)
+        self.assertTrue(collector.closed)
 
     def test_attach_runtime_reuses_account_without_navigating_home(self) -> None:
         task = self.service.create_task(
@@ -287,6 +359,7 @@ class TaskRuntimeServiceTests(unittest.TestCase):
             patch("uma_assistant.workflows.task_page_source.ObservedTaskPageSource", FakeSource),
         ):
             runtime = self.service.build_task_runtime(task)
+            self.addCleanup(runtime.close)
 
         self.assertIsInstance(runtime.startup, TaskAttachContextStartup)
         result = runtime.startup.run()

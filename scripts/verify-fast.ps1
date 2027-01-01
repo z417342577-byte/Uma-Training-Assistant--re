@@ -18,6 +18,9 @@ $SuiteModules = @{
         "tests.test_formations",
         "tests.test_paths",
         "tests.test_alarm_skill_reader",
+        "tests.test_skill_list_scan",
+        "tests.test_skill_wheel_adapter",
+        "tests.test_ending_skill_wheel",
         "tests.test_task_orchestrator",
         "tests.test_task_page_adapters",
         "tests.test_task_dynamic_adapters",
@@ -47,6 +50,7 @@ $SuiteModules = @{
         "tests.test_recognition",
         "tests.test_image_analysis",
         "tests.test_character_avatars",
+        "tests.test_skill_ocr_pipeline",
         "tests.test_uma_navigation",
         "tests.test_vision_profile"
     )

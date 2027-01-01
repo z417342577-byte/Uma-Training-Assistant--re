@@ -15,7 +15,7 @@ analysis = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=["numpy", "cv2", "PIL", "onnxruntime", "pytest"],
+    excludes=["numpy", "cv2", "PIL", "onnxruntime", "rapidocr", "pytest"],
     noarchive=False,
 )
 pyz = PYZ(analysis.pure)

@@ -458,6 +458,43 @@ class TaskPageAdapterTests(unittest.TestCase):
         self.assertAlmostEqual(y, 310 / 600)
         self.assertEqual(action_id, "task.alarm_dialog.open_skill")
 
+    def test_alarm_dialog_open_skill_only_accepts_skill_selection(self) -> None:
+        actions: list[str] = []
+        next_page = SimplePage(PageKind.SKILL_SELECTION)
+        line = OcrLine(
+            "スキル獲得",
+            [OcrWord("スキル獲得", 400, 300, 100, 20)],
+        )
+
+        class WaitingSource(FakeSource):
+            def wait_for_page_change(
+                self,
+                page_kind,
+                substate="",
+                *,
+                accepted_page_kinds=None,
+            ):
+                actions.append(
+                    f"wait:{page_kind}:{','.join(sorted(accepted_page_kinds or ()))}"
+                )
+                return self.next_page
+
+        source = WaitingSource(actions, next_page)
+        adapter = AlarmDialogPageAdapter(
+            _observation(lines=[line]),
+            PageClassification(PageKind.ALARM_DIALOG, 0.9, "ocr"),
+            source,
+            FakeObserver(actions),
+            FakeClickExecutor(actions),
+            _pack(),
+        )
+
+        result = adapter.open_skill_page()
+
+        self.assertIs(result, next_page)
+        self.assertIn(f"wait:{PageKind.ALARM_DIALOG}:{PageKind.SKILL_SELECTION}", actions)
+
+
     def test_alarm_rematch_delegates_to_transition_guarded_source_waiter(self) -> None:
         actions: list[str] = []
         outcome = SimplePage(PageKind.TRAINING_MAIN)

@@ -401,6 +401,7 @@ class TaskScreenObserver:
         loading_timeout_seconds: float = 60.0,
         loading_poll_interval_seconds: float = 0.5,
         sleep=time.sleep,
+        clock=time.monotonic,
     ) -> None:
         self.backend = backend
         self.screenshots_dir = Path(screenshots_dir)
@@ -421,11 +422,25 @@ class TaskScreenObserver:
         self.loading_timeout_seconds = max(0.0, float(loading_timeout_seconds))
         self.loading_poll_interval_seconds = max(0.0, float(loading_poll_interval_seconds))
         self.sleep = sleep
+        self.clock = clock
         self._capture_index = 0
 
     def _checkpoint(self, name: str) -> None:
         if self.control is not None:
             self.control.checkpoint(name)
+
+    def _active_clock(self) -> float:
+        now = float(self.clock())
+        if self.control is None:
+            return now
+        snapshot = getattr(self.control, "snapshot", None)
+        if not callable(snapshot):
+            return now
+        try:
+            paused_seconds = max(0.0, float(getattr(snapshot(), "paused_seconds", 0.0)))
+        except Exception:
+            return now
+        return now - paused_seconds
 
     def _event(self, kind: str, message: str, **details: Any) -> None:
         if self.event_log is not None:
@@ -562,8 +577,8 @@ class TaskScreenObserver:
             if max_wait_seconds is None
             else max(0.0, float(max_wait_seconds))
         )
-        deadline = time.monotonic() + timeout
-        started = time.monotonic()
+        started = self._active_clock()
+        deadline = started + timeout
         waits = 0
         current_capture = captured
         current_bgr = bgr
@@ -586,18 +601,18 @@ class TaskScreenObserver:
                         "游戏 loading 页面已结束，继续页面识别",
                         attempts=waits + 1,
                         wait_count=waits,
-                        duration_ms=round((time.monotonic() - started) * 1000),
+                        duration_ms=round((self._active_clock() - started) * 1000),
                     )
                 return observation
 
             waits += 1
-            if time.monotonic() >= deadline:
+            if self._active_clock() >= deadline:
                 self._event(
                     "task.observer.loading_timeout",
                     "游戏页面持续 loading，已安全暂停等待",
                     attempts=waits,
                     timeout_seconds=timeout,
-                    duration_ms=round((time.monotonic() - started) * 1000),
+                    duration_ms=round((self._active_clock() - started) * 1000),
                 )
                 raise TaskScreenObserverError(
                     f"游戏页面持续 loading 超过 {timeout:g} 秒，无法取得稳定页面"
