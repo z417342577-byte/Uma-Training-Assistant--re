@@ -315,7 +315,10 @@ class SkillIdentityResolver:
                 display_name=display_name,
                 identity_confirmed=False,
                 refinement_status=result.status,
-                refined_name=resolved_name,
+                # Preserve the worker candidate even when it is outside the
+                # preset catalog.  Page continuity can use the visible name
+                # without turning this row into a learnable target.
+                refined_name=result.refined_text if result.ok else "",
             )
         self._refinement_cache[cache_key] = _CachedRefinement(
             observation=observation,

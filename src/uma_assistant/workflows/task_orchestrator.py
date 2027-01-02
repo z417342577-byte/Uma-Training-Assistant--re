@@ -141,6 +141,9 @@ class TaskDispatcherHandlers:
                 ending_skill_preset,
                 control=control,
                 event_log=event_log,
+                legacy_learning_enabled=False,
+                preset_group_enabled=task.ending_skill_preset_group_enabled,
+                preset_group_slot=task.ending_skill_preset_group,
             ),
             specified_factor=SpecifiedFactorHandler(
                 inheritance_factor_preset,
@@ -209,6 +212,8 @@ class MultiRoundTaskOrchestrator:
         PageKind.RESULT_REWARD,
         PageKind.EVENT_REWARD,
         PageKind.COMPLETION_POPUP,
+        PageKind.SKILL_SET_SELECTION,
+        PageKind.SKILL_SET_ACQUIRE_CONFIRM,
     }
     ADVANCE_SETTLEMENT_PAGES = {
         PageKind.UMA_DETAIL,
@@ -800,7 +805,11 @@ class MultiRoundTaskOrchestrator:
         kind = page.page_kind
         if kind == PageKind.COMPLETION_CONFIRM:
             return self._handle_completion_confirm(page)
-        if kind == PageKind.SKILL_SELECTION:
+        if kind in {
+            PageKind.SKILL_SELECTION,
+            PageKind.SKILL_SET_SELECTION,
+            PageKind.SKILL_SET_ACQUIRE_CONFIRM,
+        }:
             return self._execute_handler(
                 self.handlers.ending_skill,
                 page,

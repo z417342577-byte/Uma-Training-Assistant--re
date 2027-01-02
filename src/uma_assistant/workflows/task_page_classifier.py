@@ -5,6 +5,10 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Any
 
+from uma_assistant.recognition.uma_text_rules import (
+    is_profile_page_text,
+    is_training_character_select_fallback_text,
+)
 from uma_assistant.workflows.page_contracts import PageKind
 from uma_assistant.workflows.task_screen_observer import TaskScreenObservation
 
@@ -75,28 +79,6 @@ class TaskPageClassifier:
                 ),
             )
 
-        visual_page = str(getattr(observation.visual, "page", "") or "")
-        if visual_page in TASK_PAGE_KINDS:
-            score = float(getattr(observation.visual, "score", 0.0) or 0.0)
-            if score >= self.MIN_VISUAL_PAGE_SCORE:
-                substate = (
-                    "story"
-                    if visual_page == PageKind.TRAINING_OPENING_SKIP
-                    else ""
-                )
-                return PageClassification(
-                    visual_page,
-                    confidence=score,
-                    source="visual",
-                    evidence=(f"visual:{visual_page}",),
-                    substate=substate,
-                )
-
-        key = match_key(observation.ocr_text)
-        classified = self._classify_ocr(key)
-        if classified is not None:
-            return classified
-
         hint = str(observation.ocr_page_hint or "").strip()
         hint_map = {
             "home": PageKind.HOME,
@@ -106,6 +88,54 @@ class TaskPageClassifier:
             "inheritance_formation": PageKind.INHERITANCE_FORMATION,
             "training_preparation": PageKind.TRAINING_PREPARATION,
         }
+        key = match_key(observation.ocr_text)
+        ocr_classified = self._classify_ocr(key)
+        profile_like = hint == "profile" or is_profile_page_text(key)
+        if profile_like:
+            # Profile is a navigation-only page, not a TaskPageKind. Returning
+            # unknown prevents the persistent side-menu template from turning
+            # it into a false HOME_MENU observation.
+            return PageClassification("", 0.0, "unknown")
+
+        visual_page = str(getattr(observation.visual, "page", "") or "")
+        if visual_page in TASK_PAGE_KINDS:
+            score = float(getattr(observation.visual, "score", 0.0) or 0.0)
+            if score >= self.MIN_VISUAL_PAGE_SCORE:
+                alternative = ocr_classified
+                if (
+                    alternative is None
+                    and hint in hint_map
+                    and hint not in {"home", "home_menu"}
+                ):
+                    alternative = PageClassification(
+                        hint_map[hint],
+                        confidence=0.5,
+                        source="ocr_hint",
+                        evidence=(f"ocr_hint:{hint}",),
+                    )
+                # The persistent right-side menu makes the profile and training
+                # character screens visually match home_menu. Prefer explicit
+                # OCR evidence over that ambiguous home_menu visual match.
+                if not (
+                    visual_page == PageKind.HOME_MENU
+                    and alternative is not None
+                    and alternative.page_kind != PageKind.HOME_MENU
+                ):
+                    substate = (
+                        "story"
+                        if visual_page == PageKind.TRAINING_OPENING_SKIP
+                        else ""
+                    )
+                    return PageClassification(
+                        visual_page,
+                        confidence=score,
+                        source="visual",
+                        evidence=(f"visual:{visual_page}",),
+                        substate=substate,
+                    )
+
+        if ocr_classified is not None:
+            return ocr_classified
         if hint in hint_map:
             return PageClassification(
                 hint_map[hint],
@@ -293,7 +323,7 @@ class TaskPageClassifier:
 
         if "シナリオ選択" in key:
             return self._result(PageKind.SCENARIO_SELECT, "シナリオ選択")
-        if "育成ウマ娘選" in key:
+        if re.search(r"育成ウマ.{0,2}選", key):
             return self._result(PageKind.TRAINING_CHARACTER_SELECT, "育成ウマ娘選択")
         if "サポート編成" in key:
             return self._result(PageKind.SUPPORT_CONFIRMATION, "サポート編成")
@@ -303,6 +333,12 @@ class TaskPageClassifier:
             or "前回育成時の編成" in key
         ):
             return self._result(PageKind.INHERITANCE_FORMATION, "継承ウマ娘選択")
+        if is_training_character_select_fallback_text(key):
+            return self._result(
+                PageKind.TRAINING_CHARACTER_SELECT,
+                "育成ウマ娘選択",
+                "育成情報/詳細/絞り込み",
+            )
 
         if "因子指定確認" in key:
             return self._result(PageKind.FACTOR_CONFIRM, "因子指定確認")
@@ -347,6 +383,12 @@ class TaskPageClassifier:
                 substate=substate,
             )
 
+        if "一括獲得確認" in key or (
+            "一括獲得" in key and "獲得スキルを変更できます" in key
+        ):
+            return self._result(PageKind.SKILL_SET_ACQUIRE_CONFIRM, "一括獲得確認")
+        if "獲得スキルセット選択" in key or "一括獲得するスキルセットを選択してください" in key:
+            return self._result(PageKind.SKILL_SET_SELECTION, "獲得スキルセット選択")
         if "スキル獲得確認" in key or "以上のスキルを獲得しますか" in key:
             return self._result(PageKind.SKILL_ACQUIRE_CONFIRM, "スキル獲得確認")
         if "スキル獲得完了" in key or "スキルを獲得しました" in key:

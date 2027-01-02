@@ -227,6 +227,8 @@ class MultiRoundTask:
     stamina_recovery_preset: StaminaRecoveryPreset = field(default_factory=StaminaRecoveryPreset)
     alarm_skill_preset_id: str = ""
     ending_skill_preset_id: str = ""
+    ending_skill_preset_group_enabled: bool = False
+    ending_skill_preset_group: int = 1
     inheritance_factor_preset_id: str = ""
     white_factor_snapshot_id: str = ""
     max_alarm_per_run: int = 5

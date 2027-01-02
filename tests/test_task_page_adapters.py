@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 
-from uma_assistant.assets.ui_pack import UiPack
+from uma_assistant.assets.ui_pack import UiPack, UiTemplate
 from uma_assistant.devices.base import CapturedViewport
 from uma_assistant.recognition.windows_ocr import OcrLine, OcrResult, OcrWord
 from uma_assistant.workflows.page_contracts import PageActionError, PageKind
@@ -19,6 +20,9 @@ from uma_assistant.workflows.task_page_adapters import (
     CompletionConfirmPageAdapter,
     SkillAcquireCompletePageAdapter,
     SkillAcquireConfirmPageAdapter,
+    SkillSelectionPageAdapter,
+    SkillSetAcquireConfirmPageAdapter,
+    SkillSetSelectionPageAdapter,
     SettlementAdvancePageAdapter,
     TaskPageFactory,
     TpRecoveryListPageAdapter,
@@ -714,6 +718,201 @@ class TaskPageAdapterTests(unittest.TestCase):
         self.assertAlmostEqual(clicker.clicks[0][0], 0.29)
         self.assertAlmostEqual(clicker.clicks[0][1], 0.92)
 
+    def test_skill_selection_opens_preset_group_dialog_with_tight_template(self) -> None:
+        actions: list[str] = []
+        observer = FakeObserver(actions)
+        observer.template_matcher = SimpleNamespace(
+            match=lambda _bgr, _template: SimpleNamespace(
+                matched=True,
+                normalized_center=(0.1738, 0.8443),
+            )
+        )
+        clicker = FakeClickExecutor(actions)
+        next_page = SimplePage(PageKind.SKILL_SET_SELECTION)
+        source = FakeSource(actions, next_page)
+        observation = _observation()
+        observation.bgr = np.zeros((600, 1000, 3), dtype=np.uint8)
+        pack = UiPack(
+            root=Path("."),
+            manifest={"display_mode": "landscape"},
+            templates={
+                "Task.SkillSelection.SkillSetButton": UiTemplate(
+                    "Task.SkillSelection.SkillSetButton",
+                    "skill-set.png",
+                    "skill_set_action",
+                    threshold=0.86,
+                    region=(0.13, 0.81, 0.08, 0.06),
+                )
+            },
+        )
+        adapter = object.__new__(SkillSelectionPageAdapter)
+        adapter.observation = observation
+        adapter.classification = PageClassification(
+            PageKind.SKILL_SELECTION,
+            0.9,
+            "ocr",
+        )
+        adapter.page_kind = PageKind.SKILL_SELECTION
+        adapter.source = source
+        adapter.observer = observer
+        adapter.click_executor = clicker
+        adapter.ui_pack = pack
+
+        result = adapter.open_skill_set_selection()
+
+        self.assertIs(result, next_page)
+        self.assertEqual(
+            clicker.clicks[0],
+            (0.1738, 0.8443, "task.skill_selection.open_skill_set"),
+        )
+
+    def test_skill_set_selection_scrolls_to_group_ten_and_clicks_one_click_button(self) -> None:
+        headers = {
+            0: {1: 0.14, 2: 0.36, 3: 0.58},
+            1: {3: 0.16, 4: 0.38, 5: 0.60},
+            2: {9: 0.25, 10: 0.50},
+        }
+        active_buttons = {
+            0: {1: 0.14 + 0.1732, 2: 0.36 + 0.1732},
+            1: {3: 0.16 + 0.1732, 4: 0.38 + 0.1732},
+            2: {9: 0.25 + 0.1732, 10: 0.50 + 0.1732},
+        }
+        state = {"index": 1}
+
+        class DynamicMatcher:
+            def match(self, image, template):
+                index = int(image[0, 0, 0]) - 1
+                region = template.region
+                predicted = (region[0] + region[2] / 2.0, region[1] + region[3] / 2.0)
+                for y in active_buttons[index].values():
+                    if abs(predicted[1] - y) < 0.001:
+                        return SimpleNamespace(matched=True, normalized_center=predicted)
+                return SimpleNamespace(matched=False, normalized_center=predicted)
+
+        class GroupObserver:
+            def __init__(self) -> None:
+                self.template_matcher = DynamicMatcher()
+                self.backend = backend
+
+            def before_action(self, *, observed_layout_key=None):
+                return None
+
+            def observe_stable(self):
+                index = state["index"]
+                lines = [
+                    OcrLine(
+                        f"スキルセット{number}",
+                        [OcrWord(f"スキルセット{number}", 150, top * 600, 120, 14)],
+                    )
+                    for number, top in headers[index].items()
+                ]
+                observation = _observation(lines=lines)
+                observation.bgr = np.full((600, 1000, 3), index + 1, dtype=np.uint8)
+                return observation
+
+        class DragBackend:
+            def drag(self, start, end, duration_ms=300):
+                if end.y < start.y - 1e-6:
+                    state["index"] = min(2, state["index"] + 1)
+                elif end.y > start.y + 1e-6:
+                    state["index"] = max(0, state["index"] - 1)
+
+        backend = DragBackend()
+        observer = GroupObserver()
+        actions: list[str] = []
+
+        class GroupClickExecutor:
+            def __init__(self) -> None:
+                self.backend = backend
+                self.settle_seconds = 0
+                self.clicks: list[tuple[float, float, str]] = []
+
+            def click(self, point, *, action_id, label, expected_page):
+                self.clicks.append((point.x, point.y, action_id))
+
+        clicker = GroupClickExecutor()
+        next_page = SimplePage(PageKind.SKILL_SET_ACQUIRE_CONFIRM)
+        source = FakeSource(actions, next_page)
+        pack = UiPack(
+            root=Path("."),
+            manifest={"display_mode": "landscape"},
+            templates={
+                "Task.SkillSet.OneClickAcquire": UiTemplate(
+                    "Task.SkillSet.OneClickAcquire",
+                    "one-click.png",
+                    "skill_set_action",
+                    threshold=0.86,
+                    region=(0.24, 0.30, 0.09, 0.04),
+                )
+            },
+            boxes={"task.skill_set.list": (0.15, 0.12, 0.29, 0.59)},
+        )
+        initial = observer.observe_stable()
+        adapter = object.__new__(SkillSetSelectionPageAdapter)
+        adapter.observation = initial
+        adapter.classification = PageClassification(
+            PageKind.SKILL_SET_SELECTION,
+            0.9,
+            "ocr",
+        )
+        adapter.page_kind = PageKind.SKILL_SET_SELECTION
+        adapter.source = source
+        adapter.observer = observer
+        adapter.click_executor = clicker
+        adapter.ui_pack = pack
+
+        result = adapter.acquire_preset_group(10)
+
+        self.assertIs(result, next_page)
+        self.assertEqual(state["index"], 2)
+        self.assertEqual(clicker.clicks[0][2], "task.skill_set.acquire_group")
+        self.assertAlmostEqual(clicker.clicks[0][0], 0.285)
+        self.assertAlmostEqual(clicker.clicks[0][1], 0.50 + 0.1732, places=4)
+
+    def test_skill_set_confirm_uses_tight_decide_template(self) -> None:
+        actions: list[str] = []
+        observer = FakeObserver(actions)
+        observer.template_matcher = SimpleNamespace(
+            match=lambda _bgr, _template: SimpleNamespace(
+                matched=True,
+                normalized_center=(0.3573, 0.9247),
+            )
+        )
+        clicker = FakeClickExecutor(actions)
+        next_page = SimplePage(PageKind.SKILL_SELECTION)
+        source = FakeSource(actions, next_page)
+        observation = _observation()
+        observation.bgr = np.zeros((600, 1000, 3), dtype=np.uint8)
+        pack = UiPack(
+            root=Path("."),
+            manifest={"display_mode": "landscape"},
+            templates={
+                "Task.SkillSet.ConfirmDecide": UiTemplate(
+                    "Task.SkillSet.ConfirmDecide",
+                    "decide.png",
+                    "skill_set_confirm",
+                    threshold=0.86,
+                    region=(0.29, 0.89, 0.13, 0.06),
+                )
+            },
+        )
+        adapter = SkillSetAcquireConfirmPageAdapter(
+            observation,
+            PageClassification(PageKind.SKILL_SET_ACQUIRE_CONFIRM, 0.9, "ocr"),
+            source,
+            observer,
+            clicker,
+            pack,
+        )
+
+        result = adapter.confirm_acquire()
+
+        self.assertIs(result, next_page)
+        self.assertEqual(
+            clicker.clicks[0],
+            (0.3573, 0.9247, "task.skill_set.confirm_acquire"),
+        )
+
     def test_factory_builds_known_static_and_dynamic_pages(self) -> None:
         observer = FakeObserver([])
         clicker = FakeClickExecutor([])
@@ -733,6 +932,21 @@ class TaskPageAdapterTests(unittest.TestCase):
             source,
         )
         self.assertEqual(awakening.page_kind, PageKind.AWAKENING_SELECTION)
+        selection = factory.create(
+            observation,
+            PageClassification(PageKind.SKILL_SET_SELECTION, 0.9, "ocr"),
+            source,
+        )
+        self.assertEqual(selection.page_kind, PageKind.SKILL_SET_SELECTION)
+        confirmation = factory.create(
+            observation,
+            PageClassification(PageKind.SKILL_SET_ACQUIRE_CONFIRM, 0.9, "ocr"),
+            source,
+        )
+        self.assertEqual(
+            confirmation.page_kind,
+            PageKind.SKILL_SET_ACQUIRE_CONFIRM,
+        )
 
 
 if __name__ == "__main__":

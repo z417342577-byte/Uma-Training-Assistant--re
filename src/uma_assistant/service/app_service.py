@@ -2158,6 +2158,11 @@ class AppService:
             errors.extend(validator(preset))
         if task.max_rounds < 1:
             errors.append("最大轮数必须大于 0")
+        if (
+            task.ending_skill_preset_group_enabled
+            and int(task.ending_skill_preset_group) not in range(1, 11)
+        ):
+            errors.append("结局技能预设组栏位必须在 1～10 之间")
         target, target_errors = self.resolve_target(task)
         errors.extend(target_errors)
         device: DeviceDescriptor | None = None

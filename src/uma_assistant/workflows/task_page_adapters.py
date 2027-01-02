@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Sequence
+from dataclasses import replace
 from typing import Mapping, cast
 
 from uma_assistant.assets.ui_pack import UiPack
@@ -30,6 +31,7 @@ from uma_assistant.workflows.skill_list_scan import (
     SkillListWheelConfig,
     SkillListWheelScanner,
     SkillListWheelUnsupported,
+    ScrollbarDragController,
     WheelController,
     update_catalog_offers,
 )
@@ -61,6 +63,8 @@ from uma_assistant.workflows.page_contracts import (
     RegainedFactorPage,
     SkillAcquireCompletePage,
     SkillAcquireConfirmPage,
+    SkillSetAcquireConfirmPage,
+    SkillSetSelectionPage,
     SkillSelectionPage,
     TaskPage,
     TaskPageSource,
@@ -125,6 +129,18 @@ class TaskPageAdapterBase:
             accepted_page_kinds=accepted_page_kinds,
             allow_same_page_kind=allow_same_page_kind,
         )
+
+    def _match_template(self, template_name: str):
+        matcher = getattr(self.observer, "template_matcher", None)
+        template = self.ui_pack.templates.get(template_name)
+        bgr = getattr(self.observation, "bgr", None)
+        match = getattr(matcher, "match", None)
+        if template is None or bgr is None or not callable(match):
+            return None
+        try:
+            return match(bgr, template)
+        except Exception:
+            return None
 
     def _click_pack_or_default(
         self,
@@ -787,6 +803,180 @@ class SkillAcquireCompletePageAdapter(TaskPageAdapterBase, SkillAcquireCompleteP
         )
 
 
+class SkillSetSelectionPageAdapter(TaskPageAdapterBase, SkillSetSelectionPage):
+    """Select one of the game's ten preset skill sets and open its confirmation."""
+
+    ONE_CLICK_TEMPLATE = "Task.SkillSet.OneClickAcquire"
+    LIST_BOX = (0.15, 0.12, 0.29, 0.59)
+    HEADER_PREFIX = "スキルセット"
+    HEADER_TO_BUTTON_TOP = 180.0 / 1175.0
+    MAX_RESET_DRAGS = 6
+    MAX_SEARCH_DRAGS = 8
+
+    def _group_headers(self) -> dict[int, tuple[float, float, float, float]]:
+        ocr = self.observation.ocr
+        if ocr is None:
+            return {}
+        width = max(1, int(ocr.image_width or self.observation.captured.width or 1))
+        height = max(1, int(ocr.image_height or self.observation.captured.height or 1))
+        headers: dict[int, tuple[float, float, float, float]] = {}
+        for line in self._ocr_lines():
+            key = match_key(line.text)
+            prefix_index = key.find(self.HEADER_PREFIX)
+            if prefix_index < 0:
+                continue
+            suffix = key[prefix_index + len(self.HEADER_PREFIX) :]
+            digits = ""
+            for character in suffix:
+                if character.isdigit():
+                    digits += character
+                    continue
+                break
+            if not digits:
+                continue
+            number = int(digits)
+            if not 1 <= number <= 10:
+                continue
+            left, top, right, bottom = self._line_bounds(line)
+            headers[number] = (
+                left / width,
+                top / height,
+                right / width,
+                bottom / height,
+            )
+        return headers
+
+    def _header_layout(self) -> tuple[tuple[int, float], ...]:
+        return tuple(
+            sorted(
+                (number, round((top + bottom) / 2.0, 4))
+                for number, (_left, top, _right, bottom) in self._group_headers().items()
+            )
+        )
+
+    def _drag_list(self, direction: str) -> None:
+        self._drag_box(
+            "task.skill_set.list",
+            self.LIST_BOX,
+            direction=direction,
+            horizontal_ratio=0.22,
+            duration_ms=380,
+        )
+
+    def _reset_to_top(self) -> None:
+        previous = self._header_layout()
+        for _attempt in range(self.MAX_RESET_DRAGS):
+            self._drag_list("up")
+            current = self._header_layout()
+            if current == previous:
+                return
+            previous = current
+        raise PageActionError("无法将结局技能预设组列表滚动到顶部")
+
+    def _match_group_button(self, header):
+        template = self.ui_pack.templates.get(self.ONE_CLICK_TEMPLATE)
+        matcher = getattr(self.observer, "template_matcher", None)
+        bgr = getattr(self.observation, "bgr", None)
+        match = getattr(matcher, "match", None)
+        if (
+            template is None
+            or template.region is None
+            or bgr is None
+            or not callable(match)
+        ):
+            return None
+        _left, header_top, _right, _bottom = header
+        _template_x, _template_y, template_width, template_height = template.region
+        dynamic_template = replace(
+            template,
+            region=(
+                _template_x,
+                header_top + self.HEADER_TO_BUTTON_TOP,
+                template_width,
+                template_height,
+            ),
+        )
+        try:
+            result = match(bgr, dynamic_template)
+        except Exception:
+            return None
+        if result is None or not bool(getattr(result, "matched", False)):
+            return None
+        return result
+
+    def acquire_preset_group(self, group_number: int) -> SkillSetAcquireConfirmPage:
+        number = int(group_number)
+        if not 1 <= number <= 10:
+            raise PageActionError("结局技能预设组栏位必须在 1～10 之间")
+        self._reset_to_top()
+        for _attempt in range(self.MAX_SEARCH_DRAGS):
+            headers = self._group_headers()
+            header = headers.get(number)
+            if header is not None:
+                matched = self._match_group_button(header)
+                if matched is not None:
+                    x, y = matched.normalized_center
+                    return cast(
+                        SkillSetAcquireConfirmPage,
+                        self._click_normalized(
+                            float(x),
+                            float(y),
+                            action_id="task.skill_set.acquire_group",
+                            label=f"一键学习结局技能预设组 {number}",
+                            accepted_page_kinds=(PageKind.SKILL_SET_ACQUIRE_CONFIRM,),
+                        ),
+                    )
+            before = self._header_layout()
+            self._drag_list("down")
+            after = self._header_layout()
+            if after == before:
+                break
+        raise PageActionError(
+            f"未找到第 {number} 号结局技能预设组的可点击“一括獲得”按钮"
+        )
+
+    def close(self) -> EndingSkillPage:
+        return cast(
+            EndingSkillPage,
+            self._click_ocr_text(
+                ("閉じる",),
+                action_id="task.skill_set.close",
+                label="关闭结局技能预设组选择",
+                fallback_point="task.skill_set.close",
+                accepted_page_kinds=(PageKind.SKILL_SELECTION,),
+            ),
+        )
+
+
+class SkillSetAcquireConfirmPageAdapter(
+    TaskPageAdapterBase,
+    SkillSetAcquireConfirmPage,
+):
+    CONFIRM_TEMPLATE = "Task.SkillSet.ConfirmDecide"
+
+    def confirm_acquire(self) -> TaskPage:
+        matched = self._match_template(self.CONFIRM_TEMPLATE)
+        if matched is None or not bool(getattr(matched, "matched", False)):
+            raise PageActionError("未识别到一括獲得確認弹窗的“決定”按钮")
+        x, y = matched.normalized_center
+        page = self._click_normalized(
+            float(x),
+            float(y),
+            action_id="task.skill_set.confirm_acquire",
+            label="确认结局技能预设组一键学习",
+            accepted_page_kinds=(
+                PageKind.SKILL_SELECTION,
+                PageKind.SKILL_SET_SELECTION,
+                PageKind.SKILL_ACQUIRE_COMPLETE,
+            ),
+        )
+        if page.page_kind == PageKind.SKILL_SET_SELECTION:
+            page = cast(SkillSetSelectionPage, page).close()
+        if page.page_kind == PageKind.SKILL_ACQUIRE_COMPLETE:
+            page = cast(SkillAcquireCompletePage, page).close()
+        return page
+
+
 class SkillSelectionPageAdapter(
     TaskPageAdapterBase,
     EndingSkillPage,
@@ -795,6 +985,11 @@ class SkillSelectionPageAdapter(
     """Shared ending/alarm skill list adapter with guarded batch selection."""
 
     EDITABLE_LIST_BOX = (0.18, 0.36, 0.28, 0.39)
+    SORT_DEFAULT_TEMPLATE = "Task.SkillSelection.SortDefault"
+    SORT_ASCENDING_TEMPLATE = "Task.SkillSelection.SortAscending"
+    SORT_DESCENDING_TEMPLATE = "Task.SkillSelection.SortDescending"
+    SKILL_SET_BUTTON_TEMPLATE = "Task.SkillSelection.SkillSetButton"
+    SORT_TARGET_STATE = "descending"
 
     def __init__(
         self,
@@ -841,6 +1036,7 @@ class SkillSelectionPageAdapter(
         self._wheel_current_page_index: int | None = None
         self._wheel_scan_enabled = False
         self._wheel_current_list_image = None
+        self._scrollbar_controller: ScrollbarDragController | None = None
 
     def set_target_skill_ids(self, skill_ids: Sequence[str]) -> None:
         self.reader.set_target_skill_ids(skill_ids)
@@ -861,7 +1057,14 @@ class SkillSelectionPageAdapter(
 
     def _can_wheel(self) -> bool:
         backend = getattr(self.click_executor, "backend", None)
+        if self._uses_scrollbar_drag():
+            return True
         return callable(getattr(backend, "scroll", None))
+
+    def _uses_scrollbar_drag(self) -> bool:
+        backend = getattr(self.click_executor, "backend", None)
+        click_mode = str(getattr(backend, "click_mode", "") or "").casefold()
+        return click_mode == "window_message" and callable(getattr(backend, "drag", None))
 
     def _sleeper(self):
         sleeper = getattr(self.source, "sleep", None)
@@ -872,7 +1075,9 @@ class SkillSelectionPageAdapter(
     def _wheel_config(self) -> SkillListWheelConfig:
         return SkillListWheelConfig(
             list_box=self.EDITABLE_LIST_BOX,
-            max_pages=max(1, int(self.max_scroll_pages)),
+            # Ending-skill lists can vary in length across runs; the managed
+            # scroll scanner allows a larger page budget than legacy drag scans.
+            max_pages=max(160, int(self.max_scroll_pages)),
         )
 
     def _capture_list_no_ocr(self) -> TaskScreenObservation:
@@ -889,12 +1094,55 @@ class SkillSelectionPageAdapter(
             raise SkillListIntegrityError("无 OCR 列表截图未返回观察结果")
         return observation
 
+    def _capture_scrollbar_frame(self):
+        observation = self._capture_list_no_ocr()
+        bgr = getattr(observation, "bgr", None)
+        if bgr is None:
+            raise SkillListIntegrityError("无法获取技能列表完整截图，不能定位滚动条")
+        return as_bgr(bgr)
+
+    def _new_scrollbar_controller(
+        self,
+        config: SkillListWheelConfig | None = None,
+    ) -> ScrollbarDragController:
+        if self._scrollbar_controller is not None:
+            return self._scrollbar_controller
+        backend = getattr(self.click_executor, "backend", None)
+        controller = ScrollbarDragController(
+            backend,
+            self.ui_pack,
+            config=config or self._wheel_config(),
+            capture_frame=self._capture_scrollbar_frame,
+            point_name="task.alarm_skill.list",
+            before_action=self._before_action,
+            sleep=self._sleeper(),
+        )
+        self._scrollbar_controller = controller
+        return controller
+
+    def _create_scroll_controller(self, config: SkillListWheelConfig):
+        backend = getattr(self.click_executor, "backend", None)
+        if self._uses_scrollbar_drag():
+            return self._new_scrollbar_controller(config)
+        return WheelController(
+            backend,
+            self.ui_pack,
+            config=config,
+            point_name="task.alarm_skill.list",
+            before_action=self._before_action,
+            sleep=self._sleeper(),
+            step_callback=self._wheel_step,
+        )
+
     def _wheel_step(self, direction: str) -> None:
-        """Send two independent one-notch wheel events inside the list box."""
+        """Advance one stable list step through wheel or background scrollbar."""
 
         if direction not in {"up", "down"}:
             raise ValueError("direction 必须为 up 或 down")
         backend = getattr(self.click_executor, "backend", None)
+        if self._uses_scrollbar_drag():
+            self._new_scrollbar_controller().step(direction)
+            return
         scroll = getattr(backend, "scroll", None)
         if not callable(scroll):
             raise SkillListWheelUnsupported("当前执行器不支持技能列表滚轮")
@@ -965,6 +1213,7 @@ class SkillSelectionPageAdapter(
         self._all_offers = None
         self._scanned_at_bottom = False
         self._wheel_current_list_image = None
+        self._scrollbar_controller = None
 
     def _event(self, kind: str, message: str, **details: object) -> None:
         event_log = getattr(self.observer, "event_log", None)
@@ -1207,24 +1456,20 @@ class SkillSelectionPageAdapter(
         return self._all_offers
 
     def scan_skill_catalog_wheel(self, *, force: bool = False):
-        """Explicit ending-skill wheel scan; alarm flow keeps drag scanning."""
+        """Explicit ending-skill list scroll scan; alarm flow keeps drag scanning."""
 
         if not force and self._wheel_catalog is not None:
             return self._wheel_catalog
+        if force:
+            self._scrollbar_controller = None
         if self.description_omission is not DescriptionOmissionState.ON:
-            raise PageActionError("技能说明省略尚未处于 ON，不能执行滚轮列表扫描")
+            raise PageActionError("技能说明省略尚未处于 ON，不能执行列表滚动扫描")
         if not self._can_wheel():
-            raise SkillListWheelUnsupported("当前执行器不支持技能列表滚轮扫描")
+            raise SkillListWheelUnsupported("当前执行器不支持技能列表滚动扫描")
+        self.normalize_ending_skill_sort()
         config = self._wheel_config()
         session = self.reader.create_scan_session()
-        wheel = WheelController(
-            getattr(self.click_executor, "backend", None),
-            self.ui_pack,
-            config=config,
-            point_name="task.alarm_skill.list",
-            sleep=self._sleeper(),
-            step_callback=self._wheel_step,
-        )
+        wheel = self._create_scroll_controller(config)
         stillness = ListStillnessWaiter(
             self._capture_list_no_ocr,
             self._list_image,
@@ -1253,6 +1498,7 @@ class SkillSelectionPageAdapter(
             self._wheel_catalog = None
             self._wheel_current_page_index = None
             self._wheel_scan_enabled = False
+            self._scrollbar_controller = None
             raise
         current_index = catalog.pages[-1].page_index if catalog.pages else 0
         self._adopt_wheel_catalog(catalog, current_index)
@@ -1264,13 +1510,136 @@ class SkillSelectionPageAdapter(
             self.decide_enabled = bool(catalog.pages[-1].decide_enabled)
         self._event(
             "task.skill_selection.wheel_catalog_ready",
-            "结局技能滚轮目录缓存已建立",
+            "结局技能列表目录缓存已建立",
             page_count=len(catalog.pages),
             offer_count=len(catalog.offers),
             reached_bottom=catalog.reached_bottom,
             diagnostics=dict(catalog.diagnostics),
         )
         return catalog
+
+    def _match_skill_sort_template(self, template_name: str):
+        matcher = getattr(self.observer, "template_matcher", None)
+        template = self.ui_pack.templates.get(template_name)
+        bgr = getattr(self.observation, "bgr", None)
+        match = getattr(matcher, "match", None)
+        if template is None or bgr is None or not callable(match):
+            return None
+        try:
+            return match(bgr, template)
+        except Exception:
+            return None
+
+    def _detect_skill_sort_order(self) -> tuple[str, float]:
+        default_match = self._match_skill_sort_template(self.SORT_DEFAULT_TEMPLATE)
+        if default_match is None or not bool(getattr(default_match, "matched", False)):
+            return "", 0.0
+        candidates: list[tuple[str, float]] = []
+        for state, template_name in (
+            ("ascending", self.SORT_ASCENDING_TEMPLATE),
+            ("descending", self.SORT_DESCENDING_TEMPLATE),
+        ):
+            result = self._match_skill_sort_template(template_name)
+            if result is None or not bool(getattr(result, "matched", False)):
+                continue
+            candidates.append((state, float(getattr(result, "score", 0.0) or 0.0)))
+        if not candidates:
+            return "", 0.0
+        candidates.sort(key=lambda item: item[1], reverse=True)
+        if len(candidates) > 1 and candidates[0][1] - candidates[1][1] < 0.03:
+            return "", candidates[0][1]
+        return candidates[0]
+
+    def normalize_ending_skill_sort(self) -> str:
+        """Normalize the ending-skill list to descending order before scanning.
+
+        Sorting is a same-page action, so every click is followed by a fresh
+        observation and template verification. At most two sort clicks are
+        attempted; if the control cannot be verified, the current page is kept
+        for the wheel scanner to accept or reject through its normal integrity
+        checks.
+        """
+
+        required_templates = (
+            self.SORT_DEFAULT_TEMPLATE,
+            self.SORT_ASCENDING_TEMPLATE,
+            self.SORT_DESCENDING_TEMPLATE,
+        )
+        if any(name not in self.ui_pack.templates for name in required_templates):
+            self._event(
+                "task.skill_selection.sort_unavailable",
+                "当前素材包缺少排序按钮紧裁模板，保留当前排序进入扫描",
+            )
+            return "unavailable"
+        if self.description_omission is not DescriptionOmissionState.ON:
+            return "skipped"
+
+        previous_state, previous_score = self._detect_skill_sort_order()
+        if not previous_state:
+            self._event(
+                "task.skill_selection.sort_unconfirmed",
+                "未能确认技能列表排序按钮状态，保留当前排序进入扫描",
+                score=round(previous_score, 4),
+            )
+            return "unconfirmed"
+        if previous_state == self.SORT_TARGET_STATE:
+            self._event(
+                "task.skill_selection.sort_normalized",
+                "结局技能列表已处于降順排序",
+                previous_state=previous_state,
+                final_state=previous_state,
+                clicks=0,
+                score=round(previous_score, 4),
+            )
+            return previous_state
+
+        x, y = self.ui_pack.point(
+            "task.skill_selection.sort_order",
+            (0.412236, 0.776365),
+        )
+        state = previous_state
+        score = previous_score
+        for attempt in range(1, 3):
+            self._click_normalized_in_place(
+                x,
+                y,
+                action_id="task.skill_selection.sort_order",
+                label="切换结局技能排序方向",
+            )
+            if self.page_kind != PageKind.SKILL_SELECTION:
+                raise PageActionError("切换结局技能排序后离开了技能选择页")
+            state, score = self._detect_skill_sort_order()
+            for _settle in range(2):
+                if state != previous_state:
+                    break
+                self._sleeper()(0.2)
+                self._refresh_observation()
+                state, score = self._detect_skill_sort_order()
+            snapshot = self._current_snapshot()
+            if snapshot.description_omission is not DescriptionOmissionState.ON:
+                raise PageActionError("切换结局技能排序后技能说明省略未保持开启")
+            if state == self.SORT_TARGET_STATE:
+                self._event(
+                    "task.skill_selection.sort_normalized",
+                    "已将结局技能列表排序校准为降順",
+                    previous_state=previous_state,
+                    final_state=state,
+                    clicks=attempt,
+                    score=round(score, 4),
+                )
+                return state
+            if state != "ascending":
+                break
+
+        self._event(
+            "task.skill_selection.sort_failed",
+            "切换结局技能排序后仍未确认降順状态",
+            previous_state=previous_state,
+            final_state=state or "unknown",
+            clicks=attempt,
+            score=round(score, 4),
+        )
+        raise PageActionError("无法将结局技能列表排序校准为降順")
 
     def refresh_offers(self, previous_offers=()):
         """Re-read the current page and merge it over the last known offers."""
@@ -1309,7 +1678,7 @@ class SkillSelectionPageAdapter(
             offers = self.scan_skill_catalog_wheel(force=True).offers
             self._event(
                 "task.skill_selection.wheel_full_refresh_completed",
-                "已通过滚轮重新扫描完整技能列表",
+                "已通过列表滚动重新扫描完整技能列表",
                 offer_count=len(offers),
             )
             return offers
@@ -1676,6 +2045,24 @@ class SkillSelectionPageAdapter(
             _still, image = self._wait_for_list_still()
             self._wheel_current_list_image = image
             return PageAnchorVerifier.matches(page, image)
+        if self._uses_scrollbar_drag():
+            target_page = catalog.pages[target_index]
+            target_position = getattr(target_page, "scroll_position", None)
+            if target_position is not None:
+                controller = self._new_scrollbar_controller()
+                controller.drag_to_position(float(target_position))
+                _still, image = self._wait_for_list_still()
+                self._wheel_current_list_image = image
+                matched = PageAnchorVerifier.identify(
+                    catalog.pages,
+                    image,
+                    near_index=target_index,
+                )
+                if matched is not None:
+                    current_index = int(matched.page_index)
+                    self._wheel_current_page_index = current_index
+                    if current_index == target_index:
+                        return PageAnchorVerifier.matches(target_page, image)
         sign = 1 if target_index > current_index else -1
         attempts = abs(target_index - current_index) + 3
         latest_image = None
@@ -1725,7 +2112,7 @@ class SkillSelectionPageAdapter(
 
         catalog = self._wheel_catalog
         if catalog is None or self._wheel_current_page_index is None:
-            raise SkillListCacheNavigationError("技能列表滚轮缓存尚未建立")
+            raise SkillListCacheNavigationError("技能列表滚动缓存尚未建立")
         active_ids: list[str] = []
         for skill_id in dict.fromkeys(str(item) for item in skill_ids if str(item or "").strip()):
             entry = catalog.by_id.get(skill_id)
@@ -1825,7 +2212,7 @@ class SkillSelectionPageAdapter(
         if self.description_omission is not DescriptionOmissionState.ON:
             raise PageActionError("技能说明省略尚未处于 ON，不能使用缓存批量学习")
         if self._wheel_catalog is None or self._wheel_current_page_index is None:
-            raise SkillListCacheNavigationError("技能列表滚轮缓存尚未建立")
+            raise SkillListCacheNavigationError("技能列表滚动缓存尚未建立")
         if not start_from_current and not self._navigate_to_cached_page(0):
             raise SkillListCacheNavigationError("无法通过视觉锚点回到缓存列表顶部")
         catalog = self._wheel_catalog
@@ -2051,6 +2438,12 @@ class SkillSelectionPageAdapter(
             )
             if self.skill_points is not None:
                 page.skill_points = self.skill_points
+        if (
+            page is not self
+            and hasattr(page, "_scrollbar_controller")
+            and getattr(page, "_scrollbar_controller", None) is None
+        ):
+            page._scrollbar_controller = self._scrollbar_controller
         self._event(
             "task.skill_selection.cached_acquire_completed",
             "已通过缓存页面完成结局技能批次学习",
@@ -2071,6 +2464,22 @@ class SkillSelectionPageAdapter(
                 action_id="task.skill_selection.leave",
                 label="不学习技能并返回",
                 fallback_point="task.skill_selection.back",
+            ),
+        )
+
+    def open_skill_set_selection(self) -> SkillSetSelectionPage:
+        match = self._match_template(self.SKILL_SET_BUTTON_TEMPLATE)
+        if match is None or not bool(getattr(match, "matched", False)):
+            raise PageActionError("未识别到结局技能页的“スキルセット”按钮")
+        x, y = match.normalized_center
+        return cast(
+            SkillSetSelectionPage,
+            self._click_normalized(
+                float(x),
+                float(y),
+                action_id="task.skill_selection.open_skill_set",
+                label="打开结局技能预设组选择",
+                accepted_page_kinds=(PageKind.SKILL_SET_SELECTION,),
             ),
         )
 
@@ -2727,6 +3136,8 @@ class TaskPageFactory:
             PageKind.FACTOR_SELECTION: FactorSelectionPageAdapter,
             PageKind.REGAINED_FACTOR_SELECTION: RegainedFactorPageAdapter,
             PageKind.SKILL_SELECTION: SkillSelectionPageAdapter,
+            PageKind.SKILL_SET_SELECTION: SkillSetSelectionPageAdapter,
+            PageKind.SKILL_SET_ACQUIRE_CONFIRM: SkillSetAcquireConfirmPageAdapter,
             PageKind.SKILL_ACQUIRE_CONFIRM: SkillAcquireConfirmPageAdapter,
             PageKind.SKILL_ACQUIRE_COMPLETE: SkillAcquireCompletePageAdapter,
             PageKind.COMPLETION_CONFIRM: CompletionConfirmPageAdapter,

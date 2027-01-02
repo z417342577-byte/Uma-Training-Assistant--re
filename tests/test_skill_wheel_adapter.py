@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 
-from uma_assistant.assets.ui_pack import UiPack
+from uma_assistant.assets.ui_pack import UiPack, UiTemplate
 from uma_assistant.devices.base import CapturedViewport
 from uma_assistant.domain.models import EndingSkillPreset, SkillPresetRule
 from uma_assistant.engines.skills import SkillOffer
@@ -65,9 +66,30 @@ def _pack() -> UiPack:
     return UiPack(
         root=Path("."),
         manifest={"display_mode": "landscape"},
+        templates={
+            "Task.SkillSelection.SortDefault": UiTemplate(
+                "Task.SkillSelection.SortDefault",
+                "sort-default.png",
+                "skill_sort_control",
+                threshold=0.88,
+            ),
+            "Task.SkillSelection.SortAscending": UiTemplate(
+                "Task.SkillSelection.SortAscending",
+                "sort-asc.png",
+                "skill_sort_control",
+                threshold=0.88,
+            ),
+            "Task.SkillSelection.SortDescending": UiTemplate(
+                "Task.SkillSelection.SortDescending",
+                "sort-desc.png",
+                "skill_sort_control",
+                threshold=0.88,
+            ),
+        },
         points={
             "task.skill_selection.decide": (0.358, 0.945),
             "task.skill_selection.back": (0.1, 0.9),
+            "task.skill_selection.sort_order": (0.412236, 0.776365),
         },
         boxes={"task.alarm_skill.list": (0.18, 0.36, 0.28, 0.39)},
     )
@@ -93,6 +115,7 @@ class _World:
         self.back_requested = False
         self.locked = set(locked or ())
         self.upgrade_prereqs = dict(upgrade_prereqs or {})
+        self.sort_state = "descending"
 
     def image(self) -> np.ndarray:
         image = np.zeros((562, 1000, 3), dtype=np.uint8)
@@ -161,10 +184,27 @@ class _Backend:
             world.index = max(0, world.index - 1)
 
 
-class _Observer:
+class _SortMatcher:
     def __init__(self, world: _World) -> None:
         self.world = world
+
+    def match(self, _image, template):
+        if template.name == "Task.SkillSelection.SortDefault":
+            score = 0.99
+        elif template.name == "Task.SkillSelection.SortAscending":
+            score = 0.99 if self.world.sort_state == "ascending" else 0.81
+        elif template.name == "Task.SkillSelection.SortDescending":
+            score = 0.99 if self.world.sort_state == "descending" else 0.81
+        else:
+            score = 0.0
+        return SimpleNamespace(score=score, matched=score >= template.threshold)
+
+
+class _Observer:
+    def __init__(self, world: _World, *, template_matcher=None) -> None:
+        self.world = world
         self.event_log = None
+        self.template_matcher = template_matcher
 
     def before_action(self, *, observed_layout_key=None):
         self.world.before_actions += 1
@@ -208,6 +248,10 @@ class _ClickExecutor:
         elif action_id == "task.skill_selection.decide":
             world.owned.update(world.selected)
             world.selected.clear()
+        elif action_id == "task.skill_selection.sort_order":
+            world.sort_state = (
+                "descending" if world.sort_state == "ascending" else "ascending"
+            )
         elif action_id == "task.skill_selection.back_to_completion":
             world.back_requested = True
 
@@ -231,10 +275,13 @@ class _Source:
 
 
 class SkillWheelAdapterTests(unittest.TestCase):
-    def _adapter(self, *, world: _World | None = None):
+    def _adapter(self, *, world: _World | None = None, with_sort_matcher: bool = False):
         world = world or _World()
         backend = _Backend(world)
-        observer = _Observer(world)
+        observer = _Observer(
+            world,
+            template_matcher=_SortMatcher(world) if with_sort_matcher else None,
+        )
         clicker = _ClickExecutor(world, backend)
         source = _Source(world)
         initial = _observation(world.lines(), bgr=world.image())
@@ -314,6 +361,45 @@ class SkillWheelAdapterTests(unittest.TestCase):
         self.assertEqual(world.scroll_calls, [])
         self.assertIn("skill_a", {offer.skill_id for offer in offers})
 
+    def test_window_message_alarm_legacy_offers_still_use_drag_path(self) -> None:
+        world = _World()
+
+        class DragScrollingBackend(_Backend):
+            def __init__(self, target_world: _World) -> None:
+                super().__init__(target_world)
+                self.click_mode = "window_message"
+
+            def drag(self, start, end, duration_ms=300):
+                self.world.drag_calls += 1
+                if end.y < start.y - 1e-4:
+                    self.world.index = min(len(PAGES) - 1, self.world.index + 1)
+                elif end.y > start.y + 1e-4:
+                    self.world.index = max(0, self.world.index - 1)
+
+        backend = DragScrollingBackend(world)
+        observer = _Observer(world)
+        clicker = _ClickExecutor(world, backend)
+        source = _Source(world)
+        source.next_page = None
+        adapter = SkillSelectionPageAdapter(
+            _observation(world.lines(), bgr=world.image()),
+            PageClassification(PageKind.SKILL_SELECTION, 0.9, "ocr"),
+            source,
+            observer,
+            clicker,
+            _pack(),
+            skill_ids_by_name={name: NAME_TO_ID[name] for name in NAME_TO_ID},
+        )
+        source.next_page = adapter
+
+        offers = adapter.offers
+
+        self.assertEqual(world.scroll_calls, [])
+        self.assertGreater(world.drag_calls, 0)
+        self.assertIn("skill_a", {offer.skill_id for offer in offers})
+        self.assertIsNone(adapter._wheel_catalog)
+        self.assertIsNone(adapter._scrollbar_controller)
+
     def test_revalidate_cached_button_uses_navigation_and_zero_ocr(self) -> None:
         world, _backend, _observer, _clicker, adapter = self._adapter(
             world=_World(locked={"skill_b"})
@@ -362,7 +448,10 @@ class SkillWheelAdapterTests(unittest.TestCase):
             def open_ending_skills(self):
                 return adapter
 
-        result = EndingSkillHandler(preset).run(Completion())
+        result = EndingSkillHandler(
+            preset,
+            legacy_learning_enabled=True,
+        ).run(Completion())
 
         self.assertEqual(result.status, "completed", f"{result.reason} steps={result.steps} owned={world.owned}")
         self.assertEqual(result.details["learned_skill_ids"], ["skill_b"])
@@ -370,6 +459,112 @@ class SkillWheelAdapterTests(unittest.TestCase):
         self.assertEqual(world.drag_calls, 0)
         self.assertEqual(world.ocr_calls, 4)
         self.assertTrue({"skill_b", "skill_c"} <= world.owned)
+
+    def test_ending_scan_normalizes_ascending_sort_to_descending(self) -> None:
+        world = _World()
+        world.sort_state = "ascending"
+        world, _backend, _observer, _clicker, adapter = self._adapter(
+            world=world,
+            with_sort_matcher=True,
+        )
+
+        adapter.scan_skill_catalog_wheel()
+
+        self.assertEqual(world.sort_state, "descending")
+        sort_clicks = [
+            click for click in world.clicks if click[2] == "task.skill_selection.sort_order"
+        ]
+        self.assertEqual(len(sort_clicks), 1)
+
+    def test_ending_scan_keeps_already_descending_sort_without_click(self) -> None:
+        world = _World()
+        world.sort_state = "descending"
+        world, _backend, _observer, _clicker, adapter = self._adapter(
+            world=world,
+            with_sort_matcher=True,
+        )
+
+        adapter.scan_skill_catalog_wheel()
+
+        self.assertEqual(world.sort_state, "descending")
+        sort_clicks = [
+            click for click in world.clicks if click[2] == "task.skill_selection.sort_order"
+        ]
+        self.assertEqual(sort_clicks, [])
+
+    def test_window_message_mode_uses_scrollbar_drag_for_scan_and_cached_navigation(self) -> None:
+        world = _World()
+
+        def scrollbar_image() -> np.ndarray:
+            image = world.image()
+            image[210:441, 439:442] = (217, 210, 211)
+            thumb_top = (211, 314, 416)[world.index]
+            image[thumb_top : thumb_top + 24, 439:442] = (140, 121, 123)
+            return image
+
+        class ScrollbarBackend(_Backend):
+            def __init__(self, target_world: _World) -> None:
+                super().__init__(target_world)
+                self.click_mode = "window_message"
+
+            def drag(self, start, end, duration_ms=300):
+                self.world.drag_calls += 1
+                if end.y > start.y + 1e-4:
+                    self.world.index = min(len(PAGES) - 1, self.world.index + 1)
+                elif end.y < start.y - 1e-4:
+                    self.world.index = max(0, self.world.index - 1)
+
+        class ScrollbarObserver(_Observer):
+            def observe(
+                self,
+                captured=None,
+                *,
+                bgr=None,
+                anchor_hit=None,
+                retain_image=False,
+                run_ocr=True,
+            ):
+                image = scrollbar_image()
+                if not run_ocr:
+                    return _observation(None, bgr=image)
+                self.world.ocr_calls += 1
+                return _observation(self.world.lines(), bgr=image)
+
+        backend = ScrollbarBackend(world)
+        observer = ScrollbarObserver(world)
+        clicker = _ClickExecutor(world, backend)
+        source = _Source(world)
+        initial = _observation(world.lines(), bgr=scrollbar_image())
+        adapter = SkillSelectionPageAdapter(
+            initial,
+            PageClassification(PageKind.SKILL_SELECTION, 0.9, "ocr"),
+            source,
+            observer,
+            clicker,
+            _pack(),
+            skill_ids_by_name={name: NAME_TO_ID[name] for name in NAME_TO_ID},
+        )
+        source.next_page = adapter
+
+        catalog = adapter.scan_skill_catalog_wheel()
+
+        self.assertEqual(
+            [entry.name for entry in catalog.skills],
+            ["技能A", "技能B", "技能C", "技能D", "技能E", "技能F"],
+        )
+        self.assertEqual(world.scroll_calls, [])
+        self.assertGreater(world.drag_calls, 0)
+        self.assertEqual(world.ocr_calls, 2)
+        self.assertEqual(catalog.diagnostics["scroll_strategy"], "scrollbar_drag")
+        self.assertEqual(catalog.diagnostics["page_count"], 3)
+        self.assertTrue(all(page.scroll_position is not None for page in catalog.pages))
+
+        returned, report = adapter.acquire_with_report_cached(["skill_a"])
+
+        self.assertEqual(returned.page_kind, PageKind.SKILL_SELECTION)
+        self.assertEqual(report.selected_ids, ("skill_a",))
+        self.assertEqual(world.scroll_calls, [])
+        self.assertGreater(world.drag_calls, 0)
 
 
 if __name__ == "__main__":

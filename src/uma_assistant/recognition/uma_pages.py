@@ -1,20 +1,14 @@
 from __future__ import annotations
 
 import re
-import unicodedata
 from collections.abc import Iterable
 
-
-def compact_ocr_text(lines: Iterable[str]) -> str:
-    text = "".join(unicodedata.normalize("NFKC", str(line)) for line in lines)
-    return re.sub(r"\s+", "", text)
-
-
-def normalize_ocr_marks(text: str) -> str:
-    compact = re.sub(r"\s+", "", unicodedata.normalize("NFKC", text))
-    for dash in ("‐", "‑", "‒", "–", "—", "―", "−", "-"):
-        compact = compact.replace(dash, "ー")
-    return compact
+from uma_assistant.recognition.uma_text_rules import (
+    compact_ocr_text,
+    is_profile_page_text,
+    is_training_character_select_fallback_text,
+    normalize_ocr_marks,
+)
 
 
 def _has_support_card_mark(text: str) -> bool:
@@ -30,8 +24,12 @@ def is_support_detail_text(text: str) -> bool:
 
 def is_uma_detail_text(text: str) -> bool:
     normalized = normalize_ocr_marks(text)
-    return "ウマ娘" in normalized and "詳細" in normalized and any(
-        mark in normalized for mark in ("継承", "育成情報", "スキル", "閉じる")
+    if "ウマ娘詳細" in normalized:
+        return True
+    return (
+        "詳細" in normalized
+        and "閉じる" in normalized
+        and any(mark in normalized for mark in ("ウマ娘", "継承", "育成情報", "スキル"))
     )
 
 
@@ -46,7 +44,7 @@ def classify_uma_page(raw_text: str) -> str:
         or ("シナリオ選" in text and "シナリオレコード" in text)
     ) and any(mark in text for mark in ("次へ", "次を", "シナリオ一覧", "シナリオー覧", "シナリオ-覧", "戻る")):
         return "scenario_select"
-    if "育成ウマ娘選" in text:
+    if re.search(r"育成ウマ.{0,2}選", text):
         return "training_character_select"
     if "継承ウマ娘選" in text or (
         "継承ウマ" in text and "1人目" in text and "2人目" in text
@@ -54,8 +52,10 @@ def classify_uma_page(raw_text: str) -> str:
         return "inheritance_formation"
     # Persistent side-menu labels and currency counters remain OCR-visible on many
     # training pages. Classify explicit training flow pages before profile.
-    if re.search(r"(?<!\d)\d{9}(?!\d)", text) and "プロフィール" in text:
+    if is_profile_page_text(text):
         return "profile"
+    if is_training_character_select_fallback_text(text):
+        return "training_character_select"
     if is_uma_detail_text(text):
         return "uma_detail"
     if is_support_detail_text(text) or "解放結晶交換" in text or "解放結贔交換" in text:

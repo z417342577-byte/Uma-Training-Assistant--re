@@ -45,6 +45,8 @@ class PageKind:
     ALARM_DIALOG = "alarm_dialog"
     ALARM_REMATCH_FIRST = "alarm_rematch_first"
     SKILL_SELECTION = "skill_selection"
+    SKILL_SET_SELECTION = "skill_set_selection"
+    SKILL_SET_ACQUIRE_CONFIRM = "skill_set_acquire_confirm"
     SKILL_ACQUIRE_CONFIRM = "skill_acquire_confirm"
     SKILL_ACQUIRE_COMPLETE = "skill_acquire_complete"
     UMA_DETAIL = "uma_detail"
@@ -245,7 +247,31 @@ class EndingSkillPage(TaskPage, Protocol):
         """Learn in one batch, dismiss acquired-skill popups, and return stable page."""
         ...
 
+    def open_skill_set_selection(self) -> "SkillSetSelectionPage":
+        """Open the game's preset skill-set selection dialog."""
+
+        ...
+
     def back_to_completion_confirm(self) -> CompletionConfirmPage:
+        ...
+
+
+class SkillSetSelectionPage(TaskPage, Protocol):
+    def acquire_preset_group(self, group_number: int) -> "SkillSetAcquireConfirmPage":
+        """Locate the numbered preset group and open its acquisition confirmation."""
+
+        ...
+
+    def close(self) -> EndingSkillPage:
+        """Close the preset-group dialog and return to the ending-skill page."""
+
+        ...
+
+
+class SkillSetAcquireConfirmPage(TaskPage, Protocol):
+    def confirm_acquire(self) -> TaskPage:
+        """Confirm and finish the one-click preset-group acquisition."""
+
         ...
 
 

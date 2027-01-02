@@ -1125,6 +1125,207 @@ class EndingSkillTests(unittest.TestCase):
             ],
         )
 
+    def test_default_entry_only_enters_and_returns_without_legacy_learning(self) -> None:
+        events: list[tuple[str, str, dict]] = []
+
+        class EventLog:
+            def write(self, kind: str, message: str, **details) -> None:
+                events.append((kind, message, details))
+
+        class SkillPage:
+            page_kind = PageKind.SKILL_SELECTION
+
+            def __init__(self) -> None:
+                self.back_calls = 0
+                self.skill_points_reads = 0
+                self.scan_calls = 0
+                self.acquire_calls = 0
+                self.target_calls = 0
+
+            @property
+            def skill_points(self):
+                self.skill_points_reads += 1
+                return 500
+
+            def set_target_skill_ids(self, skill_ids):
+                self.target_calls += 1
+
+            def scan_skill_catalog_wheel(self):
+                self.scan_calls += 1
+                raise AssertionError("旧扫描流程不应执行")
+
+            def acquire_with_report_cached(self, skill_ids, *, start_from_current=True):
+                self.acquire_calls += 1
+                raise AssertionError("旧缓存购买流程不应执行")
+
+            def acquire_with_report(self, skill_ids, *, start_from_current=False):
+                self.acquire_calls += 1
+                raise AssertionError("旧购买流程不应执行")
+
+            def back_to_completion_confirm(self):
+                self.back_calls += 1
+                return SimplePage(PageKind.COMPLETION_CONFIRM)
+
+        skill_page = SkillPage()
+        opens = 0
+
+        class CompletionPage:
+            page_kind = PageKind.COMPLETION_CONFIRM
+
+            def open_ending_skills(self):
+                nonlocal opens
+                opens += 1
+                return skill_page
+
+        result = EndingSkillHandler(
+            self._preset(),
+            event_log=EventLog(),
+        ).run(CompletionPage())
+
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.reason, "ending_skill_page_entry_only")
+        self.assertEqual(
+            result.steps,
+            ["open_ending_skill_page", "return_to_completion_confirm"],
+        )
+        self.assertTrue(result.details["legacy_learning_disabled"])
+        self.assertTrue(result.details["entered_skill_page"])
+        self.assertTrue(result.details["returned_to_completion_confirm"])
+        self.assertEqual(opens, 1)
+        self.assertEqual(skill_page.back_calls, 1)
+        self.assertEqual(skill_page.skill_points_reads, 0)
+        self.assertEqual(skill_page.scan_calls, 0)
+        self.assertEqual(skill_page.acquire_calls, 0)
+        self.assertEqual(skill_page.target_calls, 0)
+        self.assertTrue(
+            any(
+                kind == "task.ending_skill"
+                and "旧学习流程已下线" in message
+                for kind, message, _details in events
+            )
+        )
+
+    def test_preset_group_one_click_flow_does_not_require_app_preset(self) -> None:
+        actions: list[tuple] = []
+
+        class ConfirmPage:
+            page_kind = PageKind.SKILL_SET_ACQUIRE_CONFIRM
+
+            def confirm_acquire(self):
+                actions.append(("confirm",))
+                return skill_page
+
+        class GroupPage:
+            page_kind = PageKind.SKILL_SET_SELECTION
+
+            def acquire_preset_group(self, group_number):
+                actions.append(("acquire_group", group_number))
+                return ConfirmPage()
+
+        class SkillPage:
+            page_kind = PageKind.SKILL_SELECTION
+
+            def open_skill_set_selection(self):
+                actions.append(("open_skill_set_selection",))
+                return GroupPage()
+
+            def back_to_completion_confirm(self):
+                actions.append(("back",))
+                return SimplePage(PageKind.COMPLETION_CONFIRM)
+
+        class CompletionPage:
+            page_kind = PageKind.COMPLETION_CONFIRM
+
+            def open_ending_skills(self):
+                actions.append(("open_ending_skills",))
+                return skill_page
+
+        skill_page = SkillPage()
+        result = EndingSkillHandler(
+            None,
+            preset_group_enabled=True,
+            preset_group_slot=3,
+        ).run(CompletionPage())
+
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.reason, "ending_skill_preset_group_completed")
+        self.assertEqual(result.details["preset_group"], 3)
+        self.assertTrue(result.details["preset_group_acquired"])
+        self.assertEqual(
+            result.steps,
+            [
+                "open_ending_skill_page",
+                "open_skill_set_selection",
+                "select_skill_set_group_3",
+                "confirm_skill_set_acquire",
+                "return_to_completion_confirm",
+            ],
+        )
+        self.assertEqual(
+            actions,
+            [
+                ("open_ending_skills",),
+                ("open_skill_set_selection",),
+                ("acquire_group", 3),
+                ("confirm",),
+                ("back",),
+            ],
+        )
+
+    def test_preset_group_flow_resumes_from_selection_dialog(self) -> None:
+        actions: list[tuple] = []
+
+        class SkillPage:
+            page_kind = PageKind.SKILL_SELECTION
+
+            def back_to_completion_confirm(self):
+                actions.append(("back",))
+                return SimplePage(PageKind.COMPLETION_CONFIRM)
+
+        skill_page = SkillPage()
+
+        class ConfirmPage:
+            page_kind = PageKind.SKILL_SET_ACQUIRE_CONFIRM
+
+            def confirm_acquire(self):
+                actions.append(("confirm",))
+                return skill_page
+
+        class GroupPage:
+            page_kind = PageKind.SKILL_SET_SELECTION
+
+            def acquire_preset_group(self, group_number):
+                actions.append(("acquire_group", group_number))
+                return ConfirmPage()
+
+        result = EndingSkillHandler(
+            None,
+            preset_group_enabled=True,
+            preset_group_slot=10,
+        ).run(GroupPage())
+
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(
+            result.steps,
+            [
+                "select_skill_set_group_10",
+                "confirm_skill_set_acquire",
+                "return_to_completion_confirm",
+            ],
+        )
+        self.assertEqual(actions, [("acquire_group", 10), ("confirm",), ("back",)])
+
+    def test_preset_group_rejects_invalid_slot_before_entering_page(self) -> None:
+        result = EndingSkillHandler(
+            None,
+            preset_group_enabled=True,
+            preset_group_slot=11,
+        ).run(SimplePage(PageKind.COMPLETION_CONFIRM))
+
+        self.assertEqual(result.status, "paused")
+        self.assertIn("1～10", result.reason)
+        self.assertEqual(result.steps, [])
+
     def test_processes_levels_with_purchase_before_upgrade_batches(self) -> None:
         actions: list[tuple] = []
         prices = {"base": 100, "gold1": 100, "evolve1": 200, "gold2": 100}
@@ -1179,7 +1380,7 @@ class EndingSkillTests(unittest.TestCase):
                 actions.append(("open",))
                 return skill_page
 
-        result = EndingSkillHandler(self._preset()).run(CompletionPage())
+        result = EndingSkillHandler(self._preset(), legacy_learning_enabled=True).run(CompletionPage())
         self.assertEqual(result.status, "completed")
         self.assertEqual(result.details["levels_processed"], [1, 2])
         self.assertEqual(result.details["learned_skill_ids"], ["base", "gold1", "gold2"])
@@ -1248,7 +1449,7 @@ class EndingSkillTests(unittest.TestCase):
             ],
         )
 
-        result = EndingSkillHandler(preset, event_log=EventLog()).run(CompletionPage())
+        result = EndingSkillHandler(preset, event_log=EventLog(), legacy_learning_enabled=True).run(CompletionPage())
 
         self.assertEqual(result.status, "completed")
         self.assertEqual(result.details["learned_skill_ids"], ["base", "late"])
@@ -1319,7 +1520,7 @@ class EndingSkillTests(unittest.TestCase):
             ],
         )
 
-        result = EndingSkillHandler(preset).run(CompletionPage())
+        result = EndingSkillHandler(preset, legacy_learning_enabled=True).run(CompletionPage())
 
         self.assertEqual(result.status, "completed")
         self.assertEqual(actions[0], ("targets", ("base", "evolve")))
@@ -1409,7 +1610,7 @@ class EndingSkillTests(unittest.TestCase):
                 ),
             ],
         )
-        result = EndingSkillHandler(preset).run(CompletionPage())
+        result = EndingSkillHandler(preset, legacy_learning_enabled=True).run(CompletionPage())
 
         self.assertEqual(result.status, "completed")
         self.assertEqual(result.details["learned_skill_ids"], ["single"])
@@ -1523,7 +1724,7 @@ class EndingSkillTests(unittest.TestCase):
             ],
         )
 
-        result = EndingSkillHandler(preset).run(CompletionPage())
+        result = EndingSkillHandler(preset, legacy_learning_enabled=True).run(CompletionPage())
 
         self.assertEqual(result.status, "completed")
         self.assertEqual(result.details["learned_skill_ids"], ["single"])
@@ -1626,7 +1827,7 @@ class EndingSkillTests(unittest.TestCase):
             ],
         )
 
-        result = EndingSkillHandler(preset).run(CompletionPage())
+        result = EndingSkillHandler(preset, legacy_learning_enabled=True).run(CompletionPage())
 
         acquisitions = [item[1] for item in actions if item[0] == "acquire"]
         self.assertEqual(result.status, "completed")
@@ -1729,7 +1930,7 @@ class EndingSkillTests(unittest.TestCase):
                         ),
                     ],
                 )
-                result = EndingSkillHandler(preset).run(CompletionPage())
+                result = EndingSkillHandler(preset, legacy_learning_enabled=True).run(CompletionPage())
 
                 self.assertEqual(result.status, "completed")
                 self.assertEqual(result.details["learned_skill_ids"], ["single"])
@@ -1781,7 +1982,7 @@ class EndingSkillTests(unittest.TestCase):
                 SkillPresetRule("gold1", "gold1", priority=1, stage_level=1, kind="purchase"),
             ],
         )
-        result = EndingSkillHandler(preset).run(CompletionPage())
+        result = EndingSkillHandler(preset, legacy_learning_enabled=True).run(CompletionPage())
 
         self.assertEqual(result.status, "completed")
         self.assertEqual(result.details["learned_skill_ids"], ["base"])
@@ -1863,7 +2064,7 @@ class EndingSkillTests(unittest.TestCase):
             ],
         )
 
-        result = EndingSkillHandler(preset).run(CompletionPage())
+        result = EndingSkillHandler(preset, legacy_learning_enabled=True).run(CompletionPage())
 
         self.assertEqual(result.status, "completed")
         self.assertEqual(result.details["learned_skill_ids"], ["base", "late"])
@@ -1972,7 +2173,7 @@ class EndingSkillTests(unittest.TestCase):
             ],
         )
 
-        result = EndingSkillHandler(preset).run(CompletionPage())
+        result = EndingSkillHandler(preset, legacy_learning_enabled=True).run(CompletionPage())
 
         self.assertEqual(result.status, "completed")
         self.assertEqual(result.details["learned_skill_ids"], ["base", "late"])
@@ -1982,7 +2183,7 @@ class EndingSkillTests(unittest.TestCase):
 
     def test_returns_not_required_when_preset_is_disabled(self) -> None:
         preset = EndingSkillPreset("p", "a", "空方案", enabled=False)
-        result = EndingSkillHandler(preset).run(SimplePage(PageKind.COMPLETION_CONFIRM))
+        result = EndingSkillHandler(preset, legacy_learning_enabled=True).run(SimplePage(PageKind.COMPLETION_CONFIRM))
         self.assertEqual(result.status, "not_required")
 
     def test_no_learnable_offers_return_to_completion_without_pausing(self) -> None:
@@ -2007,7 +2208,7 @@ class EndingSkillTests(unittest.TestCase):
                 actions.append("open")
                 return SkillPage()
 
-        result = EndingSkillHandler(self._preset()).run(CompletionPage())
+        result = EndingSkillHandler(self._preset(), legacy_learning_enabled=True).run(CompletionPage())
 
         self.assertEqual(result.status, "completed")
         self.assertEqual(result.details["learned_skill_ids"], [])
@@ -2033,7 +2234,7 @@ class EndingSkillTests(unittest.TestCase):
             def open_ending_skills(self):
                 return SkillPage()
 
-        result = EndingSkillHandler(self._preset()).run(CompletionPage())
+        result = EndingSkillHandler(self._preset(), legacy_learning_enabled=True).run(CompletionPage())
         self.assertEqual(result.status, "paused")
         self.assertIn("技能点", result.reason)
 

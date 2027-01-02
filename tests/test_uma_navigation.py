@@ -82,6 +82,41 @@ class UmaPageClassifierTests(unittest.TestCase):
         )
         self.assertEqual(
             classify_uma_page(
+                "育成ウマ観選択 [Celestial Road] ナリタトップロード 超おすすめ "
+                "絞り込み:OFF 育成情報 詳細 ウマ娘名鑑 アイテムリクエスト"
+            ),
+            "training_character_select",
+        )
+        self.assertEqual(
+            classify_uma_page(
+                "持ち物/変換 育成情報 詳細 校り込み:OFF 降順 戻る "
+                "プロフィール/トレーナー名刺 ウマ娘名鑑 アイテムリクエスト"
+            ),
+            "training_character_select",
+        )
+        self.assertEqual(
+            classify_uma_page(
+                "プロフィール 雲の早くオタク 1148082 トレーナー名刺 所サークル "
+                "名ELv 156 進行状況 コメント 7289801480 さいぶちの宿 "
+                "プロフィール/トレーナー名刺 持ち物/変換 ウマ娘名鑑 アイテムリクエスト"
+            ),
+            "profile",
+        )
+        self.assertEqual(
+            classify_uma_page(
+                "持ち物/変換 プロフィール/トレーナー名刺 トレーニングパス "
+                "ウマ娘名鑑 1コマ アイテムリクエスト ジュエル/その他購入"
+            ),
+            "home_menu",
+        )
+        self.assertEqual(
+            classify_uma_page(
+                "継承ウマ娘選択 1人目 2人目 因子一覧 絞り込み:OFF おすすめ 詳細 次へ"
+            ),
+            "inheritance_formation",
+        )
+        self.assertEqual(
+            classify_uma_page(
                 "育成ウマ娘選析1ナリタトップロード おすすめ シナリオリンク "
                 "絞り込み:OFF オプション 育成プランシート トレーナーアビリティ "
                 "ウマ娘名鑑 アイテムリクエスト 強化編成 ストーリー ホーム レース ガチャ"
@@ -244,6 +279,16 @@ class GamePageNavigatorTests(unittest.TestCase):
         navigator = self._navigator(["home_menu"], clicks)
         self.assertEqual(navigator.goto_home().page, "home_menu")
         self.assertEqual(clicks.clicks, [])
+
+    def test_navigation_home_from_profile_clicks_bottom_home_button(self) -> None:
+        clicks = FakeNavigationExecutor()
+        navigator = self._navigator(["profile", "home_menu"], clicks)
+
+        self.assertEqual(navigator.goto_home().page, "home_menu")
+        self.assertEqual(
+            clicks.clicks,
+            [("navigation.profile.home", "profile")],
+        )
 
     def test_navigation_home_leaves_inheritance_formation_when_factor_panel_hides_menu(self) -> None:
         clicks = FakeNavigationExecutor()

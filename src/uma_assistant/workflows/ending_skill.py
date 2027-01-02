@@ -11,6 +11,8 @@ from uma_assistant.workflows.page_contracts import (
     EndingSkillPage,
     PageActionError,
     PageKind,
+    SkillSetAcquireConfirmPage,
+    SkillSetSelectionPage,
     TaskPage,
 )
 from uma_assistant.workflows.task_module import TaskModuleResult, normalize_task_text
@@ -29,10 +31,18 @@ class EndingSkillHandler:
         *,
         control=None,
         event_log=None,
+        legacy_learning_enabled: bool = False,
+        preset_group_enabled: bool = False,
+        preset_group_slot: int = 1,
     ) -> None:
         self.preset = preset
         self.control = control
         self.event_log = event_log
+        # The previous full-list scanning and purchasing workflow is disabled
+        # in production while the preset-group learning flow is being rebuilt.
+        self.legacy_learning_enabled = bool(legacy_learning_enabled)
+        self.preset_group_enabled = bool(preset_group_enabled)
+        self.preset_group_slot = int(preset_group_slot)
 
     def _checkpoint(self, name: str) -> None:
         if self.control is not None:
@@ -157,7 +167,156 @@ class EndingSkillHandler:
         self._event("已开启结局技能说明省略", steps=steps)
         return refreshed, None
 
+    def _run_preset_group(
+        self,
+        initial_page: TaskPage,
+        steps: list[str],
+    ) -> TaskModuleResult:
+        slot = int(self.preset_group_slot)
+        if not 1 <= slot <= 10:
+            reason = "结局技能预设组栏位必须在 1～10 之间"
+            self._event(reason, steps=steps, preset_group=slot)
+            return TaskModuleResult("paused", reason, steps=steps)
+
+        try:
+            page = initial_page
+            if page.page_kind == PageKind.COMPLETION_CONFIRM:
+                self._checkpoint("ending_skill:open")
+                page = cast(CompletionConfirmPage, page).open_ending_skills()
+                steps.append("open_ending_skill_page")
+
+            if page.page_kind == PageKind.SKILL_SET_SELECTION:
+                selection = cast(SkillSetSelectionPage, page)
+            elif page.page_kind == PageKind.SKILL_SET_ACQUIRE_CONFIRM:
+                confirm = cast(SkillSetAcquireConfirmPage, page)
+                selection = None
+            elif page.page_kind == PageKind.SKILL_SELECTION:
+                skill_page = cast(EndingSkillPage, page)
+                selection = skill_page.open_skill_set_selection()
+                steps.append("open_skill_set_selection")
+                if selection.page_kind != PageKind.SKILL_SET_SELECTION:
+                    raise PageActionError("未进入结局技能预设组选择弹窗")
+                confirm = selection.acquire_preset_group(slot)
+                steps.append(f"select_skill_set_group_{slot}")
+                if confirm.page_kind != PageKind.SKILL_SET_ACQUIRE_CONFIRM:
+                    raise PageActionError("点击一括獲得后未进入一括獲得確認弹窗")
+            else:
+                return TaskModuleResult(
+                    "not_required",
+                    "ending_confirmation_page_not_present",
+                )
+
+            if page.page_kind == PageKind.SKILL_SET_SELECTION:
+                confirm = selection.acquire_preset_group(slot)
+                steps.append(f"select_skill_set_group_{slot}")
+                if confirm.page_kind != PageKind.SKILL_SET_ACQUIRE_CONFIRM:
+                    raise PageActionError("点击一括獲得后未进入一括獲得確認弹窗")
+
+            returned = confirm.confirm_acquire()
+            steps.append("confirm_skill_set_acquire")
+            if returned.page_kind != PageKind.SKILL_SELECTION:
+                raise PageActionError("预设组一键学习完成后未返回结局技能页")
+
+            self._checkpoint("ending_skill:back")
+            returned_completion = cast(
+                EndingSkillPage,
+                returned,
+            ).back_to_completion_confirm()
+            steps.append("return_to_completion_confirm")
+            if returned_completion.page_kind != PageKind.COMPLETION_CONFIRM:
+                raise PageActionError("返回后未处于育成完了確認页面")
+        except PageActionError as exc:
+            reason = str(exc) or "结局技能预设组一键学习失败"
+            self._event(reason, steps=steps, preset_group=slot)
+            return TaskModuleResult(
+                "paused",
+                reason,
+                steps=steps,
+                details={"preset_group": slot},
+            )
+
+        self._event(
+            "结局技能预设组一键学习完成",
+            steps=steps,
+            preset_group=slot,
+            returned_to_completion_confirm=True,
+        )
+        return TaskModuleResult(
+            "completed",
+            "ending_skill_preset_group_completed",
+            steps=steps,
+            details={
+                "preset_group": slot,
+                "preset_group_acquired": True,
+                "returned_to_completion_confirm": True,
+            },
+        )
+
+    def _run_entry_only(
+        self,
+        initial_page: TaskPage,
+        steps: list[str],
+    ) -> TaskModuleResult:
+        """Enter the ending-skill page without running legacy learning."""
+
+        try:
+            if initial_page.page_kind == PageKind.SKILL_SELECTION:
+                skill_page = cast(EndingSkillPage, initial_page)
+            elif initial_page.page_kind == PageKind.COMPLETION_CONFIRM:
+                self._checkpoint("ending_skill:open")
+                skill_page = cast(
+                    CompletionConfirmPage,
+                    initial_page,
+                ).open_ending_skills()
+                steps.append("open_ending_skill_page")
+            else:
+                return TaskModuleResult(
+                    "not_required",
+                    "ending_confirmation_page_not_present",
+                )
+
+            if skill_page.page_kind != PageKind.SKILL_SELECTION:
+                reason = "未进入结局技能学习页面"
+                self._event(reason, steps=steps, page_kind=skill_page.page_kind)
+                return TaskModuleResult("paused", reason, steps=steps)
+
+            self._checkpoint("ending_skill:back")
+            returned = skill_page.back_to_completion_confirm()
+            steps.append("return_to_completion_confirm")
+            if returned.page_kind != PageKind.COMPLETION_CONFIRM:
+                reason = "返回后未处于育成完了確認页面"
+                self._event(reason, steps=steps, page_kind=returned.page_kind)
+                return TaskModuleResult("paused", reason, steps=steps)
+        except PageActionError as exc:
+            reason = str(exc) or "结局技能页面动作失败"
+            self._event(reason, steps=steps)
+            return TaskModuleResult("paused", reason, steps=steps)
+
+        self._event(
+            "结局技能旧学习流程已下线，仅进入并返回学习页面",
+            steps=steps,
+            legacy_learning_enabled=False,
+        )
+        return TaskModuleResult(
+            "completed",
+            "ending_skill_page_entry_only",
+            steps=steps,
+            details={
+                "legacy_learning_disabled": True,
+                "entered_skill_page": True,
+                "returned_to_completion_confirm": True,
+                "levels_processed": [],
+                "learned_skill_ids": [],
+                "upgraded_skill_ids": [],
+                "skipped_skill_ids": [],
+                "skipped_reasons": {},
+            },
+        )
+
     def run(self, initial_page: TaskPage) -> TaskModuleResult:
+        steps: list[str] = []
+        if self.preset_group_enabled:
+            return self._run_preset_group(initial_page, steps)
         rules = [
             rule
             for rule in (self.preset.rules if self.preset is not None else [])
@@ -166,7 +325,8 @@ class EndingSkillHandler:
         if self.preset is None or not bool(self.preset.enabled) or not rules:
             return TaskModuleResult("not_required", "ending_skill_preset_not_configured")
 
-        steps: list[str] = []
+        if not self.legacy_learning_enabled:
+            return self._run_entry_only(initial_page, steps)
         learned_ids: list[str] = []
         upgraded_ids: list[str] = []
         levels_processed: list[int] = []
@@ -218,7 +378,6 @@ class EndingSkillHandler:
                 return TaskModuleResult("paused", reason, steps=steps)
 
             wheel_path_active = False
-            integrity_fallback_used = False
             scan_wheel_catalog = getattr(skill_page, "scan_skill_catalog_wheel", None)
             cached_acquire_probe = getattr(skill_page, "acquire_with_report_cached", None)
             if callable(scan_wheel_catalog) and callable(cached_acquire_probe):
@@ -227,23 +386,30 @@ class EndingSkillHandler:
                     initial_offers = list(wheel_catalog.offers)
                     wheel_path_active = True
                     self._event(
-                        "结局技能已启用滚轮目录缓存",
+                        "结局技能已启用列表滚动目录缓存",
                         steps=list(steps),
                         page_count=len(getattr(wheel_catalog, "pages", ())),
                         offer_count=len(initial_offers),
                     )
                 except Exception as exc:
-                    integrity_fallback_used = True
                     disable_wheel = getattr(skill_page, "disable_wheel_cache", None)
                     if callable(disable_wheel):
                         disable_wheel()
                     self._event(
-                        "结局技能滚轮扫描失败，已回退旧列表路径",
+                        "结局技能列表滚动扫描失败，已保留现场并暂停",
                         steps=list(steps),
                         error=str(exc) or type(exc).__name__,
                         error_type=type(exc).__name__,
                     )
-                    initial_offers = list(skill_page.offers)
+                    return TaskModuleResult(
+                        "paused",
+                        f"结局技能列表滚动扫描失败：{exc}",
+                        steps=steps,
+                        details={
+                            "error": str(exc) or type(exc).__name__,
+                            "error_type": type(exc).__name__,
+                        },
+                    )
             else:
                 initial_offers = list(skill_page.offers)
             known_offers = initial_offers
@@ -311,7 +477,7 @@ class EndingSkillHandler:
                 return recovered
 
             def run_batch(batch_ids: list[str], label: str):
-                nonlocal skill_page, terminal_skipped_ids, wheel_path_active, integrity_fallback_used
+                nonlocal skill_page, terminal_skipped_ids
                 if not batch_ids:
                     return []
                 self._checkpoint(f"ending_skill:{label}")
@@ -321,7 +487,6 @@ class EndingSkillHandler:
                 used_cached = False
                 if (
                     wheel_path_active
-                    and not integrity_fallback_used
                     and callable(acquire_cached)
                 ):
                     try:
@@ -331,19 +496,20 @@ class EndingSkillHandler:
                         )
                         used_cached = True
                     except Exception as exc:
-                        integrity_fallback_used = True
-                        wheel_path_active = False
                         disable_wheel = getattr(skill_page, "disable_wheel_cache", None)
                         if callable(disable_wheel):
                             disable_wheel()
                         self._event(
-                            "结局技能缓存购买失败，已回退旧列表购买路径",
+                            "结局技能缓存购买失败，已保留现场并暂停",
                             steps=list(steps),
                             batch=label,
                             requested_ids=list(batch_ids),
                             error=str(exc) or type(exc).__name__,
                             error_type=type(exc).__name__,
                         )
+                        raise PageActionError(
+                            f"结局技能缓存购买失败：{exc}"
+                        ) from exc
                 if not used_cached:
                     if callable(acquire_with_report):
                         returned_page, report = acquire_with_report(
@@ -386,7 +552,7 @@ class EndingSkillHandler:
             batch_count = 0
             while True:
                 completed_ids = set(learned_ids) | set(upgraded_ids)
-                if wheel_path_active and not integrity_fallback_used:
+                if wheel_path_active:
                     revalidate_cached = getattr(
                         skill_page,
                         "revalidate_cached_skill_buttons",
@@ -429,10 +595,6 @@ class EndingSkillHandler:
                                 if offers_attr is not None:
                                     known_offers = list(offers_attr)
                             except Exception as exc:
-                                if not wheel_path_active or integrity_fallback_used:
-                                    raise
-                                integrity_fallback_used = True
-                                wheel_path_active = False
                                 disable_wheel = getattr(
                                     skill_page,
                                     "disable_wheel_cache",
@@ -441,19 +603,15 @@ class EndingSkillHandler:
                                 if callable(disable_wheel):
                                     disable_wheel()
                                 self._event(
-                                    "结局技能升级按钮复查失败，已回退旧列表刷新路径",
+                                    "结局技能升级按钮复查失败，已保留现场并暂停",
                                     steps=list(steps),
                                     target_ids=list(revalidate_ids),
                                     error=str(exc) or type(exc).__name__,
                                     error_type=type(exc).__name__,
                                 )
-                                refresh_all_offers = getattr(
-                                    skill_page,
-                                    "refresh_all_offers",
-                                    None,
-                                )
-                                if callable(refresh_all_offers):
-                                    known_offers = list(refresh_all_offers())
+                                raise PageActionError(
+                                    f"结局技能升级按钮复查失败：{exc}"
+                                ) from exc
                 current_points = getattr(skill_page, "skill_points", None)
                 planned_points = int(
                     current_points if current_points is not None else remaining_points
@@ -491,21 +649,19 @@ class EndingSkillHandler:
                         try:
                             known_offers = list(refresh_all_offers())
                         except Exception as exc:
-                            if not wheel_path_active or integrity_fallback_used:
-                                raise
-                            integrity_fallback_used = True
-                            wheel_path_active = False
                             disable_wheel = getattr(skill_page, "disable_wheel_cache", None)
                             if callable(disable_wheel):
                                 disable_wheel()
                             self._event(
-                                "结局技能目标恢复扫描失败，已回退旧列表刷新路径",
+                                "结局技能目标恢复扫描失败，已保留现场并暂停",
                                 steps=list(steps),
                                 target_ids=list(unrecovered_ids),
                                 error=str(exc) or type(exc).__name__,
                                 error_type=type(exc).__name__,
                             )
-                            known_offers = list(refresh_all_offers())
+                            raise PageActionError(
+                                f"结局技能目标恢复扫描失败：{exc}"
+                            ) from exc
                         if recover_newly_visible_targets(known_offers):
                             continue
                     for skill_id, reason in plan_skipped.items():
@@ -598,21 +754,19 @@ class EndingSkillHandler:
                     try:
                         known_offers = list(refresh_all_offers())
                     except Exception as exc:
-                        if not wheel_path_active or integrity_fallback_used:
-                            raise
-                        integrity_fallback_used = True
-                        wheel_path_active = False
                         disable_wheel = getattr(skill_page, "disable_wheel_cache", None)
                         if callable(disable_wheel):
                             disable_wheel()
                         self._event(
-                            "结局技能完整刷新失败，已回退旧列表刷新路径",
+                            "结局技能完整刷新失败，已保留现场并暂停",
                             steps=list(steps),
                             batch=batch_label,
                             error=str(exc) or type(exc).__name__,
                             error_type=type(exc).__name__,
                         )
-                        known_offers = list(refresh_all_offers())
+                        raise PageActionError(
+                            f"结局技能完整刷新失败：{exc}"
+                        ) from exc
                     recovered_ids = recover_newly_visible_targets(known_offers)
                     self._event(
                         "购买批次后已完整刷新技能列表",

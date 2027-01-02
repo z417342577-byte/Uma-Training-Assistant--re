@@ -50,7 +50,11 @@ class EndingSkillWheelStrategyTests(unittest.TestCase):
             def open_ending_skills(self):
                 return page
 
-        return EndingSkillHandler(_preset(), event_log=events).run(Completion())
+        return EndingSkillHandler(
+            _preset(),
+            event_log=events,
+            legacy_learning_enabled=True,
+        ).run(Completion())
 
     def test_wheel_path_skips_routine_reverse_rescan_and_refresh(self) -> None:
         class SkillPage:
@@ -124,7 +128,7 @@ class EndingSkillWheelStrategyTests(unittest.TestCase):
         self.assertEqual(page.refresh_calls, 0)
         self.assertEqual(page.full_refresh_calls, 0)
 
-    def test_scan_integrity_failure_falls_back_to_old_path_once(self) -> None:
+    def test_scan_integrity_failure_pauses_without_legacy_rescan(self) -> None:
         class SkillPage:
             page_kind = PageKind.SKILL_SELECTION
             skill_points = 500
@@ -172,14 +176,14 @@ class EndingSkillWheelStrategyTests(unittest.TestCase):
 
         result = self._run(page, events)
 
-        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.status, "paused")
         self.assertEqual(page.scan_calls, 1)
         self.assertEqual(page.disable_calls, 1)
-        self.assertEqual(page.old_acquire_calls, 1)
-        self.assertEqual(page.rescan_calls, 1)
-        self.assertTrue(any("滚轮扫描失败" in message for _kind, message, _details in events.events))
+        self.assertEqual(page.old_acquire_calls, 0)
+        self.assertEqual(page.rescan_calls, 0)
+        self.assertTrue(any("已保留现场并暂停" in message for _kind, message, _details in events.events))
 
-    def test_cached_acquire_navigation_failure_falls_back_to_legacy_acquire(self) -> None:
+    def test_cached_acquire_navigation_failure_pauses_without_legacy_acquire(self) -> None:
         class SkillPage:
             page_kind = PageKind.SKILL_SELECTION
             skill_points = 500
@@ -225,11 +229,11 @@ class EndingSkillWheelStrategyTests(unittest.TestCase):
 
         result = self._run(page, events)
 
-        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.status, "paused")
         self.assertEqual(page.cached_calls, 1)
-        self.assertEqual(page.old_calls, 1)
+        self.assertEqual(page.old_calls, 0)
         self.assertEqual(page.disable_calls, 1)
-        self.assertTrue(any("缓存购买失败" in message for _kind, message, _details in events.events))
+        self.assertTrue(any("已保留现场并暂停" in message for _kind, message, _details in events.events))
 
 
 if __name__ == "__main__":

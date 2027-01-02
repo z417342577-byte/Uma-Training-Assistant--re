@@ -78,6 +78,42 @@ class TaskPageClassifierTests(unittest.TestCase):
         self.assertEqual(result.page_kind, PageKind.TITLE_POPUP)
         self.assertEqual(result.source, "ocr")
 
+    def test_profile_ocr_is_not_misclassified_as_home_menu(self) -> None:
+        result = TaskPageClassifier().classify(
+            _observation(
+                "プロフィール 雲の早くオタク トレーナー名刺 進行状況 コメント "
+                "7289801480 さいぶちの宿 プロフィール/トレーナー名刺 持ち物/変換",
+                visual_page=PageKind.HOME_MENU,
+                visual_score=0.9767,
+            )
+        )
+        self.assertFalse(result.known)
+        self.assertEqual(result.page_kind, "")
+
+    def test_profile_hint_is_not_misclassified_as_home_menu(self) -> None:
+        result = TaskPageClassifier().classify(
+            _observation(
+                "",
+                visual_page=PageKind.HOME_MENU,
+                visual_score=0.9767,
+                ocr_page_hint="profile",
+            )
+        )
+        self.assertFalse(result.known)
+        self.assertEqual(result.page_kind, "")
+
+    def test_training_character_select_ocr_wins_over_home_menu_visual(self) -> None:
+        result = TaskPageClassifier().classify(
+            _observation(
+                "育成ウマ観選択 育成情報 詳細 校り込み:OFF 降順 おすすめ "
+                "プロフィール/トレーナー名刺 ウマ娘名鑑 アイテムリクエスト",
+                visual_page=PageKind.HOME_MENU,
+                visual_score=0.9767,
+            )
+        )
+        self.assertEqual(result.page_kind, PageKind.TRAINING_CHARACTER_SELECT)
+        self.assertEqual(result.source, "ocr")
+
     def test_visual_score_above_threshold_is_still_accepted(self) -> None:
         result = TaskPageClassifier().classify(
             _observation(
@@ -116,6 +152,19 @@ class TaskPageClassifierTests(unittest.TestCase):
         cases = [
             ("シナリオ選択次へ", PageKind.SCENARIO_SELECT),
             ("育成ウマ娘選析次へ", PageKind.TRAINING_CHARACTER_SELECT),
+            ("育成ウマ観選択次へ", PageKind.TRAINING_CHARACTER_SELECT),
+            (
+                "持ち物変換育成情報詳細校り込みOFF降順戻るウマ娘名鑑アイテムリクエスト",
+                PageKind.TRAINING_CHARACTER_SELECT,
+            ),
+            (
+                "サポート編成育成情報詳細絞り込みおすすめ",
+                PageKind.SUPPORT_CONFIRMATION,
+            ),
+            (
+                "継承ウマ娘選択1人目2人目因子一覧絞り込みおすすめ詳細次へ",
+                PageKind.INHERITANCE_FORMATION,
+            ),
             ("サポート編成育成開始", PageKind.SUPPORT_CONFIRMATION),
             ("継承ウマ娘選析前回育成時の編成", PageKind.INHERITANCE_FORMATION),
             ("最終確認トレーナーアビリティ自動設定OFF", PageKind.FINAL_CONFIRM),
@@ -134,6 +183,14 @@ class TaskPageClassifierTests(unittest.TestCase):
             ("スキル進化確認スキルの進化を決定してよろしいですか", PageKind.AWAKENING_CONFIRM),
             ("因子選択確認再獲得因子6この因子で確定してよろしいですか", PageKind.REGAINED_FACTOR_SELECTION),
             ("スキル獲得説明省略OFFスキルPt792", PageKind.SKILL_SELECTION),
+            (
+                "獲得スキルセット選択一括獲得するスキルセットを選択してくださいスキルセット1一括獲得",
+                PageKind.SKILL_SET_SELECTION,
+            ),
+            (
+                "一括獲得確認獲得スキルを変更できますスキルPt400決定",
+                PageKind.SKILL_SET_ACQUIRE_CONFIRM,
+            ),
             ("スキル獲得確認以上のスキルを獲得しますか", PageKind.SKILL_ACQUIRE_CONFIRM),
             ("スキル獲得完了スキルを獲得しました閉じる", PageKind.SKILL_ACQUIRE_COMPLETE),
             ("ウマ娘詳細ステータス", PageKind.UMA_DETAIL),

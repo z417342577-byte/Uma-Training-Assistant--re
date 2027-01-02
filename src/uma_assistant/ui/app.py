@@ -961,6 +961,8 @@ class TaskPage(BasePage):
         self.vars["game_support"] = tk.BooleanVar(value=False)
         self.vars["game_auto"] = tk.BooleanVar(value=False)
         self.vars["stop_on_target"] = tk.BooleanVar(value=True)
+        self.vars["ending_skill_group_enabled"] = tk.BooleanVar(value=False)
+        self.vars["ending_skill_group_slot"] = tk.StringVar(value="1")
         ttk.Checkbutton(
             flags,
             text="支援卡编成已手动完成",
@@ -976,6 +978,24 @@ class TaskPage(BasePage):
             text="达标自动停止",
             variable=self.vars["stop_on_target"],
         ).grid(row=1, column=0, sticky="w", padx=(0, 18), pady=3)
+        ttk.Checkbutton(
+            flags,
+            text="结局技能使用预设组一键学习",
+            variable=self.vars["ending_skill_group_enabled"],
+        ).grid(row=1, column=1, sticky="w", pady=3)
+        self.ending_skill_group_button = ttk.Button(
+            flags,
+            text="选择预设栏位（当前：1号）",
+            style="Compact.TButton",
+            command=self._choose_ending_skill_group_slot,
+        )
+        self.ending_skill_group_button.grid(
+            row=2,
+            column=0,
+            columnspan=2,
+            sticky="w",
+            pady=(7, 3),
+        )
         row += 1
         actions = tk.Frame(self.form, bg=COLORS["surface"])
         actions.grid(row=row, column=0, columnspan=2, sticky="ew", padx=18, pady=(14, 22))
@@ -1116,6 +1136,10 @@ class TaskPage(BasePage):
         self.vars["game_support"].set(task.game_support_preset_ready)
         self.vars["game_auto"].set(task.game_auto_setting_ready)
         self.vars["stop_on_target"].set(task.stop_on_target)
+        self.vars["ending_skill_group_enabled"].set(
+            bool(task.ending_skill_preset_group_enabled)
+        )
+        self._set_ending_skill_group_slot(task.ending_skill_preset_group)
         self._update_task_action_buttons(enabled=bool(task.task_id))
 
     def _new_task(self) -> None:
@@ -1135,6 +1159,8 @@ class TaskPage(BasePage):
         self.vars["game_support"].set(False)
         self.vars["game_auto"].set(False)
         self.vars["stop_on_target"].set(True)
+        self.vars["ending_skill_group_enabled"].set(False)
+        self._set_ending_skill_group_slot(1)
         self._update_task_action_buttons(enabled=False)
 
     def _delete_task(self) -> None:
@@ -1199,7 +1225,89 @@ class TaskPage(BasePage):
         task.game_support_preset_ready = bool(self.vars["game_support"].get())
         task.game_auto_setting_ready = bool(self.vars["game_auto"].get())
         task.stop_on_target = bool(self.vars["stop_on_target"].get())
+        task.ending_skill_preset_group_enabled = bool(
+            self.vars["ending_skill_group_enabled"].get()
+        )
+        task.ending_skill_preset_group = self._normalized_ending_skill_group_slot(
+            self.vars["ending_skill_group_slot"].get()
+        )
         return task
+
+    @staticmethod
+    def _normalized_ending_skill_group_slot(value: object) -> int:
+        try:
+            slot = int(str(value or "1").strip())
+        except (TypeError, ValueError):
+            return 1
+        return max(1, min(10, slot))
+
+    def _set_ending_skill_group_slot(self, value: object) -> None:
+        slot = self._normalized_ending_skill_group_slot(value)
+        self.vars["ending_skill_group_slot"].set(str(slot))
+        button = getattr(self, "ending_skill_group_button", None)
+        if button is not None:
+            button.configure(text=f"选择预设栏位（当前：{slot}号）")
+
+    def _confirm_ending_skill_group_choice(self, slot: int) -> None:
+        self._set_ending_skill_group_slot(slot)
+
+    def _choose_ending_skill_group_slot(self) -> None:
+        current = self._normalized_ending_skill_group_slot(
+            self.vars["ending_skill_group_slot"].get()
+        )
+        dialog = tk.Toplevel(self)
+        dialog.title("选择结局技能预设栏位")
+        dialog.transient(self.winfo_toplevel())
+        dialog.resizable(False, False)
+        dialog.configure(bg=COLORS["surface"])
+
+        body = tk.Frame(dialog, bg=COLORS["surface"])
+        body.pack(fill="both", expand=True, padx=20, pady=16)
+        ttk.Label(
+            body,
+            text="选择游戏内“獲得スキルセット選択”中的几号栏位",
+            style="Card.TLabel",
+        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
+        selected = tk.IntVar(value=current)
+        for offset in range(10):
+            slot = offset + 1
+            ttk.Radiobutton(
+                body,
+                text=f"{slot} 号栏位",
+                variable=selected,
+                value=slot,
+            ).grid(
+                row=1 + offset // 2,
+                column=offset % 2,
+                sticky="w",
+                padx=(0, 26),
+                pady=4,
+            )
+        actions = tk.Frame(dialog, bg=COLORS["surface"])
+        actions.pack(fill="x", padx=20, pady=(0, 16))
+        result: list[int | None] = [None]
+
+        def accept() -> None:
+            result[0] = self._normalized_ending_skill_group_slot(selected.get())
+            dialog.destroy()
+
+        ttk.Button(
+            actions,
+            text="取消",
+            style="Compact.TButton",
+            command=dialog.destroy,
+        ).pack(side="right", padx=(8, 0))
+        ttk.Button(
+            actions,
+            text="确定",
+            style="Compact.Accent.TButton",
+            command=accept,
+        ).pack(side="right")
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        dialog.grab_set()
+        dialog.wait_window()
+        if result[0] is not None:
+            self._confirm_ending_skill_group_choice(result[0])
 
     def _prompt_task_name(self, title: str, initial: str) -> str | None:
         value = simpledialog.askstring(

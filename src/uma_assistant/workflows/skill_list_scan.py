@@ -17,6 +17,7 @@ from uma_assistant.recognition.image_analysis import (
     difference_hash,
     frames_are_visually_unchanged,
 )
+from uma_assistant.recognition.skill_refiner import skill_name_key
 from uma_assistant.workflows.page_contracts import (
     DescriptionOmissionState,
     PageActionError,
@@ -66,6 +67,246 @@ class SkillListWheelConfig:
     max_still_polls: int = 8
     still_poll_seconds: float = 0.08
     direction_tolerance_px: float = 2.0
+    overlap_recovery_nudges: int = 4
+    max_overlap_recoveries: int = 80
+    scrollbar_step_fraction: float = 0.25
+    scrollbar_nudge_fraction: float = 0.15
+    scrollbar_drag_duration_ms: int = 420
+    scrollbar_nudge_duration_ms: int = 260
+    scrollbar_geometry_retry_delay_seconds: float = 0.12
+    scrollbar_geometry_max_retries: int = 20
+    scrollbar_position_max_attempts: int = 3
+    scrollbar_position_tolerance_pixels: int = 2
+
+
+@dataclass(frozen=True, slots=True)
+class SkillListScrollbarGeometry:
+    """Detected list scrollbar geometry for one captured frame."""
+
+    x: int
+    track_top: int
+    track_bottom: int
+    thumb_top: int
+    thumb_bottom: int
+    frame_width: int
+    frame_height: int
+
+    @property
+    def thumb_height(self) -> int:
+        return max(1, self.thumb_bottom - self.thumb_top + 1)
+
+    @property
+    def track_height(self) -> int:
+        return max(1, self.track_bottom - self.track_top + 1)
+
+    @property
+    def thumb_center_y(self) -> int:
+        return (self.thumb_top + self.thumb_bottom) // 2
+
+    @property
+    def thumb_center(self) -> tuple[int, int]:
+        return self.x, self.thumb_center_y
+
+    @property
+    def min_center_y(self) -> int:
+        return self.track_top + self.thumb_height // 2
+
+    @property
+    def max_center_y(self) -> int:
+        return self.track_bottom - self.thumb_height + 1 + self.thumb_height // 2
+
+    @property
+    def top_clamp_y(self) -> int:
+        return max(0, self.track_top - self.thumb_height)
+
+    @property
+    def bottom_clamp_y(self) -> int:
+        return min(self.frame_height - 1, self.track_bottom + self.thumb_height)
+
+    def at_top(self, *, tolerance: int = 2) -> bool:
+        return self.thumb_top <= self.track_top + max(0, int(tolerance))
+
+    def at_bottom(self, *, tolerance: int = 2) -> bool:
+        return self.thumb_bottom >= self.track_bottom - max(0, int(tolerance))
+
+    def _fraction_delta(self, fraction: float) -> int:
+        safe_fraction = max(0.01, float(fraction))
+        return max(1, round(self.thumb_height * safe_fraction))
+
+    def step_target_y(self, direction: str, fraction: float) -> tuple[int, bool]:
+        if direction not in {"up", "down"}:
+            raise ValueError("direction 必须为 up 或 down")
+        delta = self._fraction_delta(fraction)
+        if direction == "up":
+            if self.at_top(tolerance=1):
+                return self.thumb_center_y, False
+            return max(0, self.thumb_center_y - delta), True
+        if self.at_bottom(tolerance=1):
+            return self.thumb_center_y, False
+        target = self.thumb_center_y + delta
+        if target >= self.max_center_y:
+            return self.bottom_clamp_y, True
+        return min(self.frame_height - 1, target), True
+
+    def nudge_target_y(self, direction: str, fraction: float) -> tuple[int, bool]:
+        if direction not in {"up", "down"}:
+            raise ValueError("direction 必须为 up 或 down")
+        delta = self._fraction_delta(fraction)
+        if direction == "up":
+            if self.at_top(tolerance=0):
+                return self.thumb_center_y, False
+            return max(0, self.thumb_center_y - delta), True
+        if self.at_bottom(tolerance=0):
+            return self.thumb_center_y, False
+        return min(self.frame_height - 1, self.thumb_center_y + delta), True
+
+    def diagnostics(self) -> dict[str, Any]:
+        return {
+            "x": self.x,
+            "track_top": self.track_top,
+            "track_bottom": self.track_bottom,
+            "track_height": self.track_height,
+            "thumb_top": self.thumb_top,
+            "thumb_bottom": self.thumb_bottom,
+            "thumb_height": self.thumb_height,
+            "frame_size": [self.frame_width, self.frame_height],
+        }
+
+
+def detect_skill_list_scrollbar(
+    image: np.ndarray,
+    *,
+    list_box: tuple[float, float, float, float] = (0.18, 0.36, 0.28, 0.39),
+) -> SkillListScrollbarGeometry | None:
+    """Locate the skill list's vertical scrollbar in the current frame.
+
+    The track length and thumb height vary with the number of skills, so this
+    detector is intentionally stateless and runs on every captured frame.
+    """
+
+    try:
+        bgr = as_bgr(image)
+    except Exception:
+        return None
+    if bgr is None or getattr(bgr, "ndim", 0) != 3 or bgr.shape[2] < 3:
+        return None
+    height, width = bgr.shape[:2]
+    if width < 120 or height < 120:
+        return None
+    left, top, box_width, box_height = (float(value) for value in list_box)
+    x0 = max(0, int(round(width * (left + box_width * 0.86))))
+    x1 = min(width, int(round(width * (left + box_width * 1.0))))
+    # Track length varies with the list layout and the number of skills, so
+    # scan the full vertical band instead of assuming the ending-skill panel
+    # height. The narrow horizontal band still isolates the left-panel bar.
+    y0 = max(0, int(round(height * 0.05)))
+    y1 = min(height, int(round(height * 0.95)))
+    if x1 - x0 < 3 or y1 - y0 < 20:
+        return None
+
+    zone = bgr[y0:y1, x0:x1, :3].astype(np.int16)
+    blue = zone[:, :, 0]
+    green = zone[:, :, 1]
+    red = zone[:, :, 2]
+    luminance = zone.mean(axis=2)
+    saturation = zone.max(axis=2) - zone.min(axis=2)
+    # The game's scrollbar palette is blue-tinted gray. Restricting the mask
+    # avoids merging warm panel borders above the track into track geometry.
+    neutral = (
+        (saturation <= 30)
+        & (blue - red >= 2)
+        & (np.abs(green - red) <= 8)
+        & (luminance >= 70)
+        & (luminance <= 238)
+    )
+    min_track_length = max(20, int(round((y1 - y0) * 0.08)))
+    column_runs: dict[int, tuple[int, int, int]] = {}
+    for offset in range(zone.shape[1]):
+        column = neutral[:, offset]
+        start: int | None = None
+        best_length = 0
+        best_run = (0, -1)
+        for index, value in enumerate(np.append(column, False)):
+            if value and start is None:
+                start = index
+                continue
+            if value or start is None:
+                continue
+            length = index - start
+            if length > best_length:
+                best_length = length
+                best_run = (start, index - 1)
+            start = None
+        if best_length >= min_track_length:
+            column_runs[offset] = (best_length, best_run[0], best_run[1])
+    if not column_runs:
+        return None
+
+    candidates = sorted(
+        column_runs.items(),
+        key=lambda item: (-item[1][0], item[0]),
+    )
+    visited: set[int] = set()
+    for offset, (length, run_start, run_end) in candidates:
+        if offset in visited:
+            continue
+        group = {offset}
+        for step in (-1, 1):
+            current = offset + step
+            while current in column_runs and current not in visited:
+                current_length, current_start, current_end = column_runs[current]
+                if (
+                    abs(current_length - length) <= 6
+                    and abs(current_start - run_start) <= 4
+                    and abs(current_end - run_end) <= 4
+                ):
+                    group.add(current)
+                    current += step
+                else:
+                    break
+        visited.update(group)
+        best_offset = (min(group) + max(group)) // 2
+        _length, best_start, best_end = column_runs[best_offset]
+        x = x0 + best_offset
+        track_top = y0 + best_start
+        track_bottom = y0 + best_end
+        dark_rows = [
+            y
+            for y in range(track_top, track_bottom + 1)
+            if (
+                bgr[y, x, :3].astype(np.int16).mean() < 175
+                and int(bgr[y, x, :3].max()) - int(bgr[y, x, :3].min()) <= 30
+                and int(bgr[y, x, 0]) - int(bgr[y, x, 2]) >= 2
+                and abs(int(bgr[y, x, 1]) - int(bgr[y, x, 2])) <= 8
+            )
+        ]
+        if not dark_rows:
+            continue
+        segments: list[tuple[int, int]] = []
+        segment_start = dark_rows[0]
+        previous = dark_rows[0]
+        for y in dark_rows[1:]:
+            if y == previous + 1:
+                previous = y
+                continue
+            if previous - segment_start + 1 >= 4:
+                segments.append((segment_start, previous))
+            segment_start = previous = y
+        if previous - segment_start + 1 >= 4:
+            segments.append((segment_start, previous))
+        if not segments:
+            continue
+        thumb_top, thumb_bottom = max(segments, key=lambda item: item[1] - item[0])
+        return SkillListScrollbarGeometry(
+            x=x,
+            track_top=track_top,
+            track_bottom=track_bottom,
+            thumb_top=thumb_top,
+            thumb_bottom=thumb_bottom,
+            frame_width=width,
+            frame_height=height,
+        )
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +333,7 @@ class SkillListPageSnapshot:
     skill_points_if_present: int | None = None
     width: float = 0.0
     height: float = 0.0
+    scroll_position: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,6 +383,7 @@ class WheelController:
         self.sleep = sleep
         self.step_callback = step_callback
         self.step_count = 0
+        self.nudge_count = 0
 
     def can_scroll(self) -> bool:
         return callable(getattr(self.backend, "scroll", None))
@@ -176,6 +419,280 @@ class WheelController:
             if index + 1 < self.config.wheel_events_per_step:
                 self.sleep(max(0.0, float(self.config.wheel_event_gap_seconds)))
         self.step_count += 1
+
+    def nudge(self, direction: str) -> None:
+        """Send one notch for bounded overlap recovery without changing normal scanning."""
+
+        if direction not in {"up", "down"}:
+            raise ValueError("direction 必须为 up 或 down")
+        if not self.can_scroll():
+            raise SkillListWheelUnsupported("当前执行器不支持技能列表滚轮")
+        if self.before_action is not None:
+            self.before_action()
+        point = self.scroll_point()
+        self.backend.scroll(
+            point,
+            direction,
+            amount=max(1, int(self.config.wheel_scroll_amount)),
+        )
+        self.nudge_count += 1
+
+
+class ScrollbarDragController:
+    """Scroll the skill list by dragging its own vertical scrollbar.
+
+    Unity consumes mouse-wheel input through the system input path rather than
+    posted WM_MOUSEWHEEL messages, so background window-message mode uses the
+    list scrollbar through the existing posted pointer drag path instead.
+    Every drag re-detects the current track and thumb geometry, and the step
+    length is a fraction of the current thumb height so varying skill counts
+    and track lengths remain supported.
+    """
+
+    strategy = "scrollbar_drag"
+
+    def __init__(
+        self,
+        backend,
+        ui_pack,
+        *,
+        config: SkillListWheelConfig,
+        capture_frame: Callable[[], np.ndarray],
+        point_name: str = "task.alarm_skill.list",
+        before_action: Callable[[], Any] | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.backend = backend
+        self.ui_pack = ui_pack
+        self.config = config
+        self.capture_frame = capture_frame
+        self.point_name = point_name
+        self.before_action = before_action
+        self.sleep = sleep
+        self.step_count = 0
+        self.nudge_count = 0
+        self.last_geometry: SkillListScrollbarGeometry | None = None
+        self._stable_geometry: SkillListScrollbarGeometry | None = None
+
+    def can_scroll(self) -> bool:
+        return callable(getattr(self.backend, "drag", None))
+
+    def _list_box(self) -> tuple[float, float, float, float]:
+        return self.ui_pack.box(self.point_name, self.config.list_box)
+
+    @staticmethod
+    def _same_track_geometry(
+        candidate: SkillListScrollbarGeometry,
+        reference: SkillListScrollbarGeometry,
+    ) -> bool:
+        return (
+            abs(candidate.track_top - reference.track_top) <= 3
+            and abs(candidate.track_bottom - reference.track_bottom) <= 3
+            and abs(candidate.thumb_height - reference.thumb_height) <= 4
+        )
+
+    def _detect_from_image(
+        self,
+        image: np.ndarray | None,
+    ) -> SkillListScrollbarGeometry | None:
+        if image is None:
+            return None
+        return detect_skill_list_scrollbar(image, list_box=self._list_box())
+
+    def current_geometry(self) -> SkillListScrollbarGeometry:
+        attempts = max(0, int(self.config.scrollbar_geometry_max_retries)) + 1
+        delay = max(
+            0.0,
+            float(self.config.scrollbar_geometry_retry_delay_seconds),
+        )
+        candidate: SkillListScrollbarGeometry | None = None
+        for attempt in range(attempts):
+            geometry = self._detect_from_image(self.capture_frame())
+            if geometry is not None:
+                if self._stable_geometry is not None:
+                    if self._same_track_geometry(geometry, self._stable_geometry):
+                        self.last_geometry = geometry
+                        return geometry
+                elif candidate is not None and self._same_track_geometry(
+                    geometry,
+                    candidate,
+                ):
+                    self._stable_geometry = geometry
+                    self.last_geometry = geometry
+                    return geometry
+                else:
+                    candidate = geometry
+            if attempt + 1 < attempts:
+                self.sleep(delay)
+        if self._stable_geometry is None:
+            raise SkillListIntegrityError(
+                "未能定位技能列表滚动条，无法执行后台列表滚动，已保留现场"
+            )
+        raise SkillListIntegrityError(
+            "技能列表滚动条受临时特效遮挡或布局变化，未能恢复稳定位置，已保留现场"
+        )
+
+    def _observation_geometry(
+        self,
+        observation: TaskScreenObservation | None,
+        *,
+        refetch_if_unstable: bool,
+    ) -> SkillListScrollbarGeometry | None:
+        image = getattr(observation, "bgr", None) if observation is not None else None
+        geometry = self._detect_from_image(image)
+        if geometry is None:
+            return self.current_geometry() if refetch_if_unstable else None
+        if self._stable_geometry is None:
+            self._stable_geometry = geometry
+        elif not self._same_track_geometry(geometry, self._stable_geometry):
+            if refetch_if_unstable:
+                return self.current_geometry()
+            return None
+        self.last_geometry = geometry
+        return geometry
+
+    def _drag_to(
+        self,
+        geometry: SkillListScrollbarGeometry,
+        target_y: int,
+        *,
+        duration_ms: int,
+    ) -> None:
+        if target_y == geometry.thumb_center_y:
+            return
+        if not self.can_scroll():
+            raise SkillListWheelUnsupported("当前执行器不支持技能列表滚动条拖拽")
+        if self.before_action is not None:
+            self.before_action()
+        width = max(1, geometry.frame_width - 1)
+        height = max(1, geometry.frame_height - 1)
+        start = NormalizedPoint(
+            geometry.x / width,
+            geometry.thumb_center_y / height,
+        )
+        end = NormalizedPoint(
+            geometry.x / width,
+            max(0, min(height, int(target_y))) / height,
+        )
+        self.backend.drag(
+            start,
+            end,
+            duration_ms=max(60, int(duration_ms)),
+        )
+        self.sleep(0.08)
+
+    def move_to_top(self) -> bool:
+        geometry = self.current_geometry()
+        if geometry.at_top(tolerance=1):
+            return False
+        self._drag_to(
+            geometry,
+            geometry.top_clamp_y,
+            duration_ms=self.config.scrollbar_drag_duration_ms,
+        )
+        self.step_count += 1
+        return True
+
+    def step(self, direction: str) -> None:
+        if direction not in {"up", "down"}:
+            raise ValueError("direction 必须为 up 或 down")
+        geometry = self.current_geometry()
+        target_y, should_drag = geometry.step_target_y(
+            direction,
+            self.config.scrollbar_step_fraction,
+        )
+        if should_drag:
+            self._drag_to(
+                geometry,
+                target_y,
+                duration_ms=self.config.scrollbar_drag_duration_ms,
+            )
+        self.step_count += 1
+
+    def nudge(self, direction: str) -> None:
+        if direction not in {"up", "down"}:
+            raise ValueError("direction 必须为 up 或 down")
+        geometry = self.current_geometry()
+        target_y, should_drag = geometry.nudge_target_y(
+            direction,
+            self.config.scrollbar_nudge_fraction,
+        )
+        if should_drag:
+            self._drag_to(
+                geometry,
+                target_y,
+                duration_ms=self.config.scrollbar_nudge_duration_ms,
+            )
+        self.nudge_count += 1
+
+    def at_boundary(
+        self,
+        direction: str,
+        observation: TaskScreenObservation | None = None,
+    ) -> bool:
+        if direction not in {"up", "down"}:
+            raise ValueError("direction 必须为 up 或 down")
+        geometry = self._observation_geometry(
+            observation,
+            refetch_if_unstable=True,
+        )
+        if geometry is None:
+            return False
+        if direction == "up":
+            return geometry.at_top(tolerance=2)
+        return geometry.at_bottom(tolerance=2)
+
+    def scroll_position(
+        self,
+        observation: TaskScreenObservation | None = None,
+    ) -> float | None:
+        geometry = self._observation_geometry(
+            observation,
+            refetch_if_unstable=True,
+        )
+        if geometry is None:
+            return None
+        span = geometry.max_center_y - geometry.min_center_y
+        if span <= 0:
+            if geometry.at_top(tolerance=2):
+                return 0.0
+            return 1.0
+        value = (geometry.thumb_center_y - geometry.min_center_y) / span
+        return round(max(0.0, min(1.0, float(value))), 6)
+
+    def drag_to_position(self, position: float) -> bool:
+        value = max(0.0, min(1.0, float(position)))
+        moved = False
+        max_attempts = max(1, int(self.config.scrollbar_position_max_attempts))
+        tolerance = max(0, int(self.config.scrollbar_position_tolerance_pixels))
+        for _attempt in range(max_attempts):
+            geometry = self.current_geometry()
+            span = geometry.max_center_y - geometry.min_center_y
+            if span <= 0:
+                return moved
+            target_y = geometry.min_center_y + round(value * span)
+            delta = target_y - geometry.thumb_center_y
+            if abs(delta) <= tolerance:
+                return moved
+            # Pointer drags can undershoot by a few pixels due to the game's
+            # drag threshold. Overshoot the pointer slightly in the direction
+            # of travel, then let the next loop iteration verify and correct.
+            lead = max(1, min(8, round(abs(delta) * 0.04)))
+            pointer_target = target_y + (lead if delta > 0 else -lead)
+            self._drag_to(
+                geometry,
+                pointer_target,
+                duration_ms=self.config.scrollbar_drag_duration_ms,
+            )
+            self.step_count += 1
+            moved = True
+        return moved
+
+    def diagnostics(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {"scroll_strategy": self.strategy}
+        if self.last_geometry is not None:
+            payload["scrollbar"] = self.last_geometry.diagnostics()
+        return payload
 
 
 class ListStillnessWaiter:
@@ -353,16 +870,124 @@ class SkillListStitcher:
             reached_bottom=False,
         )
 
-    def _previous_y(
+    @staticmethod
+    def _visible_row_keys(row: ScannedSkillRow) -> tuple[str, ...]:
+        """Return catalog-independent names for the text visible on this row."""
+
+        values = (
+            row.identity.display_name,
+            row.identity.refined_name,
+            row.candidate.compact_text,
+            row.candidate.raw_text,
+            row.candidate.normalized_text,
+        )
+        keys: list[str] = []
+        for value in values:
+            normalized = skill_name_key(value)
+            if normalized and normalized not in keys:
+                keys.append(normalized)
+        return tuple(keys)
+
+    def _match_visible_overlap(
         self,
-        catalog: StitchedSkillCatalog,
-        skill_id: str,
-    ) -> float | None:
-        for page in reversed(catalog.pages):
-            for row in page.confirmed_rows:
-                if row.identity.skill_id == skill_id:
-                    return float(row.candidate.row_center_y)
-        return None
+        previous_page: SkillListPageSnapshot | None,
+        page: SkillListPageSnapshot | None,
+        *,
+        direction: str = "down",
+    ) -> list[tuple[ScannedSkillRow, ScannedSkillRow]]:
+        """Match identical visible skills across adjacent pages.
+
+        Matching is based on visible row identity/name, independent of the
+        preset catalog. Preset membership is only used later to choose target
+        skills to learn.
+        """
+
+        if previous_page is None or page is None:
+            return []
+        previous_rows = list(previous_page.rows)
+        current_rows = list(page.rows)
+        previous_keys = [
+            frozenset(self._visible_row_keys(row)) for row in previous_rows
+        ]
+        current_keys = [
+            frozenset(self._visible_row_keys(row)) for row in current_rows
+        ]
+        n, m = len(previous_keys), len(current_keys)
+        if not n or not m:
+            return []
+        dp = [[0] * (m + 1) for _ in range(n + 1)]
+        for i in range(1, n + 1):
+            for j in range(1, m + 1):
+                if (
+                    previous_keys[i - 1]
+                    and current_keys[j - 1]
+                    and not previous_keys[i - 1].isdisjoint(current_keys[j - 1])
+                ):
+                    dp[i][j] = dp[i - 1][j - 1] + 1
+                else:
+                    dp[i][j] = max(dp[i - 1][j], dp[i][j - 1])
+        matches: list[tuple[ScannedSkillRow, ScannedSkillRow]] = []
+        tolerance = max(0.0, float(self.config.direction_tolerance_px))
+        i, j = n, m
+        while i > 0 and j > 0:
+            if (
+                previous_keys[i - 1]
+                and current_keys[j - 1]
+                and not previous_keys[i - 1].isdisjoint(current_keys[j - 1])
+                and dp[i][j] == dp[i - 1][j - 1] + 1
+            ):
+                previous_row = previous_rows[i - 1]
+                current_row = current_rows[j - 1]
+                previous_y = float(previous_row.candidate.row_center_y)
+                current_y = float(current_row.candidate.row_center_y)
+                previous_index = int(previous_row.candidate.row_index)
+                current_index = int(current_row.candidate.row_index)
+                if direction == "down":
+                    moved = current_y < previous_y - tolerance and current_index <= previous_index
+                else:
+                    moved = current_y > previous_y + tolerance and current_index >= previous_index
+                if moved:
+                    matches.append((previous_row, current_row))
+                i -= 1
+                j -= 1
+            elif dp[i - 1][j] >= dp[i][j - 1]:
+                i -= 1
+            else:
+                j -= 1
+        matches.reverse()
+        return matches
+
+    def visible_overlap_rows(
+        self,
+        previous_page: SkillListPageSnapshot | None,
+        page: SkillListPageSnapshot | None,
+        *,
+        direction: str = "down",
+    ) -> list[dict[str, Any]]:
+        return [
+            {
+                "previous_text": previous_row.candidate.compact_text,
+                "current_text": current_row.candidate.compact_text,
+                "previous_display_name": previous_row.identity.display_name,
+                "current_display_name": current_row.identity.display_name,
+                "previous_refined_name": previous_row.identity.refined_name,
+                "current_refined_name": current_row.identity.refined_name,
+                "previous_confirmed": previous_row.confirmed,
+                "current_confirmed": current_row.confirmed,
+                "current_skill_id": (
+                    current_row.identity.skill_id if current_row.confirmed else ""
+                ),
+                "previous_row_index": previous_row.candidate.row_index,
+                "current_row_index": current_row.candidate.row_index,
+                "previous_y": round(float(previous_row.candidate.row_center_y), 3),
+                "current_y": round(float(current_row.candidate.row_center_y), 3),
+            }
+            for previous_row, current_row in self._match_visible_overlap(
+                previous_page,
+                page,
+                direction=direction,
+            )
+        ]
 
     def stitch(
         self,
@@ -377,80 +1002,60 @@ class SkillListStitcher:
             return self.start(page)
         if catalog.pages[-1].list_image.shape != page.list_image.shape:
             raise SkillListIntegrityError("技能列表页面尺寸发生变化，缓存锚点失效")
-        rows_by_id = self._row_map(page)
-        catalog_ids = [entry.skill_id for entry in catalog.skills]
-        catalog_index = {skill_id: index for index, skill_id in enumerate(catalog_ids)}
-        known_rows = [
-            row
-            for row in page.confirmed_rows
-            if row.identity.skill_id in catalog_index
-        ]
-        new_rows = [
-            row
-            for row in page.confirmed_rows
-            if row.identity.skill_id not in catalog_index
-        ]
-        known_indices = [catalog_index[row.identity.skill_id] for row in known_rows]
-        if known_indices != sorted(known_indices) or len(set(known_indices)) != len(known_indices):
-            raise SkillListIntegrityError("重叠技能顺序与已确认目录冲突")
-        if new_rows and known_rows:
-            last_known_position = max(
-                row.candidate.row_index for row in known_rows
-            )
-            first_new_position = min(
-                row.candidate.row_index for row in new_rows
-            )
-            if first_new_position < last_known_position:
-                raise SkillListIntegrityError("新技能区出现在已知尾部之前，无法证明列表连续")
-        anchors = len(known_rows)
-        if new_rows and anchors < max(1, int(self.config.min_overlap_anchors)):
+        self._row_map(page)
+        previous_page = catalog.pages[-1]
+        visible_matches = self._match_visible_overlap(
+            previous_page,
+            page,
+            direction=direction,
+        )
+        visible_anchor_count = len(visible_matches)
+        minimum_anchors = max(1, int(self.config.min_overlap_anchors))
+        if visible_anchor_count < minimum_anchors:
             raise SkillListIntegrityError(
-                f"相邻页仅确认 {anchors} 个重叠锚点，少于要求的 "
-                f"{self.config.min_overlap_anchors} 个"
+                f"相邻页仅确认 {visible_anchor_count} 个重叠锚点，少于要求的 "
+                f"{minimum_anchors} 个"
             )
-        if not new_rows and anchors < max(1, int(self.config.min_overlap_anchors)):
-            raise SkillListIntegrityError("当前页缺少足够重叠锚点，无法证明滚动位置")
-        if new_rows:
-            highest_known_index = max(known_indices)
-            required_tail = max(
-                0,
-                len(catalog.skills) - 1 - max(0, int(self.config.max_tail_misses)),
-            )
-            if highest_known_index < required_tail:
-                raise SkillListIntegrityError("重叠锚点未覆盖已知目录尾部，拒绝扩展目录")
-
-        moved_in_direction = 0
-        for row in known_rows:
-            skill_id = row.identity.skill_id
-            previous_y = self._previous_y(catalog, skill_id)
-            if previous_y is None:
-                continue
-            delta = float(row.candidate.row_center_y) - previous_y
-            if direction == "down":
-                expected = delta < 0
-            else:
-                expected = delta > 0
-            if expected and abs(delta) > self.config.direction_tolerance_px:
-                moved_in_direction += 1
-            elif not expected and abs(delta) > self.config.direction_tolerance_px:
-                raise SkillListIntegrityError("页面技能移动方向与扫描方向相反")
-        if moved_in_direction == 0:
-            raise SkillListIntegrityError("重叠锚点没有显示预期的滚动位移")
-
+        max_tail_misses = max(0, int(self.config.max_tail_misses))
+        if direction == "down":
+            previous_indices = {
+                int(previous_row.candidate.row_index)
+                for previous_row, _current_row in visible_matches
+            }
+            previous_tail_index = len(previous_page.rows) - 1
+            if previous_tail_index >= 0 and not any(
+                index >= previous_tail_index - max_tail_misses
+                for index in previous_indices
+            ):
+                raise SkillListIntegrityError(
+                    "重叠锚点未覆盖上一页尾部可见技能，拒绝扩展目录"
+                )
+            current_indices = {
+                int(current_row.candidate.row_index)
+                for _previous_row, current_row in visible_matches
+            }
+            if not any(index <= max_tail_misses for index in current_indices):
+                raise SkillListIntegrityError(
+                    "重叠锚点未覆盖当前页顶部可见技能，拒绝扩展目录"
+                )
         entries = [
             replace(entry, offer=_copy_offer(entry.offer))
             for entry in catalog.skills
         ]
-        for row in known_rows:
-            index = catalog_index[row.identity.skill_id]
-            entries[index] = replace(
-                entries[index],
-                offer=_merged_offer(entries[index].offer, row.state.offer),
-            )
-        for row in new_rows:
+        entry_index = {entry.skill_id: index for index, entry in enumerate(entries)}
+        for row in page.confirmed_rows:
             skill_id = row.identity.skill_id
-            if skill_id in rows_by_id and any(entry.skill_id == skill_id for entry in entries):
-                raise SkillListIntegrityError(f"新技能身份重复：{skill_id}")
+            existing_index = entry_index.get(skill_id)
+            if existing_index is not None:
+                entries[existing_index] = replace(
+                    entries[existing_index],
+                    offer=_merged_offer(
+                        entries[existing_index].offer,
+                        row.state.offer,
+                    ),
+                )
+                continue
+            entry_index[skill_id] = len(entries)
             entries.append(
                 CatalogSkillEntry(
                     skill_id=skill_id,
@@ -582,21 +1187,18 @@ class SkillListScanSession:
         parsed = parse_skill_list_page(observation, layout=self.layout)
         if parsed.description_omission is not DescriptionOmissionState.ON:
             raise SkillListIntegrityError(
-                "滚轮扫描期间技能说明省略未保持 ON，无法信任列表快照"
+                "列表滚动扫描期间技能说明省略未保持 ON，无法信任列表快照"
             )
         self.dynamic_state_resolver.begin_frame()
         scanned_rows: list[ScannedSkillRow] = []
         for candidate in parsed.rows:
-            button_available = bool(
-                not candidate.owned_if_present
-                and candidate.button_active_if_present
-            )
             identity = self.identity_resolver.resolve(
                 candidate,
-                observation
-                if allow_identity_refinement and button_available
-                else None,
-                allow_refinement=allow_identity_refinement and button_available,
+                observation if allow_identity_refinement else None,
+                # Identity is needed even when the + button is currently gray,
+                # owned, or its green-color detection fails: such rows still
+                # belong to the list and must be able to anchor page continuity.
+                allow_refinement=allow_identity_refinement,
             )
             state = self.dynamic_state_resolver.resolve_row(
                 candidate,
@@ -763,10 +1365,29 @@ class SkillListWheelScanner:
             current_image = baseline_image
         else:
             current_image = initial_image
+        mover = getattr(self.wheel, "move_to_top", None)
+        if callable(mover):
+            mover()
+            still_observation, stable_image = self.stillness.wait()
+            if not self._boundary_confirmed("up", still_observation):
+                raise SkillListIntegrityError(
+                    "技能列表滚动条未确认到达顶部，无法证明目录完整性"
+                )
+            if can_reuse_initial and self._same_list_image(initial_image, stable_image):
+                self._reused_initial_ocr = True
+                assert initial_observation is not None
+                assert initial_image is not None
+                return initial_observation, initial_image
+            observation = self._ocr_still(still_observation)
+            return observation, stable_image
         for _ in range(max(1, int(self.config.max_pages))):
             self.wheel.step("up")
             still_observation, stable_image = self.stillness.wait()
             if self._same_list_image(current_image, stable_image):
+                if not self._boundary_confirmed("up", still_observation):
+                    raise SkillListIntegrityError(
+                        "技能列表向上滚动后无位移，但滚动条未确认到达顶部，无法证明目录完整性"
+                    )
                 if can_reuse_initial and self._same_list_image(initial_image, stable_image):
                     self._reused_initial_ocr = True
                     assert initial_observation is not None
@@ -775,7 +1396,163 @@ class SkillListWheelScanner:
                 observation = self._ocr_still(still_observation)
                 return observation, stable_image
             current_image = stable_image
-        raise SkillListIntegrityError("技能列表向上滚轮达到上限，仍未确认顶部")
+        raise SkillListIntegrityError("技能列表向上滚动达到上限，仍未确认顶部")
+
+    def _boundary_confirmed(
+        self,
+        direction: str,
+        observation: TaskScreenObservation | None,
+    ) -> bool:
+        verifier = getattr(self.wheel, "at_boundary", None)
+        if not callable(verifier):
+            return True
+        return bool(verifier(direction, observation))
+
+    def _scroll_position_for(
+        self,
+        observation: TaskScreenObservation | None,
+    ) -> float | None:
+        getter = getattr(self.wheel, "scroll_position", None)
+        if not callable(getter):
+            return None
+        try:
+            return getter(observation)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _page_row_diagnostics(page: SkillListPageSnapshot) -> list[dict[str, Any]]:
+        return [
+            {
+                "text": row.candidate.raw_text,
+                "compact_text": row.candidate.compact_text,
+                "confirmed": row.confirmed,
+                "skill_id": row.identity.skill_id if row.confirmed else "",
+                "refined_name": row.identity.refined_name,
+                "refinement_status": row.identity.refinement_status,
+                "owned": bool(row.candidate.owned_if_present),
+                "button_active": bool(row.candidate.button_active_if_present),
+                "price": row.candidate.price_if_present,
+            }
+            for row in page.rows[:8]
+        ]
+
+    @staticmethod
+    def _is_recoverable_overlap_error(error: SkillListIntegrityError) -> bool:
+        message = str(error)
+        return any(
+            marker in message
+            for marker in ("重叠锚点", "滚动位移", "已知尾部")
+        )
+
+    def _recover_overlap(
+        self,
+        catalog: StitchedSkillCatalog,
+        failed_page: SkillListPageSnapshot,
+        error: SkillListIntegrityError,
+    ) -> tuple[StitchedSkillCatalog, SkillListPageSnapshot, np.ndarray] | None:
+        """Nudge backward by single notches and retry only the weak page."""
+
+        if not catalog.pages or not callable(getattr(self.wheel, "nudge", None)):
+            return None
+        previous_page = catalog.pages[-1]
+        failed_image = failed_page.list_image
+        failed_visible_overlap = self.stitcher.visible_overlap_rows(
+            previous_page,
+            failed_page,
+            direction="down",
+        )
+        failed_overlap_ids = [
+            row.identity.skill_id
+            for row in failed_page.confirmed_rows
+            if row.identity.skill_id in catalog.by_id
+        ]
+        seen_images: list[np.ndarray] = [failed_image]
+        max_nudges = max(1, int(self.config.overlap_recovery_nudges))
+        for nudge_count in range(1, max_nudges + 1):
+            try:
+                self.wheel.nudge("up")
+            except SkillListWheelUnsupported:
+                return None
+            still_observation, stable_image = self.stillness.wait()
+            if PageAnchorVerifier.matches(previous_page, stable_image):
+                self._event(
+                    "task.skill_selection.wheel_overlap_recovery_failed",
+                    "单格回退已到达上一稳定页，没有可用的中间重叠页",
+                    nudge_count=nudge_count,
+                    original_error=str(error),
+                    failed_visible_overlap_count=len(failed_visible_overlap),
+                    failed_visible_overlap_rows=failed_visible_overlap,
+                    failed_overlap_skill_ids=failed_overlap_ids,
+                )
+                return None
+            if self._same_list_image(failed_image, stable_image):
+                # A partial scrollbar drag can be below the game's movement
+                # threshold. Keep nudging until the bounded budget is spent.
+                continue
+            if any(self._same_list_image(seen, stable_image) for seen in seen_images[1:]):
+                break
+            seen_images.append(stable_image)
+            observation = self._ocr_still(still_observation)
+            candidate_page = self.session.parse_page(
+                observation,
+                len(catalog.pages),
+                list_image=stable_image,
+            )
+            scroll_position = self._scroll_position_for(still_observation)
+            if scroll_position is not None:
+                candidate_page = replace(
+                    candidate_page,
+                    scroll_position=scroll_position,
+                )
+            visible_overlap = self.stitcher.visible_overlap_rows(
+                previous_page,
+                candidate_page,
+                direction="down",
+            )
+            try:
+                recovered = self.stitcher.stitch(
+                    catalog,
+                    candidate_page,
+                    direction="down",
+                )
+            except SkillListIntegrityError:
+                continue
+            self._event(
+                "task.skill_selection.wheel_scan_recovered",
+                "列表页面重叠不足，已通过单格回退恢复连续扫描",
+                page_index=candidate_page.page_index,
+                nudge_count=nudge_count,
+                confirmed_row_count=len(candidate_page.confirmed_rows),
+                catalog_skill_count=len(recovered.skills),
+                confirmed_skill_ids=[
+                    row.identity.skill_id for row in candidate_page.confirmed_rows
+                ],
+                overlap_skill_ids=[
+                    row.identity.skill_id
+                    for row in candidate_page.confirmed_rows
+                    if row.identity.skill_id in catalog.by_id
+                ],
+                visible_overlap_count=len(visible_overlap),
+                visible_overlap_rows=visible_overlap,
+                scroll_position=candidate_page.scroll_position,
+                recovered_rows=self._page_row_diagnostics(candidate_page),
+                original_error=str(error),
+                failed_overlap_skill_ids=failed_overlap_ids,
+                failed_page_rows=self._page_row_diagnostics(failed_page),
+            )
+            return recovered, candidate_page, stable_image
+        self._event(
+            "task.skill_selection.wheel_overlap_recovery_failed",
+            "列表页面重叠不足，局部单格回退未能补证",
+            nudge_count=nudge_count,
+            original_error=str(error),
+            failed_visible_overlap_count=len(failed_visible_overlap),
+            failed_visible_overlap_rows=failed_visible_overlap,
+            failed_overlap_skill_ids=failed_overlap_ids,
+            failed_page_rows=self._page_row_diagnostics(failed_page),
+        )
+        return None
 
     def scan(
         self,
@@ -787,13 +1564,21 @@ class SkillListWheelScanner:
             0,
             list_image=top_image,
         )
+        top_position = self._scroll_position_for(top_observation)
+        if top_position is not None:
+            first_page = replace(first_page, scroll_position=top_position)
         catalog = self.stitcher.start(first_page)
         current_image = top_image
         reached_bottom = False
+        recoveries_used = 0
         for _ in range(max(1, int(self.config.max_pages))):
             self.wheel.step("down")
             still_observation, stable_image = self.stillness.wait()
             if self._same_list_image(current_image, stable_image):
+                if not self._boundary_confirmed("down", still_observation):
+                    raise SkillListIntegrityError(
+                        "技能列表滚动后无位移，但滚动条未确认到达底部，停止扫描并保留现场"
+                    )
                 reached_bottom = True
                 pages = list(catalog.pages)
                 if pages:
@@ -806,7 +1591,7 @@ class SkillListWheelScanner:
                 )
                 self._event(
                     "task.skill_selection.wheel_scan_boundary",
-                    "技能列表滚轮已到达底部边界",
+                    "技能列表滚动已到达底部边界",
                     page_count=len(catalog.pages),
                 )
                 break
@@ -817,30 +1602,109 @@ class SkillListWheelScanner:
                 page_index,
                 list_image=stable_image,
             )
-            catalog = self.stitcher.stitch(catalog, page, direction="down")
+            scroll_position = self._scroll_position_for(still_observation)
+            if scroll_position is not None:
+                page = replace(page, scroll_position=scroll_position)
+            previous_page = catalog.pages[-1]
+            previous_catalog_ids = set(catalog.by_id)
+            overlap_skill_ids = [
+                row.identity.skill_id
+                for row in page.confirmed_rows
+                if row.identity.skill_id in catalog.by_id
+            ]
+            visible_overlap_rows = self.stitcher.visible_overlap_rows(
+                previous_page,
+                page,
+                direction="down",
+            )
+            try:
+                catalog = self.stitcher.stitch(catalog, page, direction="down")
+            except SkillListIntegrityError as exc:
+                recovered = None
+                recovery_allowed = (
+                    recoveries_used < max(0, int(self.config.max_overlap_recoveries))
+                    and self._is_recoverable_overlap_error(exc)
+                )
+                if recovery_allowed:
+                    recovered = self._recover_overlap(catalog, page, exc)
+                    if recovered is None:
+                        recoveries_used += 1
+                if recovered is None:
+                    self._event(
+                        "task.skill_selection.wheel_scan_page_rejected",
+                        "列表页面无法证明连续重叠，停止扩展目录",
+                        page_index=page.page_index,
+                        confirmed_row_count=len(page.confirmed_rows),
+                        confirmed_skill_ids=[
+                            row.identity.skill_id for row in page.confirmed_rows
+                        ],
+                        overlap_skill_ids=overlap_skill_ids,
+                        confirmed_overlap_count=len(overlap_skill_ids),
+                        visible_overlap_count=len(visible_overlap_rows),
+                        visible_overlap_rows=visible_overlap_rows,
+                        catalog_skill_ids=[entry.skill_id for entry in catalog.skills],
+                        recoveries_used=recoveries_used,
+                        max_overlap_recoveries=max(
+                            0,
+                            int(self.config.max_overlap_recoveries),
+                        ),
+                        scroll_position=page.scroll_position,
+                        raw_rows=self._page_row_diagnostics(page),
+                        error=str(exc),
+                        recovery_attempted=recovery_allowed,
+                    )
+                    raise
+                catalog, page, stable_image = recovered
+                recoveries_used += 1
+            accepted_overlap_ids = [
+                row.identity.skill_id
+                for row in page.confirmed_rows
+                if row.identity.skill_id in previous_catalog_ids
+            ]
+            accepted_visible_overlap = self.stitcher.visible_overlap_rows(
+                previous_page,
+                page,
+                direction="down",
+            )
             current_image = stable_image
             self._event(
                 "task.skill_selection.wheel_scan_page",
                 "已完成一页稳定技能列表的整窗 OCR 与拼接",
-                page_index=page_index,
+                page_index=page.page_index,
                 confirmed_row_count=len(page.confirmed_rows),
                 catalog_skill_count=len(catalog.skills),
+                confirmed_overlap_count=len(accepted_overlap_ids),
+                confirmed_overlap_skill_ids=accepted_overlap_ids,
+                visible_overlap_count=len(accepted_visible_overlap),
+                visible_overlap_rows=accepted_visible_overlap,
+                scroll_position=page.scroll_position,
             )
         if not reached_bottom:
             raise SkillListIntegrityError(
-                f"技能列表滚轮达到 {self.config.max_pages} 页上限，仍未确认底部"
+                f"技能列表滚动达到 {self.config.max_pages} 页上限，仍未确认底部"
+            )
+        if len(catalog.pages) < 2:
+            raise SkillListIntegrityError(
+                "技能列表滚动未产生任何已确认位移，无法区分单页列表与滚动输入无效"
             )
         catalog = self.session.finalize_catalog(catalog)
         digits = hashlib.sha256(
             "|".join(page.visual_signature for page in catalog.pages).encode("utf-8")
         ).hexdigest()[:16]
         diagnostics = dict(catalog.diagnostics)
+        controller_diagnostics = getattr(self.wheel, "diagnostics", None)
+        if callable(controller_diagnostics):
+            diagnostics.update(controller_diagnostics())
+        scroll_strategy = str(getattr(self.wheel, "strategy", "wheel") or "wheel")
         diagnostics.update(
             {
                 "page_count": len(catalog.pages),
                 "ocr_count": self._ocr_count,
                 "reused_initial_ocr": self._reused_initial_ocr,
+                "scroll_strategy": scroll_strategy,
                 "wheel_steps": self.wheel.step_count,
+                "wheel_nudges": int(getattr(self.wheel, "nudge_count", 0) or 0),
+                "overlap_recoveries": recoveries_used,
                 "still_polls": self.stillness.poll_count,
                 "visual_digest": digits,
             }
@@ -853,12 +1717,16 @@ class SkillListWheelScanner:
         )
         self._event(
             "task.skill_selection.wheel_scan_completed",
-            "技能列表滚轮扫描完成",
+            "技能列表滚动扫描完成",
             page_count=len(catalog.pages),
             skill_count=len(catalog.skills),
             ocr_count=self._ocr_count,
             reused_initial_ocr=self._reused_initial_ocr,
+            scroll_strategy=scroll_strategy,
+            scrollbar=diagnostics.get("scrollbar"),
             wheel_steps=self.wheel.step_count,
+            wheel_nudges=int(getattr(self.wheel, "nudge_count", 0) or 0),
+            overlap_recoveries=recoveries_used,
             still_polls=self.stillness.poll_count,
             visual_digest=digits,
         )

@@ -768,5 +768,28 @@ class TaskSessionPersistenceTests(unittest.TestCase):
         self.assertEqual(loaded["status"], "failed")
 
 
+class TaskDispatcherWiringTests(unittest.TestCase):
+    def test_from_task_wires_ending_skill_preset_group_options(self) -> None:
+        task = MultiRoundTask(
+            task_id="task_group",
+            name="预设组任务",
+            ending_skill_preset_group_enabled=True,
+            ending_skill_preset_group=7,
+        )
+
+        handlers = TaskDispatcherHandlers.from_task(task)
+
+        self.assertTrue(handlers.ending_skill.preset_group_enabled)
+        self.assertEqual(handlers.ending_skill.preset_group_slot, 7)
+        self.assertIn(
+            PageKind.SKILL_SET_SELECTION,
+            MultiRoundTaskOrchestrator.SETTLEMENT_PAGES,
+        )
+        self.assertIn(
+            PageKind.SKILL_SET_ACQUIRE_CONFIRM,
+            MultiRoundTaskOrchestrator.SETTLEMENT_PAGES,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
